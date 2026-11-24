@@ -9,7 +9,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { Injectable } from '@nestjs/common';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import {
   type Stats,
   createReadStream,
@@ -17,7 +17,7 @@ import {
   promises as fsp,
 } from 'fs';
 import * as path from 'path';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 import { StorageService } from './storage.service';
 import {
@@ -289,6 +289,84 @@ export class LocalObjectStorageProvider implements ObjectStorageProvider {
       target,
       range ? { start: range.start, end: range.end } : {},
     );
+  }
+
+  /** M3-1: تنزيل من المزود المحلي إلى ملف محلي مؤقت مع التحقق من الحجم و SHA-256 */
+  async downloadToFile(
+    key: string,
+    destPath: string,
+    expected: LocalFileDigest,
+    options: TransferOptions = {},
+  ): Promise<LocalFileDigest> {
+    const source = this.resolveKey(key);
+    const signal = options.abortSignal;
+    const expectedSha = expected.sha256Hex.trim().toLowerCase();
+
+    await fsp.access(source).catch(() => {
+      throw new StorageOperationError(
+        'NOT_FOUND',
+        'ENOENT',
+        false,
+        404,
+        'local.download',
+      );
+    });
+
+    await fsp.mkdir(path.dirname(destPath), { recursive: true });
+    const partPath = `${destPath}.part-${randomUUID()}`;
+
+    try {
+      const hash = createHash('sha256');
+      let bytesRead = 0;
+      const meter = new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          bytesRead += chunk.length;
+          hash.update(chunk);
+          options.onProgress?.(bytesRead);
+          cb(null, chunk);
+        },
+      });
+
+      await pipeline(
+        createReadStream(source, { highWaterMark: 1024 * 1024 }),
+        meter,
+        createWriteStream(partPath, { flags: 'wx' }),
+        { signal },
+      );
+
+      const actualHex = hash.digest('hex');
+      if (bytesRead !== expected.sizeBytes) {
+        throw new StorageOperationError(
+          'INTEGRITY',
+          'SIZE_MISMATCH',
+          false,
+          undefined,
+          'local.download',
+        );
+      }
+      if (actualHex !== expectedSha) {
+        throw new StorageOperationError(
+          'INTEGRITY',
+          'SHA256_MISMATCH',
+          false,
+          undefined,
+          'local.download',
+        );
+      }
+
+      await fsp.rename(partPath, destPath);
+      return {
+        sizeBytes: bytesRead,
+        sha256Hex: actualHex,
+        sha256Base64: Buffer.from(actualHex, 'hex').toString('base64'),
+      };
+    } catch (err) {
+      await fsp.rm(partPath, { force: true }).catch(() => undefined);
+      if (err instanceof StorageOperationError) {
+        throw err;
+      }
+      throw classifyStorageError(err, 'local.download', signal);
+    }
   }
 
   async deleteObject(key: string): Promise<void> {

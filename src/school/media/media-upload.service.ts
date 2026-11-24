@@ -72,13 +72,27 @@ export class MediaUploadService {
     actor: SchoolUploadActor,
   ) {
     if (dto.kind === MediaKind.VIDEO) {
-      // §4.3: 503 (تعطيل الميزة) ← 403 (صلاحية الإسناد الفعلي) ← 400 (النوع/الحجم) ← 507 (statfs)
+      // §4.3: 503 (تعطيل الميزة) ← 403 (صلاحية الإسناد الفعلي) ← 400 (النوع/الحجم) ← 507 (statfs) أو DIRECT_R2
       this.video.assertFeatureEnabled();
       await this.accessPolicy.assertSchoolUploadAllowed(
         { userId: actor.userId, schoolId, role: actor.role },
         dto.kind,
         { subjectUuid: dto.subjectUuid, lessonUuid: dto.lessonUuid },
       );
+      if (
+        this.directUpload?.shouldUseDirectR2(dto, {
+          ownerType: 'SCHOOL',
+          schoolUuid,
+        })
+      ) {
+        return this.directUpload.initDirectSession(dto, {
+          ownerType: 'SCHOOL',
+          schoolId,
+          schoolUuid,
+          uploaderUserId: actor.userId,
+          platformUserId: null,
+        });
+      }
       return this.video.initVideoSession({
         ownerType: 'SCHOOL',
         schoolId,

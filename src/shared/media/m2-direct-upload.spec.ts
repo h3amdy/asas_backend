@@ -65,7 +65,7 @@ function withTempEnv<T>(
 
 describe('M2 DirectUpload — Config, DTOs, ListParts, E1 & Cleanup Guards', () => {
   describe('1. Explicit Client Opt-In & M2 Config Guards', () => {
-    it('يُبقي VIDEO مستبعداً من MEDIA_DIRECT_UPLOAD_KINDS في M2 ويفشل عند REQUEST_TIMEOUT >= COMPLETE_LEASE', () => {
+    it('يسمح بـ VIDEO في MEDIA_DIRECT_UPLOAD_KINDS في M3 ويفشل عند REQUEST_TIMEOUT >= COMPLETE_LEASE', () => {
       const cfg = parseDirectUploadConfig({
         MEDIA_DIRECT_UPLOAD_KINDS: 'IMAGE,AUDIO,DOCUMENT,VIDEO',
         MEDIA_DIRECT_UPLOAD_OWNERS: 'PLATFORM,SCHOOL',
@@ -73,8 +73,7 @@ describe('M2 DirectUpload — Config, DTOs, ListParts, E1 & Cleanup Guards', () 
         MEDIA_R2_REQUEST_TIMEOUT_SEC: '60',
         MEDIA_COMPLETE_LEASE_SEC: '120',
       });
-      expect(cfg.kinds).toEqual(['IMAGE', 'AUDIO', 'DOCUMENT']);
-      expect(cfg.kinds).not.toContain('VIDEO');
+      expect(cfg.kinds).toEqual(['IMAGE', 'AUDIO', 'DOCUMENT', 'VIDEO']);
       expect(cfg.owners).toEqual(['PLATFORM', 'SCHOOL']);
       expect(cfg.schoolUuids).toEqual(['school-uuid-1']);
 

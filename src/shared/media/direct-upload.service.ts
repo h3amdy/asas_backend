@@ -183,10 +183,7 @@ export class DirectUploadService {
   /** ① إنشاء جلسة رفع مباشر (SINGLE_PUT أو MULTIPART) + تثبيت r2_temp_key مسبقاً */
   async initDirectSession(dto: InitUploadSessionDto, ctx: DirectInitContext) {
     if (dto.kind === MediaKind.VIDEO) {
-      throw new BadRequestException({
-        error: 'DIRECT_R2_VIDEO_DISABLED_IN_M2',
-        message: 'يبقى الفيديو على VPS_CHUNKED في المرحلة M2',
-      });
+      this.config.assertUploadEnabled();
     }
     if (
       !this.config.isDirectUploadAllowed({
@@ -1333,6 +1330,7 @@ export class DirectUploadService {
           })
         : null;
 
+      const isVideoReconcile = session.kind === MediaKind.VIDEO;
       await this.prisma.$transaction(async (tx) => {
         await tx.mediaUploadSession.update({
           where: { id: session.id },
@@ -1358,16 +1356,40 @@ export class DirectUploadService {
             originalContentType: normalized.contentType,
             originalStatus: 'ORIGINAL_STORED',
             isOriginalPlayable: playable,
-            variantsStatus: 'NOT_REQUIRED',
-            processingStatus: playable
-              ? ProcessingStatus.DONE
-              : ProcessingStatus.PROCESSING,
+            variantsStatus: isVideoReconcile ? 'PENDING' : 'NOT_REQUIRED',
+            processingStatus: isVideoReconcile
+              ? ProcessingStatus.PENDING
+              : playable
+                ? ProcessingStatus.DONE
+                : ProcessingStatus.PROCESSING,
             sha256: streamRes.sha256Hex,
             etag: head.info.etag,
             ...(variantsJsonPayload ? { variantsJson: variantsJsonPayload } : {}),
             rowVersion: { increment: 1 },
           },
         });
+        if (isVideoReconcile) {
+          await tx.mediaProcessingJob.upsert({
+            where: {
+              idempotencyKey: `TRANSCODE_VIDEO:${session.mediaAsset.uuid}`,
+            },
+            create: {
+              mediaAssetId: session.mediaAssetId,
+              jobType: 'TRANSCODE_VIDEO',
+              status: 'PENDING',
+              priority: 40,
+              workerType: 'HEAVY_VIDEO',
+              idempotencyKey: `TRANSCODE_VIDEO:${session.mediaAsset.uuid}`,
+              payloadJson: JSON.stringify({
+                assetUuid: session.mediaAsset.uuid,
+                sourceOrigin: 'R2_ORIGINAL',
+                originalStorageKey: session.r2TempKey!,
+                contentType: normalized.contentType,
+              }),
+            },
+            update: {},
+          });
+        }
       });
 
       return {
@@ -1788,11 +1810,13 @@ export class DirectUploadService {
     const normalized = normalizeSniffForKind(sniff!, snap.kind);
     const playable = isOriginalMimePlayable(normalized.contentType, snap.kind);
 
-    // للملفات الكبيرة Multipart: جدولة مهمة VERIFY_ORIGINAL وإبقاء original_status = UPLOADING
+    // للملفات الكبيرة Multipart أو أي فيديو (R4: توحيد كل الفيديو عبر VERIFY_ORIGINAL 80 ← TRANSCODE_VIDEO 40)
     if (
-      snap.uploadTransport === 'DIRECT_R2_MULTIPART' &&
-      expectedSize >= d.syncVerifyMaxBytes
+      snap.kind === MediaKind.VIDEO ||
+      (snap.uploadTransport === 'DIRECT_R2_MULTIPART' &&
+        expectedSize >= d.syncVerifyMaxBytes)
     ) {
+      const verifyPriority = snap.kind === MediaKind.VIDEO ? 80 : 100;
       await this.prisma.$transaction(async (tx) => {
         const res = await tx.mediaUploadSession.updateMany({
           where: {
@@ -1831,7 +1855,7 @@ export class DirectUploadService {
             mediaAssetId: snap.assetId,
             jobType: VERIFY_ORIGINAL_JOB,
             status: 'PENDING',
-            priority: 100,
+            priority: verifyPriority,
             workerType: 'LIGHT_MEDIA',
             idempotencyKey: `${VERIFY_ORIGINAL_JOB}:${snap.assetUuid}`,
             payloadJson: JSON.stringify({

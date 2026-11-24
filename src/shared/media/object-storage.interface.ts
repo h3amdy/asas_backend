@@ -127,6 +127,14 @@ export interface ObjectStorageProvider {
     range?: { start: number; end?: number },
   ): Promise<Readable>;
 
+  /** ينزّل الكائن بالتدفق إلى ملف محلي عبر ملف جزئي ويتحقق من الحجم و SHA-256 قبل rename الذرّي. */
+  downloadToFile?(
+    key: string,
+    destPath: string,
+    expected: LocalFileDigest,
+    options?: TransferOptions,
+  ): Promise<LocalFileDigest>;
+
   /** حذف كائن واحد. غياب الكائن لا يُعد خطأً. */
   deleteObject(key: string): Promise<void>;
 }

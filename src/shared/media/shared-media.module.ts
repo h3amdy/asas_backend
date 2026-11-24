@@ -23,6 +23,8 @@ import { MediaR2MigrationService } from './media-r2-migration.service';
 import { B5BackupProtectionService } from './b5-backup-protection.service';
 import { DirectUploadService } from './direct-upload.service';
 import { MediaBackfillService } from './media-backfill.service';
+import { ResourceGuardService } from './worker/resource-guard.service';
+import { TranscodeSlotLockService } from './worker/transcode-slot-lock.service';
 
 /**
  * 🎬 وحدة الوسائط المشتركة
@@ -67,6 +69,8 @@ import { MediaBackfillService } from './media-backfill.service';
     B5BackupProtectionService,
     DirectUploadService,
     MediaBackfillService,
+    ResourceGuardService,
+    TranscodeSlotLockService,
   ],
   exports: [
     StorageService,
@@ -91,6 +95,8 @@ import { MediaBackfillService } from './media-backfill.service';
     B5BackupProtectionService,
     DirectUploadService,
     MediaBackfillService,
+    ResourceGuardService,
+    TranscodeSlotLockService,
   ],
 })
 export class SharedMediaModule {}

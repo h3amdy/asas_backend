@@ -193,6 +193,19 @@ export async function buildMediaAssetStatusResponse(
       .filter(([, rec]) => rec?.status === 'VERIFIED')
       .map(([tier]) => tier);
 
+    let errorCode: string | null = null;
+    if (String(asset.processingStatus) === 'ERROR') {
+      const latestErrJob = await prisma.mediaProcessingJob.findFirst({
+        where: {
+          mediaAssetId: asset.id,
+          jobType: 'TRANSCODE_VIDEO',
+        },
+        orderBy: { id: 'desc' },
+        select: { lastError: true },
+      });
+      errorCode = extractSafeErrorCode(latestErrJob?.lastError);
+    }
+
     return {
       asset_uuid: asset.uuid,
       kind: asset.kind,
@@ -203,7 +216,7 @@ export async function buildMediaAssetStatusResponse(
       preferred_variant:
         asset.preferredVariant ?? manifest.preferred_variant ?? null,
       duration_sec: asset.durationSec ?? null,
-      error_code: null,
+      error_code: errorCode,
     };
   }
 

@@ -11,7 +11,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { Injectable, Logger } from '@nestjs/common';
-import { ProcessingStatus } from '@prisma/client';
+import { MediaKind, ProcessingStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import {
   isSniffCompatibleWithKind,
@@ -147,6 +147,8 @@ export class VerifyOriginalProcessor {
       }
 
       // 4. تثبيت ORIGINAL_STORED + OBJECT_VERIFIED تحت السياج الأربعي
+      //    وعند VIDEO: جدولة TRANSCODE_VIDEO (أولوية 40) عبر المسار الثقيل
+      const isVideoAsset = assetMeta.kind === MediaKind.VIDEO;
       const now = new Date();
       const variantsJsonPayload = playable
         ? JSON.stringify({
@@ -171,10 +173,12 @@ export class VerifyOriginalProcessor {
             originalSha256: streamed.sha256Hex,
             originalSizeBytes: BigInt(payload.expectedSizeBytes),
             originalContentType: normalized.contentType,
-            variantsStatus: 'NOT_REQUIRED',
-            processingStatus: playable
-              ? ProcessingStatus.DONE
-              : ProcessingStatus.PROCESSING,
+            variantsStatus: isVideoAsset ? 'PENDING' : 'NOT_REQUIRED',
+            processingStatus: isVideoAsset
+              ? ProcessingStatus.PENDING
+              : playable
+                ? ProcessingStatus.DONE
+                : ProcessingStatus.PROCESSING,
             sha256: streamed.sha256Hex,
             etag: head.info.etag,
             ...(variantsJsonPayload
@@ -198,6 +202,29 @@ export class VerifyOriginalProcessor {
             leaseUntil: null,
           },
         });
+        if (isVideoAsset) {
+          await tx.mediaProcessingJob.upsert({
+            where: {
+              idempotencyKey: `TRANSCODE_VIDEO:${assetMeta.uuid}`,
+            },
+            create: {
+              mediaAssetId: job.media_asset_id,
+              jobType: 'TRANSCODE_VIDEO',
+              status: 'PENDING',
+              priority: 40,
+              workerType: 'HEAVY_VIDEO',
+              idempotencyKey: `TRANSCODE_VIDEO:${assetMeta.uuid}`,
+              payloadJson: JSON.stringify({
+                assetUuid: assetMeta.uuid,
+                sourceOrigin: 'R2_ORIGINAL',
+                originalStorageKey: payload.r2Key,
+                contentType: normalized.contentType,
+                sizeBytes: payload.expectedSizeBytes,
+              }),
+            },
+            update: {},
+          });
+        }
       });
     } catch (err) {
       if (err instanceof LeaseLostError) {

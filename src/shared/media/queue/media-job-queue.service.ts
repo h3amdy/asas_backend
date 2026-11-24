@@ -189,32 +189,56 @@ export class MediaJobQueueService {
 
   /**
    * 1. سحب المهمة الذرّي (Atomic Claim via ORDER BY ... LIMIT 1 FOR UPDATE SKIP LOCKED).
-   * - يزيد fencing_token بمقدار +1.
-   * - لا يزيد attempt_count مطلقاً عند السحب (v1.7 §1).
+   * - يدعم حصر أنواع المهام (allowedJobTypes) لفصل Fast Lane عن Heavy Lane (R2).
+   * - يزيد fencing_token بمقدار +1، ولا يزيد attempt_count مطلقاً عند السحب (v1.7 §1).
    */
   async claimNextJob(
     workerId: string,
     leaseSec: number = this.config.workerLeaseSec,
+    options?: { allowedJobTypes?: string[] },
   ): Promise<ClaimedJobRow | null> {
-    const rows = await this.prisma.$queryRaw<ClaimedJobRow[]>`
-      UPDATE media_processing_jobs
-      SET status = 'PROCESSING',
-          fencing_token = fencing_token + 1,
-          locked_by = ${workerId},
-          lease_until = now() + (${String(leaseSec)} || ' seconds')::interval,
-          heartbeat_at = now(),
-          updated_at = now()
-      WHERE id = (
-        SELECT id
-        FROM media_processing_jobs
-        WHERE status IN ('PENDING', 'RETRYING')
-          AND next_retry_at <= now()
-        ORDER BY priority DESC, next_retry_at ASC, id ASC
-        LIMIT 1
-        FOR UPDATE SKIP LOCKED
-      )
-      RETURNING *
-    `;
+    const allowedTypes = options?.allowedJobTypes?.filter((t) => t.length > 0);
+    const rows =
+      allowedTypes && allowedTypes.length > 0
+        ? await this.prisma.$queryRaw<ClaimedJobRow[]>`
+            UPDATE media_processing_jobs
+            SET status = 'PROCESSING',
+                fencing_token = fencing_token + 1,
+                locked_by = ${workerId},
+                lease_until = now() + (${String(leaseSec)} || ' seconds')::interval,
+                heartbeat_at = now(),
+                updated_at = now()
+            WHERE id = (
+              SELECT id
+              FROM media_processing_jobs
+              WHERE status IN ('PENDING', 'RETRYING')
+                AND next_retry_at <= now()
+                AND job_type = ANY(${allowedTypes}::text[])
+              ORDER BY priority DESC, next_retry_at ASC, id ASC
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+            )
+            RETURNING *
+          `
+        : await this.prisma.$queryRaw<ClaimedJobRow[]>`
+            UPDATE media_processing_jobs
+            SET status = 'PROCESSING',
+                fencing_token = fencing_token + 1,
+                locked_by = ${workerId},
+                lease_until = now() + (${String(leaseSec)} || ' seconds')::interval,
+                heartbeat_at = now(),
+                updated_at = now()
+            WHERE id = (
+              SELECT id
+              FROM media_processing_jobs
+              WHERE status IN ('PENDING', 'RETRYING')
+                AND next_retry_at <= now()
+              ORDER BY priority DESC, next_retry_at ASC, id ASC
+              LIMIT 1
+              FOR UPDATE SKIP LOCKED
+            )
+            RETURNING *
+          `;
 
     return rows[0] ?? null;
   }

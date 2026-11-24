@@ -36,8 +36,11 @@ import {
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { createReadStream, promises as fsp } from 'fs';
-import { Readable } from 'stream';
+import { createHash, randomUUID } from 'crypto';
+import { createReadStream, createWriteStream, promises as fsp } from 'fs';
+import * as path from 'path';
+import { Readable, Transform } from 'stream';
+import { pipeline } from 'stream/promises';
 import { R2Credentials, VideoMediaConfig } from './video-media.config';
 import {
   CopyObjectOptions,
@@ -477,6 +480,90 @@ export class R2StorageProvider
       return res.Body as Readable;
     } catch (err) {
       throw classifyStorageError(err, 'r2.get');
+    }
+  }
+
+  /**
+   * M3-1: تنزيل الكائن بالتدفق إلى ملف محلي مؤقت `.part` مع حساب SHA-256 بالمرور،
+   * والتحقق الصارم من الحجم والبصمة قبل `rename` الذرّي إلى `destPath`.
+   */
+  async downloadToFile(
+    key: string,
+    destPath: string,
+    expected: LocalFileDigest,
+    options: TransferOptions = {},
+  ): Promise<LocalFileDigest> {
+    assertValidObjectKey(key);
+    const { client, bucket } = this.getClient();
+    const signal = options.abortSignal;
+    const expectedSha = expected.sha256Hex.trim().toLowerCase();
+
+    await fsp.mkdir(path.dirname(destPath), { recursive: true });
+    const partPath = `${destPath}.part-${randomUUID()}`;
+
+    try {
+      const res = await client.send(
+        new GetObjectCommand({ Bucket: bucket, Key: key }),
+        { abortSignal: signal },
+      );
+      const body = res.Body as Readable | undefined;
+      if (!body) {
+        throw new StorageOperationError(
+          'NOT_FOUND',
+          'EMPTY_OBJECT_BODY',
+          false,
+          404,
+          'r2.download',
+        );
+      }
+
+      const hash = createHash('sha256');
+      let bytesRead = 0;
+      const meter = new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          bytesRead += chunk.length;
+          hash.update(chunk);
+          options.onProgress?.(bytesRead);
+          cb(null, chunk);
+        },
+      });
+
+      await pipeline(body, meter, createWriteStream(partPath, { flags: 'wx' }), {
+        signal,
+      });
+
+      const actualHex = hash.digest('hex');
+      if (bytesRead !== expected.sizeBytes) {
+        throw new StorageOperationError(
+          'INTEGRITY',
+          'SIZE_MISMATCH',
+          false,
+          undefined,
+          'r2.download',
+        );
+      }
+      if (actualHex !== expectedSha) {
+        throw new StorageOperationError(
+          'INTEGRITY',
+          'SHA256_MISMATCH',
+          false,
+          undefined,
+          'r2.download',
+        );
+      }
+
+      await fsp.rename(partPath, destPath);
+      return {
+        sizeBytes: bytesRead,
+        sha256Hex: actualHex,
+        sha256Base64: Buffer.from(actualHex, 'hex').toString('base64'),
+      };
+    } catch (err) {
+      await fsp.rm(partPath, { force: true }).catch(() => undefined);
+      if (err instanceof StorageOperationError) {
+        throw err;
+      }
+      throw classifyStorageError(err, 'r2.download', signal);
     }
   }
 

@@ -15,6 +15,7 @@
 
 import { Injectable, Logger } from '@nestjs/common';
 import { execFile } from 'child_process';
+import { inspectMp4Faststart } from './mp4-faststart.util';
 import { VideoMediaConfig } from './video-media.config';
 
 /** نتيجة فحص ffprobe */
@@ -45,6 +46,16 @@ export interface VideoInfo {
   isSilent: boolean;
   /** زاوية الدوران المستخرجة (0, 90, 180, 270) */
   rotation: number;
+  /** تنسيق البكسل (مثل yuv420p) */
+  pixFmt?: string | null;
+  /** ملف تعريف الترميز (مثل High / Main / Baseline) */
+  profile?: string | null;
+  /** مستوى الترميز (مثل 40 / 41 أو null) */
+  level?: number | null;
+  /** معدل البت (bps) لمسار الفيديو أو الحاوية */
+  bitRate?: number | null;
+  /** هل صندوق moov قبل mdat؟ */
+  hasFaststart?: boolean;
 }
 
 /** مواصفة جودة مستهدفة في سلم التحويل (بدون تكبير، أبعاد زوجية، مراعاة الأفقي/العمودي) */
@@ -147,7 +158,11 @@ export class FfprobeService {
       };
     }
 
-    return this.analyzeProbeJson(rawOutput);
+    const result = this.analyzeProbeJson(rawOutput);
+    if (result.valid && result.info) {
+      result.info.hasFaststart = await inspectMp4Faststart(filePath);
+    }
+    return result;
   }
 
   /**
@@ -277,6 +292,23 @@ export class FfprobeService {
       );
     }
 
+    const pixFmt =
+      typeof vs?.pix_fmt === 'string' && vs.pix_fmt.trim()
+        ? vs.pix_fmt.trim().toLowerCase()
+        : null;
+    const profile =
+      typeof vs?.profile === 'string' && vs.profile.trim()
+        ? vs.profile.trim().toLowerCase()
+        : null;
+    const rawLevel = Number(vs?.level);
+    const level =
+      Number.isFinite(rawLevel) && rawLevel > 0 ? rawLevel : null;
+    const rawStreamBitRate = Number(vs?.bit_rate ?? format?.bit_rate);
+    const bitRate =
+      Number.isFinite(rawStreamBitRate) && rawStreamBitRate > 0
+        ? Math.round(rawStreamBitRate)
+        : null;
+
     const info: VideoInfo = {
       width,
       height,
@@ -287,6 +319,11 @@ export class FfprobeService {
       formatName,
       isSilent,
       rotation,
+      pixFmt,
+      profile,
+      level,
+      bitRate,
+      hasFaststart: false,
     };
 
     return {
@@ -468,6 +505,10 @@ export interface FfprobeStream {
   index?: number;
   codec_type?: string;
   codec_name?: string;
+  pix_fmt?: string;
+  profile?: string;
+  level?: number | string;
+  bit_rate?: string | number;
   width?: number;
   height?: number;
   duration?: string | number;

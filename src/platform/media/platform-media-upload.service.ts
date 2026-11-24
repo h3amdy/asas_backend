@@ -75,13 +75,27 @@ export class PlatformMediaUploadService {
     const kind = dto.kind;
 
     if (kind === MediaKind.VIDEO) {
-      // §4.3: 503 ← 403 (PLATFORM_ADMIN أو PLATFORM_TEACHER مسند) ← 400 ← 507
+      // §4.3: 503 ← 403 (PLATFORM_ADMIN أو PLATFORM_TEACHER مسند) ← 400 ← 507 أو DIRECT_R2
       this.video.assertFeatureEnabled();
       await this.accessPolicy.assertPlatformUploadAllowed(
         { platformUserId: actor.platformUserId, role: actor.role },
         kind,
         { subjectUuid: dto.subjectUuid, lessonUuid: dto.lessonUuid },
       );
+      if (
+        this.directUpload?.shouldUseDirectR2(dto, {
+          ownerType: 'PLATFORM',
+          schoolUuid: null,
+        })
+      ) {
+        return this.directUpload.initDirectSession(dto, {
+          ownerType: 'PLATFORM',
+          schoolId: null,
+          schoolUuid: null,
+          uploaderUserId: null,
+          platformUserId: actor.platformUserId,
+        });
+      }
       return this.video.initVideoSession({
         ownerType: 'PLATFORM',
         schoolId: null,

@@ -146,7 +146,7 @@ export class DiskSpaceGuardService {
   async snapshot(tx: Prisma.TransactionClient): Promise<DiskSpaceSnapshot> {
     const actualFreeBytes = await this.measureFreeBytes();
 
-    // كل الجلسات النشطة تستهلك /storage/tmp (أياً كان نوعها)، والعدّ للفيديو فقط
+    // جلسات VPS_CHUNKED النشطة وحدها تستهلك قرص الخادم المؤقت (DIRECT_R2 يرفع لـ R2 مباشرةً: 0 بايت محلياً)
     const uploads = await tx.$queryRaw<
       Array<{ reserved: bigint | null; video_count: bigint | null }>
     >`
@@ -156,6 +156,7 @@ export class DiskSpaceGuardService {
       FROM media_upload_sessions
       WHERE status IN ('INITIATED', 'UPLOADING')
         AND expires_at > now()
+        AND (upload_transport IS NULL OR upload_transport = 'VPS_CHUNKED')
     `;
     const jobs = await tx.$queryRaw<Array<{ cnt: bigint | null }>>`
       SELECT COUNT(*)::bigint AS cnt

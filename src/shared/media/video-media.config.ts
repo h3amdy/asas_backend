@@ -67,7 +67,7 @@ export const DEFAULT_COMPLETE_MAX_ATTEMPTS = 3; // E1 cap
 export const DEFAULT_DIRECT_SYNC_VERIFY_MAX_BYTES = 20 * 1024 * 1024; // >= 20 MiB -> VERIFY_ORIGINAL worker
 
 export interface DirectUploadSettings {
-  kinds: MediaR2RolloutKind[];
+  kinds: MediaDirectUploadKind[];
   owners: MediaR2RolloutOwner[];
   schoolUuids: string[];
   multipartThresholdBytes: number;
@@ -313,6 +313,16 @@ export interface VideoMediaSettings {
 /** الأنواع غير الفيديو التي يمكن توجيهها إلى R2 عبر MEDIA_R2_KINDS */
 export const MEDIA_R2_ROLLOUT_KINDS = ['IMAGE', 'AUDIO', 'DOCUMENT'] as const;
 export type MediaR2RolloutKind = (typeof MEDIA_R2_ROLLOUT_KINDS)[number];
+
+/** M3: الأنواع المسموحة في MEDIA_DIRECT_UPLOAD_KINDS (تضيف VIDEO مع الإبقاء على B4 لغير الفيديو) */
+export const MEDIA_DIRECT_UPLOAD_ALLOWED_KINDS = [
+  'IMAGE',
+  'AUDIO',
+  'DOCUMENT',
+  'VIDEO',
+] as const;
+export type MediaDirectUploadKind =
+  (typeof MEDIA_DIRECT_UPLOAD_ALLOWED_KINDS)[number];
 
 /** المالكون المسموحون في MEDIA_R2_OWNERS */
 export const MEDIA_R2_ROLLOUT_OWNERS = ['PLATFORM', 'SCHOOL'] as const;
@@ -618,9 +628,9 @@ export function assertSafeR2SandboxEnvironment(
 }
 
 /**
- * M2 — دالة نقية لتحليل إعدادات الرفع المباشر إلى R2 (غير الفيديو) وبروتوكول E1.
+ * M2/M3 — دالة نقية لتحليل إعدادات الرفع المباشر إلى R2 وبروتوكول E1.
  * - القيمة الافتراضية لـ MEDIA_DIRECT_UPLOAD_KINDS فارغة (معطّل افتراضياً).
- * - القيمة VIDEO تُتجاهل دائماً في M2 (يبقى الفيديو على VPS_CHUNKED).
+ * - في M3: يُسمح بـ VIDEO في MEDIA_DIRECT_UPLOAD_KINDS لكن تفعيله يظل محكوماً بـ VIDEO_UPLOAD_ENABLED=true.
  */
 export function parseDirectUploadConfig(env: Env): DirectUploadSettings {
   const problems: string[] = [];
@@ -631,22 +641,16 @@ export function parseDirectUploadConfig(env: Env): DirectUploadSettings {
       .map((v) => (upper ? v.trim().toUpperCase() : v.trim()))
       .filter((v) => v.length > 0);
 
-  const kinds: MediaR2RolloutKind[] = [];
+  const kinds: MediaDirectUploadKind[] = [];
   for (const value of splitList(env.MEDIA_DIRECT_UPLOAD_KINDS)) {
-    if (value === 'VIDEO') {
-      notes.push(
-        'MEDIA_DIRECT_UPLOAD_KINDS: القيمة VIDEO تُتجاهل في M2 — يبقى الفيديو 100% على VPS_CHUNKED.',
-      );
-      continue;
-    }
-    if (!(MEDIA_R2_ROLLOUT_KINDS as readonly string[]).includes(value)) {
+    if (!(MEDIA_DIRECT_UPLOAD_ALLOWED_KINDS as readonly string[]).includes(value)) {
       problems.push(
-        `MEDIA_DIRECT_UPLOAD_KINDS: قيمة غير معروفة "${value}" (المسموح في M2: ${MEDIA_R2_ROLLOUT_KINDS.join(', ')}).`,
+        `MEDIA_DIRECT_UPLOAD_KINDS: قيمة غير معروفة "${value}" (المسموح: ${MEDIA_DIRECT_UPLOAD_ALLOWED_KINDS.join(', ')}).`,
       );
       continue;
     }
-    if (!kinds.includes(value as MediaR2RolloutKind)) {
-      kinds.push(value as MediaR2RolloutKind);
+    if (!kinds.includes(value as MediaDirectUploadKind)) {
+      kinds.push(value as MediaDirectUploadKind);
     }
   }
 
@@ -974,8 +978,8 @@ export class VideoMediaConfig implements OnModuleInit {
   }
 
   /**
-   * M2 — التحقق من أهلية الرفع المباشر إلى R2 وفق أعلام الخادم وقواعد المرحلة M2:
-   * - VIDEO مرفوض دائماً في M2 (يبقى 100% على VPS_CHUNKED).
+   * M2/M3 — التحقق من أهلية الرفع المباشر إلى R2 وفق أعلام الخادم وقواعد التدرج:
+   * - VIDEO يتطلب أيضاً VIDEO_UPLOAD_ENABLED=true (Kill-Switch العام) + VIDEO ضمن MEDIA_DIRECT_UPLOAD_KINDS.
    * - DOCUMENT مرفوض للمدارس (PLATFORM فقط).
    * - إذا MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS غير فارغة عند owner=SCHOOL، يجب أن ينتمي schoolUuid للقائمة.
    */
@@ -987,10 +991,10 @@ export class VideoMediaConfig implements OnModuleInit {
     if (this.parsed.r2 === null) return false;
     const k = String(params.kind).toUpperCase();
     const o = String(params.ownerType).toUpperCase();
-    if (k === 'VIDEO') return false;
+    if (k === 'VIDEO' && !this.isUploadEnabled) return false;
     if (k === 'DOCUMENT' && o !== 'PLATFORM') return false;
     const d = this.parsed.directUpload;
-    if (!d.kinds.includes(k as MediaR2RolloutKind)) return false;
+    if (!d.kinds.includes(k as MediaDirectUploadKind)) return false;
     if (!d.owners.includes(o as MediaR2RolloutOwner)) return false;
     if (o === 'SCHOOL' && d.schoolUuids.length > 0) {
       if (!params.schoolUuid || !d.schoolUuids.includes(params.schoolUuid)) {
@@ -998,6 +1002,76 @@ export class VideoMediaConfig implements OnModuleInit {
       }
     }
     return true;
+  }
+
+  get workerLightConcurrency(): number {
+    return readBoundedInt(
+      this.envRef,
+      'MEDIA_WORKER_LIGHT_CONCURRENCY',
+      2,
+      1,
+      8,
+      [],
+    );
+  }
+
+  get transcodeGlobalConcurrency(): number {
+    return readBoundedInt(
+      this.envRef,
+      'MEDIA_TRANSCODE_GLOBAL_CONCURRENCY',
+      1,
+      1,
+      1,
+      [],
+    );
+  }
+
+  get transcodeLockWatchdogMs(): number {
+    return readBoundedInt(
+      this.envRef,
+      'MEDIA_TRANSCODE_LOCK_WATCHDOG_MS',
+      10_000,
+      1_000,
+      120_000,
+      [],
+    );
+  }
+
+  get transcodeLockProbeTimeoutMs(): number {
+    return readBoundedInt(
+      this.envRef,
+      'MEDIA_TRANSCODE_LOCK_PROBE_TIMEOUT_MS',
+      5_000,
+      500,
+      60_000,
+      [],
+    );
+  }
+
+  get ffmpegNice(): number {
+    return readBoundedInt(this.envRef, 'MEDIA_FFMPEG_NICE', 15, 0, 19, []);
+  }
+
+  get ffmpegIoniceClass(): number {
+    return readBoundedInt(
+      this.envRef,
+      'MEDIA_FFMPEG_IONICE_CLASS',
+      2,
+      1,
+      3,
+      [],
+    );
+  }
+
+  get ffmpegIoniceLevel(): number {
+    return readBoundedInt(
+      this.envRef,
+      'MEDIA_FFMPEG_IONICE_LEVEL',
+      7,
+      0,
+      7,
+      [],
+    );
   }
 
   /**
