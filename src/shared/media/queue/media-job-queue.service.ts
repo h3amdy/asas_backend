@@ -127,32 +127,50 @@ export function parseJobStepState(
 
 /**
  * يستخرج مجموعة جميع مفاتيح التخزين المعتمدة حالياً في MediaAsset.variantsJson
- * لحمايتها الصارمة من أي حذف في ماسح الأجيال اليتيمة.
+ * و original_storage_key (يدعم البنية المسطحة والمتداخلة للفيديو معاً)
+ * لحمايتها الصارمة في B5 و ماسح الأجيال اليتيمة و DeleteObjectsProcessor.
  */
 export function extractAdoptedStorageKeys(
   variantsJsonRaw: string | null | undefined,
+  originalStorageKey?: string | null,
 ): Set<string> {
   const adopted = new Set<string>();
+  const addIfNonEmpty = (val: unknown) => {
+    if (typeof val === 'string' && val.trim().length > 0) {
+      adopted.add(val.trim());
+    }
+  };
+  addIfNonEmpty(originalStorageKey);
   if (!variantsJsonRaw) return adopted;
   try {
-    const data = JSON.parse(variantsJsonRaw) as Record<string, unknown>;
-    const thumb = data.thumb as Record<string, unknown> | undefined;
-    if (typeof thumb?.storage_key === 'string' && thumb.storage_key) {
-      adopted.add(thumb.storage_key);
+    const data = JSON.parse(variantsJsonRaw) as unknown;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return adopted;
     }
-    const variants = data.variants as
+    const obj = data as Record<string, unknown>;
+
+    // 1) البنية المتداخلة للفيديو: { thumb, source, variants: { 360p, 480p, 720p, ... } }
+    const nestedVariants = obj.variants as
       | Record<string, Record<string, unknown>>
       | undefined;
-    if (variants && typeof variants === 'object') {
-      for (const v of Object.values(variants)) {
-        if (typeof v?.storage_key === 'string' && v.storage_key) {
-          adopted.add(v.storage_key);
+    if (
+      nestedVariants &&
+      typeof nestedVariants === 'object' &&
+      !Array.isArray(nestedVariants)
+    ) {
+      for (const v of Object.values(nestedVariants)) {
+        if (v && typeof v === 'object') {
+          addIfNonEmpty(v.storage_key);
         }
       }
     }
-    const source = data.source as Record<string, unknown> | undefined;
-    if (typeof source?.storage_key === 'string' && source.storage_key) {
-      adopted.add(source.storage_key);
+
+    // 2) البنية المسطحة + الحقول العليا (original/medium/small/low/thumb/source)
+    for (const [key, entry] of Object.entries(obj)) {
+      if (key === 'variants') continue;
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        addIfNonEmpty((entry as Record<string, unknown>).storage_key);
+      }
     }
   } catch {
     // تجاهل JSON غير صالح
@@ -191,7 +209,7 @@ export class MediaJobQueueService {
         FROM media_processing_jobs
         WHERE status IN ('PENDING', 'RETRYING')
           AND next_retry_at <= now()
-        ORDER BY next_retry_at ASC, id ASC
+        ORDER BY priority DESC, next_retry_at ASC, id ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
       )

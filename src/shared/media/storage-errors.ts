@@ -69,8 +69,14 @@ const INTEGRITY_ERROR_NAMES = new Set([
   'BadDigest',
   'InvalidDigest',
   'XAmzContentSHA256Mismatch',
+  'InvalidPart',
+  'InvalidPartOrder',
 ]);
-const NOT_FOUND_ERROR_NAMES = new Set(['NotFound', 'NoSuchKey']);
+const NON_RETRYABLE_INTEGRITY_NAMES = new Set([
+  'InvalidPart',
+  'InvalidPartOrder',
+]);
+const NOT_FOUND_ERROR_NAMES = new Set(['NotFound', 'NoSuchKey', 'NoSuchUpload']);
 
 interface SdkLikeError {
   name?: string;
@@ -129,7 +135,7 @@ export function classifyStorageError(
     return new StorageOperationError(
       'INTEGRITY',
       name,
-      true,
+      !NON_RETRYABLE_INTEGRITY_NAMES.has(name),
       status,
       operation,
     );

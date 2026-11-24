@@ -23,6 +23,17 @@ import {
 } from '@nestjs/common';
 import { MediaKind, MediaUploadStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  ActiveDeletionLeaseHandle,
+  B5BackupProtectionService,
+  DeletionLeaseLostError,
+} from '../../shared/media/b5-backup-protection.service';
+import {
+  DirectUploadService,
+  POST_SEND_PHASES,
+  TERMINAL_SESSION_STATUSES,
+} from '../../shared/media/direct-upload.service';
+import { R2StorageProvider } from '../../shared/media/r2-storage.provider';
 import { StorageService } from '../../shared/media/storage.service';
 import { MediaAccessPolicyService } from '../../shared/media/media-access-policy.service';
 import { MediaLifecycleService } from '../../shared/media/media-lifecycle.service';
@@ -48,6 +59,9 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
     private readonly storage: StorageService,
     @Optional() lifecycle?: MediaLifecycleService,
     @Optional() config?: VideoMediaConfig,
+    @Optional() private readonly r2?: R2StorageProvider,
+    @Optional() private readonly b5Protection?: B5BackupProtectionService,
+    @Optional() private readonly directUpload?: DirectUploadService,
   ) {
     this.lifecycle =
       lifecycle ??
@@ -56,12 +70,10 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleInit() {
-    // كل ساعة: تنظيف sessions المنتهية
+    // كل ساعة: تنظيف sessions المنتهية + طابور تعويض R2 + استرداد COMPLETING العالقة
     this.hourlyInterval = setInterval(
       () => {
-        void this.cleanupExpiredSessions().catch((e: unknown) =>
-          this.logger.error('Hourly cleanup failed:', e),
-        );
+        void this.runHourlyMaintenanceCycle();
       },
       60 * 60 * 1000, // 1 hour
     );
@@ -79,14 +91,24 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
     // Run initial cleanup after 5 minutes (let app settle)
     setTimeout(
       () => {
-        void this.cleanupExpiredSessions().catch((e: unknown) =>
-          this.logger.error('Initial cleanup failed:', e),
-        );
+        void this.runHourlyMaintenanceCycle();
       },
       5 * 60 * 1000,
     );
 
     this.logger.log('🧹 Media cleanup service started');
+  }
+
+  async runHourlyMaintenanceCycle(): Promise<void> {
+    await this.cleanupExpiredSessions().catch((e: unknown) =>
+      this.logger.error('Hourly expired-session cleanup failed:', e),
+    );
+    await this.processOrphanCleanupQueue().catch((e: unknown) =>
+      this.logger.error('Hourly orphan-cleanup queue failed:', e),
+    );
+    await this.directUpload?.recoverStaleCompletingSessions().catch((e: unknown) =>
+      this.logger.error('Hourly stale-completing recovery failed:', e),
+    );
   }
 
   onModuleDestroy() {
@@ -108,7 +130,11 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
       where: {
         expiresAt: { lt: now },
         status: {
-          notIn: [MediaUploadStatus.COMPLETED, MediaUploadStatus.CANCELED],
+          notIn: [
+            MediaUploadStatus.COMPLETED,
+            MediaUploadStatus.CANCELED,
+            MediaUploadStatus.RECONCILIATION_REQUIRED,
+          ],
         },
       },
       include: {
@@ -125,8 +151,22 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
 
     let cleaned = 0;
     for (const session of expiredSessions) {
+      if (session.completeRequestStartedAt != null) {
+        continue;
+      }
       try {
-        const runInTx = async (tx: Prisma.TransactionClient) => {
+        type TxCancelOutcome =
+          | { canceled: false }
+          | {
+              canceled: true;
+              uploadTransport: string;
+              r2TempKey: string | null;
+              r2UploadId: string | null;
+            };
+
+        const runInTx = async (
+          tx: Prisma.TransactionClient,
+        ): Promise<TxCancelOutcome> => {
           if (typeof tx.$queryRaw === 'function') {
             const rows = await tx.$queryRaw<
               Array<{
@@ -134,9 +174,17 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
                 status: string;
                 expires_at: Date | string;
                 media_asset_id: number;
+                upload_transport: string | null;
+                r2_temp_key: string | null;
+                r2_upload_id: string | null;
+                complete_request_started_at: Date | string | null;
+                completion_phase: string | null;
+                completing_lease_until: Date | string | null;
               }>
             >`
-              SELECT id, status::text AS status, expires_at, media_asset_id
+              SELECT id, status::text AS status, expires_at, media_asset_id,
+                     upload_transport, r2_temp_key, r2_upload_id,
+                     complete_request_started_at, completion_phase, completing_lease_until
               FROM media_upload_sessions
               WHERE id = ${session.id}
               FOR UPDATE
@@ -144,11 +192,18 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
             const locked = rows[0];
             if (
               !locked ||
+              locked.complete_request_started_at != null ||
               locked.status === MediaUploadStatus.COMPLETED ||
               locked.status === MediaUploadStatus.CANCELED ||
+              locked.status === MediaUploadStatus.RECONCILIATION_REQUIRED ||
+              (locked.completion_phase != null &&
+                POST_SEND_PHASES.has(locked.completion_phase)) ||
+              (locked.status === MediaUploadStatus.COMPLETING &&
+                locked.completing_lease_until != null &&
+                new Date(locked.completing_lease_until) > now) ||
               new Date(locked.expires_at) >= now
             ) {
-              return false;
+              return { canceled: false };
             }
             await tx.mediaUploadSession.update({
               where: { id: locked.id },
@@ -174,16 +229,28 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
                 },
               });
             }
-            return true;
+            return {
+              canceled: true,
+              uploadTransport: locked.upload_transport ?? 'VPS_CHUNKED',
+              r2TempKey: locked.r2_temp_key,
+              r2UploadId: locked.r2_upload_id,
+            };
           }
 
           // Fallback لمحاكيات الاختبار البسيطة بدون $queryRaw
+          if (session.completeRequestStartedAt != null) {
+            return { canceled: false };
+          }
           const updated = await tx.mediaUploadSession.updateMany({
             where: {
               id: session.id,
               expiresAt: { lt: now },
               status: {
-                notIn: [MediaUploadStatus.COMPLETED, MediaUploadStatus.CANCELED],
+                notIn: [
+                  MediaUploadStatus.COMPLETED,
+                  MediaUploadStatus.CANCELED,
+                  MediaUploadStatus.RECONCILIATION_REQUIRED,
+                ],
               },
             },
             data: {
@@ -192,7 +259,7 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
             },
           });
           if (updated.count === 0) {
-            return false;
+            return { canceled: false };
           }
           if (session.mediaAsset && !session.mediaAsset.isDeleted) {
             await tx.mediaAsset.update({
@@ -203,10 +270,15 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
               },
             });
           }
-          return true;
+          return {
+            canceled: true,
+            uploadTransport: session.uploadTransport ?? 'VPS_CHUNKED',
+            r2TempKey: session.r2TempKey ?? null,
+            r2UploadId: session.r2UploadId ?? null,
+          };
         };
 
-        const canceled =
+        const outcome =
           typeof this.prisma.$transaction === 'function'
             ? await this.prisma.$transaction(runInTx, {
                 timeout: 15_000,
@@ -214,12 +286,22 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
               })
             : await runInTx(this.prisma as unknown as Prisma.TransactionClient);
 
-        if (!canceled) {
+        if (!outcome.canceled) {
           continue;
         }
 
-        // 2) حذف ملف .part المؤقت فقط بعد التزام المعاملة (W-064: لا يُلمس video-staging أبداً)
-        await this.storage.deleteTempFile(session.uuid);
+        // 2) تنظيف الأثر بعد التزام المعاملة (E1: لم يصل الطلب لمرحلة POST_SEND هنا مطلقاً)
+        if (outcome.uploadTransport !== 'VPS_CHUNKED' && outcome.r2TempKey) {
+          await this.cleanupExpiredDirectSessionR2({
+            key: outcome.r2TempKey,
+            uploadId: outcome.r2UploadId,
+            sessionId: session.id,
+            assetId: session.mediaAssetId,
+          });
+        } else {
+          // W-064: حذف ملف .part المؤقت فقط (لا يُلمس video-staging أبداً)
+          await this.storage.deleteTempFile(session.uuid);
+        }
 
         cleaned++;
       } catch (e: unknown) {
@@ -230,6 +312,235 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
 
     this.logger.log(`🧹 Cleaned ${cleaned} expired sessions`);
     return cleaned;
+  }
+
+  private async cleanupExpiredDirectSessionR2(params: {
+    key: string;
+    uploadId: string | null;
+    sessionId: number;
+    assetId: number;
+  }): Promise<void> {
+    let clean = false;
+    if (this.r2) {
+      let lease: ActiveDeletionLeaseHandle | null = null;
+      let b5Blocked = false;
+      try {
+        if (this.b5Protection) {
+          const leaseRes = await this.b5Protection.acquireDeletionLease({
+            keys: [params.key],
+            operation: 'EXPIRED_DIRECT_SESSION',
+            checkManifests: false,
+          });
+          if (!leaseRes.acquired) {
+            b5Blocked = true;
+          } else {
+            lease = leaseRes.lease;
+          }
+        }
+        if (!b5Blocked) {
+          if (params.uploadId) {
+            lease?.ensureActiveOrAbort();
+            await this.r2.abortMultipartUpload(params.key, params.uploadId);
+          }
+          lease?.ensureActiveOrAbort();
+          await this.r2.deleteObject(params.key);
+          const h = await this.r2.headObject(params.key);
+          clean = h.kind === 'NOT_FOUND';
+        }
+      } catch {
+        clean = false;
+      } finally {
+        await lease?.release();
+      }
+    }
+    if (!clean && this.prisma.mediaR2OrphanCleanup) {
+      await this.prisma.mediaR2OrphanCleanup.create({
+        data: {
+          storageKey: params.key,
+          r2UploadId: params.uploadId,
+          sessionId: params.sessionId,
+          assetId: params.assetId,
+          reason: 'SESSION_EXPIRED_PRE_SEND',
+          status: 'PENDING',
+        },
+      });
+    }
+  }
+
+  /**
+   * ①.ب معالجة طابور تعويض الأيتام (media_r2_orphan_cleanup — M2 E1 + B5)
+   * - يعالج فقط PENDING/RETRYING (لا يلمس HOLD_FOR_REVIEW أبداً).
+   * - يحظر الهدم على أي جلسة تحمل complete_request_started_at غير محسومة أو CLOSED_NOT_IN_R2.
+   * - يتحقق من قفل النسخ الاحتياطي B5 قبل حذف أي كائن R2.
+   * - لا يُوسم DONE إلا بعد إثبات HeadObject = 404 (NOT_FOUND).
+   */
+  async processOrphanCleanupQueue(now: Date = new Date()): Promise<{
+    processed: number;
+    cleaned: number;
+    deferredB5: number;
+    blockedE1: number;
+    retried: number;
+  }> {
+    if (!this.prisma.mediaR2OrphanCleanup) {
+      return { processed: 0, cleaned: 0, deferredB5: 0, blockedE1: 0, retried: 0 };
+    }
+
+    const rows = await this.prisma.mediaR2OrphanCleanup.findMany({
+      where: {
+        status: { in: ['PENDING', 'RETRYING'] },
+        nextRetryAt: { lte: now },
+      },
+      orderBy: { id: 'asc' },
+      take: CLEANUP_BATCH_SIZE,
+    });
+
+    let cleaned = 0;
+    let deferredB5 = 0;
+    let blockedE1 = 0;
+    let retried = 0;
+
+    for (const row of rows) {
+      // قاعدة E1 الصارمة: لا abort/delete لجلسة لها complete_request_started_at غير نهائية أو CLOSED_NOT_IN_R2
+      if (row.sessionId !== null && row.sessionId !== undefined) {
+        const sess = await this.prisma.mediaUploadSession.findUnique({
+          where: { id: row.sessionId },
+          select: {
+            status: true,
+            completeRequestStartedAt: true,
+            reconciliationDecision: true,
+          },
+        });
+        if (
+          sess &&
+          ((sess.completeRequestStartedAt !== null &&
+            (!TERMINAL_SESSION_STATUSES.has(sess.status) ||
+              sess.reconciliationDecision === 'CLOSED_NOT_IN_R2')) ||
+            sess.status === MediaUploadStatus.RECONCILIATION_REQUIRED)
+        ) {
+          await this.prisma.mediaR2OrphanCleanup.update({
+            where: { id: row.id },
+            data: {
+              status: 'HOLD_FOR_REVIEW',
+              lastError: 'BLOCKED_BY_E1_UNRESOLVED_OR_CLOSED_NOT_IN_R2',
+            },
+          });
+          blockedE1++;
+          continue;
+        }
+      }
+
+      // قفل وحاجز B5 ذرياً للنسخ الاحتياطي والاستعادة (تأجيل دون زيادة المحاولات)
+      let lease: ActiveDeletionLeaseHandle | null = null;
+      if (this.b5Protection) {
+        const b5Res =
+          typeof this.b5Protection.acquireDeletionLease === 'function'
+            ? await this.b5Protection.acquireDeletionLease({
+                keys: [row.storageKey],
+                operation: 'ORPHAN_CLEANUP',
+                checkManifests: true,
+                now,
+              })
+            : await (async () => {
+                const prot =
+                  await this.b5Protection!.isAnyKeyProtectedByBackup(
+                    [row.storageKey],
+                    now,
+                  );
+                return prot.protected
+                  ? { acquired: false as const, check: prot }
+                  : { acquired: true as const, lease: null };
+              })();
+
+        if (!b5Res.acquired) {
+          const isJobLock =
+            b5Res.check.reason === 'ACTIVE_BACKUP_JOB_IN_PROGRESS' ||
+            b5Res.check.reason === 'ACTIVE_RESTORE_JOB_IN_PROGRESS' ||
+            b5Res.check.reason === 'LEASE_ACQUIRE_FAILED';
+          await this.prisma.mediaR2OrphanCleanup.update({
+            where: { id: row.id },
+            data: {
+              status: 'RETRYING',
+              nextRetryAt: new Date(
+                now.getTime() + (isJobLock ? 5 * 60_000 : DAY_MS),
+              ),
+              lastError: `DEFERRED_B5_${b5Res.check.reason ?? 'BACKUP_LOCK'}`,
+            },
+          });
+          deferredB5++;
+          continue;
+        }
+        lease = b5Res.lease ?? null;
+      }
+
+      if (!this.r2) {
+        await lease?.release();
+        await this.prisma.mediaR2OrphanCleanup.update({
+          where: { id: row.id },
+          data: {
+            status: 'RETRYING',
+            nextRetryAt: new Date(now.getTime() + 5 * 60 * 1000),
+            lastError: 'R2_PROVIDER_UNAVAILABLE',
+          },
+        });
+        retried++;
+        continue;
+      }
+
+      try {
+        if (row.r2UploadId) {
+          lease?.ensureActiveOrAbort();
+          await this.r2.abortMultipartUpload(row.storageKey, row.r2UploadId);
+        }
+        lease?.ensureActiveOrAbort();
+        await this.r2.deleteObject(row.storageKey);
+        const h = await this.r2.headObject(row.storageKey);
+        if (h.kind === 'NOT_FOUND') {
+          await this.prisma.mediaR2OrphanCleanup.update({
+            where: { id: row.id },
+            data: { status: 'DONE', lastError: null },
+          });
+          cleaned++;
+        } else {
+          throw new Error(`HEAD_NOT_ABSENT_${h.kind}`);
+        }
+      } catch (err: unknown) {
+        if (err instanceof DeletionLeaseLostError) {
+          await this.prisma.mediaR2OrphanCleanup.update({
+            where: { id: row.id },
+            data: {
+              status: 'RETRYING',
+              nextRetryAt: new Date(now.getTime() + 5 * 60_000),
+              lastError: `DEFERRED_B5_${err.reasonCode}`,
+            },
+          });
+          deferredB5++;
+          continue;
+        }
+        const nextAttempt = row.attemptCount + 1;
+        const msg = err instanceof Error ? err.message : String(err);
+        const backoffMs = Math.min(DAY_MS, 60_000 * Math.pow(2, nextAttempt));
+        await this.prisma.mediaR2OrphanCleanup.update({
+          where: { id: row.id },
+          data: {
+            status: nextAttempt >= 12 ? 'FAILED' : 'RETRYING',
+            attemptCount: nextAttempt,
+            nextRetryAt: new Date(now.getTime() + backoffMs),
+            lastError: msg.slice(0, 500),
+          },
+        });
+        retried++;
+      } finally {
+        await lease?.release();
+      }
+    }
+
+    return {
+      processed: rows.length,
+      cleaned,
+      deferredB5,
+      blockedE1,
+      retried,
+    };
   }
 
   /**
@@ -518,7 +829,30 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
 
     let purged = 0;
     for (const candidate of deletedAssets) {
+      let lease: ActiveDeletionLeaseHandle | null = null;
       try {
+        if (
+          this.b5Protection &&
+          typeof this.b5Protection.acquireDeletionLease === 'function'
+        ) {
+          const leaseRes = await this.b5Protection.acquireDeletionLease({
+            keys: [],
+            operation: 'CLEANUP_DELETED_LOCAL',
+            checkManifests: false,
+          });
+          if (!leaseRes.acquired) {
+            this.logger.warn(
+              JSON.stringify({
+                event: 'LOCAL_CLEANUP_DEFERRED_B5_BACKUP_LOCK',
+                assetUuid: candidate.uuid,
+                reason: leaseRes.check.reason,
+              }),
+            );
+            continue;
+          }
+          lease = leaseRes.lease;
+        }
+
         const done = await this.prisma.$transaction(
           async (tx) => {
             const [locked] = await this.lifecycle.lockMediaAssetsForUpdate(tx, [
@@ -565,6 +899,7 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
             const ownerDir =
               asset.ownerType === 'PLATFORM' ? 'platform' : asset.school?.uuid;
             if (ownerDir) {
+              lease?.ensureActiveOrAbort();
               await this.storage.deleteAssetDir(ownerDir, candidate.uuid);
             }
 
@@ -578,8 +913,16 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
         );
         if (done) purged++;
       } catch (e: unknown) {
+        if (e instanceof DeletionLeaseLostError) {
+          this.logger.warn(
+            `Deferred local cleanup for asset ${candidate.uuid}: ${e.reasonCode}`,
+          );
+          continue;
+        }
         const msg = e instanceof Error ? e.message : String(e);
         this.logger.error(`Failed to purge asset ${candidate.uuid}: ${msg}`);
+      } finally {
+        await lease?.release();
       }
     }
 

@@ -1,9 +1,14 @@
 // src/shared/media/media-r2-migration.service.ts
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { MediaKind, ProcessingStatus } from '@prisma/client';
 import * as fs from 'fs';
 import * as path from 'path';
 import { PrismaService } from '../../prisma/prisma.service';
+import {
+  ActiveDeletionLeaseHandle,
+  B5BackupProtectionService,
+  DeletionLeaseLostError,
+} from './b5-backup-protection.service';
 import { StorageService } from './storage.service';
 import { R2StorageProvider } from './r2-storage.provider';
 import { HeadOutcome, LocalFileDigest, UploadResult } from './object-storage.interface';
@@ -81,6 +86,7 @@ export interface CleanupLocalReport {
   skippedR2NotVerified: number;
   skippedNoPostMigrationBackup: number;
   skippedSha256Mismatch: number;
+  skippedActiveBackupOrRestore: number;
   failedAssets: number;
   deletedFilesCount: number;
   freedBytes: number;
@@ -179,6 +185,7 @@ export class MediaR2MigrationService {
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly r2Storage: R2StorageProvider,
+    @Optional() private readonly b5Protection?: B5BackupProtectionService,
   ) {}
 
   async migrateLocalAssetsToR2(
@@ -461,6 +468,7 @@ export class MediaR2MigrationService {
       skippedR2NotVerified: 0,
       skippedNoPostMigrationBackup: 0,
       skippedSha256Mismatch: 0,
+      skippedActiveBackupOrRestore: 0,
       failedAssets: 0,
       deletedFilesCount: 0,
       freedBytes: 0,
@@ -679,39 +687,78 @@ export class MediaR2MigrationService {
             return;
           }
         } else {
+          // M2 §3.6: حظر الاعتماد على الحجم وحده عند غياب sha256 — لا حذف لأي ملف محلي دون بصمة موثقة
           this.logger.warn(
-            `Asset ${asset.uuid}: no SHA-256 recorded for key ${item.key}; falling back to size-only verification`,
+            `Cleanup skipped for asset ${asset.uuid}: missing SHA-256 for key ${item.key}; size-only verification forbidden`,
           );
+          report.skippedSha256Mismatch++;
+          return;
         }
       }
 
       // ───────────────────────────────────────────────────────────
-      // 5. حذف الملفات المحلية المُتحقق منها
+      // 5. حذف الملفات المحلية المُتحقق منها تحت حاجز B5
       // ───────────────────────────────────────────────────────────
+      let lease: ActiveDeletionLeaseHandle | null = null;
+      if (
+        !dryRun &&
+        this.b5Protection &&
+        typeof this.b5Protection.acquireDeletionLease === 'function'
+      ) {
+        const leaseRes = await this.b5Protection.acquireDeletionLease({
+          keys: [],
+          operation: 'CLEANUP_LOCAL',
+          checkManifests: false,
+        });
+        if (!leaseRes.acquired) {
+          this.logger.warn(
+            `Cleanup deferred for asset ${asset.uuid}: ${leaseRes.check.reason ?? 'ACTIVE_BACKUP_OR_RESTORE'}`,
+          );
+          report.skippedActiveBackupOrRestore++;
+          return;
+        }
+        lease = leaseRes.lease;
+      }
+
       let bytesForAsset = 0;
+      let deletedFilesForAsset = 0;
       const candidateDirs = new Set<string>();
 
-      for (const item of existingLocalKeys) {
-        bytesForAsset += item.localSize;
-        if (!dryRun) {
-          const absPath = this.storage.resolvePath(item.key);
-          candidateDirs.add(path.dirname(absPath));
-          await this.storage.deleteFile(item.key);
+      try {
+        for (const item of existingLocalKeys) {
+          if (!dryRun) {
+            lease?.ensureActiveOrAbort();
+            const absPath = this.storage.resolvePath(item.key);
+            candidateDirs.add(path.dirname(absPath));
+            await this.storage.deleteFile(item.key);
+          }
+          bytesForAsset += item.localSize;
+          deletedFilesForAsset++;
         }
-      }
 
-      if (!dryRun) {
-        for (const dir of candidateDirs) {
-          try {
-            await fs.promises.rmdir(dir);
-          } catch {
-            // تجاهل إذا كان المجلد غير فارغ أو غير موجود
+        if (!dryRun) {
+          for (const dir of candidateDirs) {
+            try {
+              await fs.promises.rmdir(dir);
+            } catch {
+              // تجاهل إذا كان المجلد غير فارغ أو غير موجود
+            }
           }
         }
+      } catch (err: unknown) {
+        if (err instanceof DeletionLeaseLostError) {
+          report.skippedActiveBackupOrRestore++;
+          report.deletedFilesCount += deletedFilesForAsset;
+          report.freedBytes += bytesForAsset;
+          return;
+        }
+        throw err;
+      } finally {
+        await lease?.release();
       }
 
       report.cleanedAssets++;
-      report.deletedFilesCount += existingLocalKeys.length;
+      report.deletedFilesCount += deletedFilesForAsset;
       report.freedBytes += bytesForAsset;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);

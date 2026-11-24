@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../shared/media/storage.service';
 import { VideoMediaConfig } from '../shared/media/video-media.config';
 import { R2StorageProvider } from '../shared/media/r2-storage.provider';
+import { B5BackupProtectionService } from '../shared/media/b5-backup-protection.service';
 import {
   MediaR2MigrationService,
   MIGRATABLE_KINDS,
@@ -158,7 +159,13 @@ async function main(): Promise<void> {
   const storage = new StorageService();
   const config = new VideoMediaConfig();
   const r2Storage = new R2StorageProvider(config);
-  const service = new MediaR2MigrationService(prisma, storage, r2Storage);
+  const b5Protection = new B5BackupProtectionService(prisma, config);
+  const service = new MediaR2MigrationService(
+    prisma,
+    storage,
+    r2Storage,
+    b5Protection,
+  );
 
   // التحقق من توفر بيانات R2 عند التنفيذ الفعلي أو فحص cleanup-local
   if (!parsed.dryRun || parsed.subcommand === 'cleanup-local') {

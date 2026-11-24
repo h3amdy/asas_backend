@@ -864,15 +864,15 @@ describe('MediaR2MigrationService (Wave B7)', () => {
         ],
       });
 
-      // يجب أن يقبل الحذف مع تحذير (fallback إلى size-only)
+      // M2: حظر Size-Only في cleanup-local متى غابت بصمة sha256 (الحماية ضد الحذف بدون SHA-256)
       const report = await service.cleanupMigratedLocalFiles({
         dryRun: false,
       });
 
-      expect(report.skippedSha256Mismatch).toBe(0);
-      expect(report.cleanedAssets).toBe(1);
-      expect(report.deletedFilesCount).toBe(1);
-      expect(await storage.fileExists(file.key)).toBe(false);
+      expect(report.skippedSha256Mismatch).toBe(1);
+      expect(report.cleanedAssets).toBe(0);
+      expect(report.deletedFilesCount).toBe(0);
+      expect(await storage.fileExists(file.key)).toBe(true);
     });
   });
 });

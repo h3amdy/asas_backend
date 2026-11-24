@@ -32,11 +32,41 @@ export interface MediaAssetStatusResponse {
   asset_uuid: string;
   kind: string;
   processing_status: string;
+  original_status?: string;
+  original_playable?: boolean;
+  variants_status?: string;
   variants_ready: string[];
   variants_planned: string[];
   preferred_variant: string | null;
   duration_sec: number | null;
   error_code: string | null;
+}
+
+function buildAssetOriginalStatusFields(
+  asset: MediaAsset,
+): Pick<
+  MediaAssetStatusResponse,
+  'original_status' | 'original_playable' | 'variants_status'
+> {
+  const effectiveOriginalStatus =
+    typeof asset.originalStatus === 'string'
+      ? String(asset.processingStatus) === 'DONE' &&
+        asset.originalStatus === 'UPLOADING'
+        ? 'LEGACY_UNVERIFIED'
+        : asset.originalStatus
+      : undefined;
+
+  return {
+    ...(effectiveOriginalStatus !== undefined
+      ? { original_status: effectiveOriginalStatus }
+      : {}),
+    ...(typeof asset.isOriginalPlayable === 'boolean'
+      ? { original_playable: asset.isOriginalPlayable }
+      : {}),
+    ...(typeof asset.variantsStatus === 'string'
+      ? { variants_status: asset.variantsStatus }
+      : {}),
+  };
 }
 
 export interface MediaDownloadUrlResponse {
@@ -146,6 +176,7 @@ export async function buildMediaAssetStatusResponse(
       asset_uuid: asset.uuid,
       kind: asset.kind,
       processing_status: asset.processingStatus,
+      ...buildAssetOriginalStatusFields(asset),
       variants_ready: keys,
       variants_planned: keys,
       preferred_variant: asset.preferredVariant ?? null,
@@ -166,6 +197,7 @@ export async function buildMediaAssetStatusResponse(
       asset_uuid: asset.uuid,
       kind: asset.kind,
       processing_status: asset.processingStatus,
+      ...buildAssetOriginalStatusFields(asset),
       variants_ready: ready,
       variants_planned: planned,
       preferred_variant:
@@ -221,6 +253,7 @@ export async function buildMediaAssetStatusResponse(
     asset_uuid: asset.uuid,
     kind: asset.kind,
     processing_status: asset.processingStatus,
+    ...buildAssetOriginalStatusFields(asset),
     variants_ready: variantsReady,
     variants_planned: variantsPlanned,
     preferred_variant: asset.preferredVariant ?? null,

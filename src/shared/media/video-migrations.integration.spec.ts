@@ -289,9 +289,68 @@ describe('VIDEO P4-1 — Migrations M1..M3 (isolated temp DB)', () => {
       'media_jobs_asset_idx',
       'media_jobs_claim_idx',
       'media_jobs_lease_idx',
+      'media_jobs_priority_claim_idx',
       'media_processing_jobs_idempotency_key_key',
       'media_processing_jobs_pkey',
       'media_processing_jobs_uuid_key',
+    ]);
+
+    const statusEnumRows: Array<{ enumlabel: string }> =
+      await prisma.$queryRawUnsafe(
+        `SELECT e.enumlabel
+         FROM pg_enum e
+         JOIN pg_type t ON t.oid = e.enumtypid
+         WHERE t.typname = 'MediaUploadStatus'
+         ORDER BY e.enumsortorder`,
+      );
+    expect(statusEnumRows.map((r) => r.enumlabel)).toEqual([
+      'INITIATED',
+      'UPLOADING',
+      'COMPLETED',
+      'FAILED',
+      'CANCELED',
+      'COMPLETING',
+      'RECONCILIATION_REQUIRED',
+    ]);
+
+    const orphanTable: Array<{ exists: boolean }> =
+      await prisma.$queryRawUnsafe(
+        `SELECT to_regclass('public.media_r2_orphan_cleanup') IS NOT NULL AS exists`,
+      );
+    expect(orphanTable[0]?.exists).toBe(true);
+
+    const leaseTable: Array<{ exists: boolean }> =
+      await prisma.$queryRawUnsafe(
+        `SELECT to_regclass('public.media_backup_deletion_leases') IS NOT NULL AS exists`,
+      );
+    expect(leaseTable[0]?.exists).toBe(true);
+
+    const leaseIdx: Array<{ indexname: string }> =
+      await prisma.$queryRawUnsafe(
+        `SELECT indexname FROM pg_indexes WHERE tablename = 'media_backup_deletion_leases' ORDER BY indexname`,
+      );
+    expect(leaseIdx.map((i) => i.indexname)).toEqual([
+      'media_backup_deletion_leases_expires_at_idx',
+      'media_backup_deletion_leases_lease_token_key',
+      'media_backup_deletion_leases_pkey',
+    ]);
+
+    const origCols: Array<{ column_name: string }> =
+      await prisma.$queryRawUnsafe(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_name = 'media_assets'
+           AND column_name IN ('original_storage_key','original_sha256','original_size_bytes','original_content_type','original_status','is_original_playable','variants_status','processing_profile_version')
+         ORDER BY column_name`,
+      );
+    expect(origCols.map((c) => c.column_name)).toEqual([
+      'is_original_playable',
+      'original_content_type',
+      'original_sha256',
+      'original_size_bytes',
+      'original_status',
+      'original_storage_key',
+      'processing_profile_version',
+      'variants_status',
     ]);
 
     const fk: Array<{ conname: string; del: string; upd: string }> =

@@ -559,6 +559,15 @@ model MediaAsset {
   ownerType                   String                 @default("SCHOOL") @map("owner_type")
   /// VIDEO P4-1 (M2): 'LOCAL' لكل الأصول الحالية (صور/صوت/مستندات)، و 'R2' للفيديو لاحقاً
   storageProvider             String                 @default("LOCAL") @map("storage_provider")
+  /// M2: أعمدة تتبع الأصل الخام والحالات الثلاث (v1.8 §5.2 — إضافية فقط بلا مساس بالحقول القائمة)
+  originalStorageKey          String?                @map("original_storage_key")
+  originalSha256              String?                @map("original_sha256") @db.VarChar(64)
+  originalSizeBytes           BigInt?                @map("original_size_bytes")
+  originalContentType         String?                @map("original_content_type") @db.VarChar(120)
+  originalStatus              String                 @default("UPLOADING") @map("original_status") @db.VarChar(32)
+  isOriginalPlayable          Boolean                @default(false) @map("is_original_playable")
+  variantsStatus              String                 @default("NONE") @map("variants_status") @db.VarChar(24)
+  processingProfileVersion    Int                    @default(1) @map("processing_profile_version")
   processingJobs              MediaProcessingJob[]
   schoolsAsLogo               School[]               @relation("SchoolLogo")
   blockItemsAsMedia           LessonBlockItem[]      @relation("BlockItemMedia")
@@ -617,6 +626,26 @@ model MediaUploadSession {
   canceledAt            DateTime?         @map("canceled_at")
   ownerType             String            @default("SCHOOL") @map("owner_type")
   platformUserId        Int?              @map("platform_user_id")
+  /// M2: الرفع المباشر + بروتوكول COMPLETING + تسييج E1 + RECONCILIATION_REQUIRED
+  uploadTransport          String    @default("VPS_CHUNKED") @map("upload_transport") @db.VarChar(32)
+  completingStartedAt      DateTime? @map("completing_started_at") @db.Timestamptz(3)
+  completingToken          BigInt    @default(0) @map("completing_token")
+  completingLeaseUntil     DateTime? @map("completing_lease_until") @db.Timestamptz(3)
+  completionPhase          String?   @map("completion_phase") @db.VarChar(32)
+  completeRequestStartedAt DateTime? @map("complete_request_started_at") @db.Timestamptz(3)
+  completeAttemptCount     Int       @default(0) @map("complete_attempt_count")
+  lastCompleteAttemptAt    DateTime? @map("last_complete_attempt_at") @db.Timestamptz(3)
+  verifiedPartsJson        Json?     @map("verified_parts_json")
+  expectedSha256           String?   @map("expected_sha256") @db.VarChar(64)
+  recoveryAttemptCount     Int       @default(0) @map("recovery_attempt_count")
+  lastRecoveryProbeAt      DateTime? @map("last_recovery_probe_at") @db.Timestamptz(3)
+  lastRecoveryResult       String?   @map("last_recovery_result") @db.VarChar(64)
+  reconciliationDecision   String?   @map("reconciliation_decision") @db.VarChar(64)
+  reconciledBy             String?   @map("reconciled_by") @db.VarChar(64)
+  reconciledAt             DateTime? @map("reconciled_at") @db.Timestamptz(3)
+  r2UploadId               String?   @map("r2_upload_id")
+  r2TempKey                String?   @map("r2_temp_key")
+  clientRequestUuid        String?   @map("client_request_uuid") @db.VarChar(64)
   mediaAsset            MediaAsset        @relation(fields: [mediaAssetId], references: [id])
   platformUploader      PlatformUser?     @relation(fields: [platformUserId], references: [id])
   school                School?           @relation("SchoolUploadSessions", fields: [schoolId], references: [id])
@@ -625,9 +654,44 @@ model MediaUploadSession {
   @@index([schoolId])
   @@index([uploaderUserId, createdAt], map: "media_upload_sessions_uploader_idx")
   @@index([status, expiresAt], map: "media_upload_sessions_status_expires_idx")
+  @@index([status, completingLeaseUntil], map: "media_upload_sessions_completing_lease_idx")
   @@index([mediaAssetId], map: "media_upload_sessions_asset_id_idx")
   @@index([updatedAt])
   @@map("media_upload_sessions")
+}
+
+/// M2: سجل تعويض الأيتام الدائم وحجر تضارب الحجم (HOLD_FOR_REVIEW) في R2
+model MediaR2OrphanCleanup {
+  id           Int      @id @default(autoincrement())
+  storageKey   String   @map("storage_key")
+  r2UploadId   String?  @map("r2_upload_id")
+  sessionId    Int?     @map("session_id")
+  assetId      Int?     @map("asset_id")
+  reason       String   @db.VarChar(120)
+  status       String   @default("PENDING") @db.VarChar(24)
+  attemptCount Int      @default(0) @map("attempt_count")
+  nextRetryAt  DateTime @default(now()) @map("next_retry_at") @db.Timestamptz(3)
+  lastError    String?  @map("last_error")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([status, nextRetryAt], map: "media_r2_orphan_cleanup_status_retry_idx")
+  @@map("media_r2_orphan_cleanup")
+}
+
+/// M2 B5: إيجارات تنسيق الحذف لمنع سباق الحذف مع النسخ الاحتياطي والاستعادة
+model MediaBackupDeletionLease {
+  id              Int      @id @default(autoincrement())
+  leaseToken      String   @unique @map("lease_token") @db.Uuid
+  holder          String   @db.VarChar(128)
+  operation       String   @db.VarChar(40)
+  targetKeysCount Int      @default(0) @map("target_keys_count")
+  acquiredAt      DateTime @default(now()) @map("acquired_at") @db.Timestamptz(3)
+  lastHeartbeatAt DateTime @default(now()) @map("last_heartbeat_at") @db.Timestamptz(3)
+  expiresAt       DateTime @map("expires_at") @db.Timestamptz(3)
+
+  @@index([expiresAt], map: "media_backup_deletion_leases_expires_at_idx")
+  @@map("media_backup_deletion_leases")
 }
 
 /// VIDEO P4-1 (M3): طابور معالجة الوسائط الدائم في PostgreSQL (بلا Redis)
@@ -651,12 +715,18 @@ model MediaProcessingJob {
   leaseUntil     DateTime?  @map("lease_until") @db.Timestamptz(3)
   heartbeatAt    DateTime?  @map("heartbeat_at") @db.Timestamptz(3)
   lastError      String?    @map("last_error")
+  priority       Int        @default(50)
+  workerType     String     @default("ANY") @map("worker_type") @db.VarChar(32)
+  progressPercent Int       @default(0) @map("progress_percent")
+  lastProgressAt DateTime?  @map("last_progress_at") @db.Timestamptz(3)
+  profileVersion Int        @default(1) @map("profile_version")
   createdAt      DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt      DateTime   @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
   finishedAt     DateTime?  @map("finished_at") @db.Timestamptz(3)
   mediaAsset     MediaAsset @relation(fields: [mediaAssetId], references: [id], onDelete: Restrict, onUpdate: Cascade)
 
   @@index([status, nextRetryAt], map: "media_jobs_claim_idx")
+  @@index([status, priority(sort: Desc), nextRetryAt(sort: Asc)], map: "media_jobs_priority_claim_idx")
   @@index([status, leaseUntil], map: "media_jobs_lease_idx")
   @@index([mediaAssetId], map: "media_jobs_asset_idx")
   @@map("media_processing_jobs")
@@ -1698,6 +1768,8 @@ enum MediaKind {
 enum MediaUploadStatus {
   INITIATED
   UPLOADING
+  COMPLETING
+  RECONCILIATION_REQUIRED
   COMPLETED
   FAILED
   CANCELED

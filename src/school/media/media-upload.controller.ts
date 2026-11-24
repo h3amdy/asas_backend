@@ -19,7 +19,9 @@ import {
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { MediaUploadService } from './media-upload.service';
+import { CompleteUploadSessionDto } from './dto/complete-upload-session.dto';
 import { InitUploadSessionDto } from './dto/init-upload-session.dto';
+import { RequestUploadPartsDto } from './dto/request-upload-parts.dto';
 import { SchoolJwtAuthGuard } from '../auth/guards/school-jwt-auth.guard';
 import { SchoolContextGuard } from '../common/guards/school-context.guard';
 import { RolesGuard, Roles } from '../common/guards/roles.guard';
@@ -92,6 +94,24 @@ export class MediaUploadController {
   }
 
   /**
+   * ②.ب Request / Refresh presigned part URLs (DIRECT_R2_MULTIPART)
+   */
+  @Post('sessions/:uuid/parts')
+  async requestUploadParts(
+    @Param('uuid') uuid: string,
+    @Body() dto: RequestUploadPartsDto,
+    @Req() req: AuthenticatedSchoolRequest,
+  ) {
+    const user = await this.resolveUserId(req);
+    return this.uploadService.requestUploadParts(
+      uuid,
+      req.schoolContext.id,
+      dto.part_numbers,
+      user.id,
+    );
+  }
+
+  /**
    * ③ Upload chunk (binary body with Content-Range header)
    */
   @Put('sessions/:uuid/chunks')
@@ -121,6 +141,7 @@ export class MediaUploadController {
   @Post('sessions/:uuid/complete')
   async completeSession(
     @Param('uuid') uuid: string,
+    @Body() dto: CompleteUploadSessionDto,
     @Req() req: AuthenticatedSchoolRequest,
     @Res({ passthrough: true }) res: Response,
   ) {
@@ -130,9 +151,15 @@ export class MediaUploadController {
       req.schoolContext.id,
       req.schoolContext.uuid,
       user.id,
+      dto,
     );
-    // VIDEO: 202 Accepted (المعالجة غير متزامنة لدى العامل) — بقية الأنواع كما هي (201)
-    if ('already_completed' in result) {
+    // 202 Accepted: COMPLETE_OUTCOME_PENDING، أو VERIFY_ORIGINAL (UPLOADING)، أو VIDEO غير المتزامن
+    const rec = result as Record<string, unknown>;
+    const isAsync202 =
+      rec.code === 'COMPLETE_OUTCOME_PENDING' ||
+      rec.original_status === 'UPLOADING' ||
+      (!('original_status' in rec) && 'already_completed' in rec);
+    if (isAsync202) {
       res.status(HttpStatus.ACCEPTED);
     }
     return result;

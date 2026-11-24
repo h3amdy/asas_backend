@@ -15,10 +15,15 @@
 //   (د) الخطوة 7: معاملة مسيّجة تقفل الأصل وتعيد التحقق، ثم تحذف الجلسات والمهام وصف الأصل.
 // ═══════════════════════════════════════════════════════════════
 
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as fsp from 'fs/promises';
 import { PrismaService } from '../../../prisma/prisma.service';
+import {
+  ActiveDeletionLeaseHandle,
+  B5BackupProtectionService,
+  DeletionLeaseLostError,
+} from '../b5-backup-protection.service';
 import { MediaLifecycleService } from '../media-lifecycle.service';
 import {
   HeadOutcome,
@@ -105,6 +110,7 @@ export class DeleteObjectsProcessor {
     private readonly storageRegistry: ObjectStorageRegistry,
     private readonly queue: MediaJobQueueService,
     private readonly lifecycle: MediaLifecycleService,
+    @Optional() private readonly b5Protection?: B5BackupProtectionService,
   ) {}
 
   async processClaimedJob(
@@ -156,128 +162,214 @@ export class DeleteObjectsProcessor {
       return;
     }
 
+    // M2 B5: قفل وحاجز إيجار الحذف — يمنع سباق الحذف مع Backup/Restore ويحمي النسخ السارية والمثبتة
+    let lease: ActiveDeletionLeaseHandle | null = null;
+    if (this.b5Protection) {
+      const checkManifests = pre.provider === 'R2' && pre.keys.length > 0;
+      const b5Res =
+        typeof this.b5Protection.acquireDeletionLease === 'function'
+          ? await this.b5Protection.acquireDeletionLease({
+              keys: pre.keys,
+              operation: 'DELETE_OBJECTS',
+              checkManifests,
+            })
+          : await (async () => {
+              if (!checkManifests) return { acquired: true as const, lease: null };
+              const check = await this.b5Protection!.isAnyKeyProtectedByBackup(
+                pre.keys,
+              );
+              return check.protected
+                ? { acquired: false as const, check }
+                : { acquired: true as const, lease: null };
+            })();
+
+      if (!b5Res.acquired) {
+        const isJobLock =
+          b5Res.check.reason === 'ACTIVE_BACKUP_JOB_IN_PROGRESS' ||
+          b5Res.check.reason === 'ACTIVE_RESTORE_JOB_IN_PROGRESS' ||
+          b5Res.check.reason === 'LEASE_ACQUIRE_FAILED';
+        const delayMs = isJobLock ? 5 * 60_000 : 24 * 60 * 60_000;
+        this.logger.warn(
+          JSON.stringify({
+            event: 'DELETE_DEFERRED_B5_BACKUP_LOCK',
+            assetUuid: pre.assetUuid,
+            jobId: ctx.jobId,
+            reason: b5Res.check.reason,
+            matchedKeysCount: b5Res.check.matchedKeys.length,
+            backupNames: b5Res.check.backupNames,
+          }),
+        );
+        await this.queue.runFencedMutation(ctx, async (tx, jobRow) => {
+          await tx.mediaProcessingJob.update({
+            where: { id: jobRow.id },
+            data: {
+              status: 'RETRYING',
+              nextRetryAt: new Date(Date.now() + delayMs),
+              lockedBy: null,
+              leaseUntil: null,
+              lastError: `DELETE_DEFERRED_B5_BACKUP_LOCK: ${b5Res.check.reason ?? 'PROTECTED'}`,
+            },
+          });
+        });
+        return;
+      }
+      lease = b5Res.lease ?? null;
+    }
+
     const provider = this.storageRegistry.get(pre.provider);
 
-    // ── (ب) الخطوة 5: الحذف لدى المزود ──
-    const deleteErrors: string[] = [];
-    for (const key of pre.keys) {
+    try {
+      // ── (ب) الخطوة 5: الحذف لدى المزود ──
+      const deleteErrors: string[] = [];
+      for (const key of pre.keys) {
+        if (abortSignal?.aborted) {
+          await this.queue.releaseOnGracefulShutdown(ctx);
+          return;
+        }
+        lease?.ensureActiveOrAbort();
+        try {
+          await provider.deleteObject(key);
+        } catch (err: unknown) {
+          deleteErrors.push(`${key}: ${String(err)}`);
+        }
+      }
+      lease?.ensureActiveOrAbort();
+      await this.storage.deleteVideoStagingDir(pre.assetUuid).catch((err) => {
+        deleteErrors.push(`video-staging: ${String(err)}`);
+      });
+
       if (abortSignal?.aborted) {
         await this.queue.releaseOnGracefulShutdown(ctx);
         return;
       }
-      try {
-        await provider.deleteObject(key);
-      } catch (err: unknown) {
-        deleteErrors.push(`${key}: ${String(err)}`);
-      }
-    }
-    await this.storage.deleteVideoStagingDir(pre.assetUuid).catch((err) => {
-      deleteErrors.push(`video-staging: ${String(err)}`);
-    });
 
-    if (abortSignal?.aborted) {
-      await this.queue.releaseOnGracefulShutdown(ctx);
-      return;
-    }
-
-    // تمديد القفل قبل التحقق (ويكشف فقدان القفل مبكراً)
-    await this.queue.runFencedMutation(
-      ctx,
-      (_tx, row) => Promise.resolve(row),
-      { extendLeaseSec: this.config.workerLeaseSec },
-    );
-
-    // ── (ج) الخطوة 6: التحقق الصارم ──
-    const verification = await this.verifyKeys(provider, pre.keys);
-    const stagingGone = await this.isStagingDirAbsent(pre.assetUuid);
-    const unverified = Object.entries(verification).filter(
-      ([, v]) => v !== 'VERIFIED_DELETED',
-    );
-
-    if (unverified.length > 0 || !stagingGone) {
-      const hasForbidden = unverified.some(
-        ([, v]) => v === 'R2_DELETE_FORBIDDEN',
+      // تمديد القفل قبل التحقق (ويكشف فقدان القفل مبكراً)
+      await this.queue.runFencedMutation(
+        ctx,
+        (_tx, row) => Promise.resolve(row),
+        { extendLeaseSec: this.config.workerLeaseSec },
       );
-      const reasonCode = hasForbidden
-        ? 'R2_DELETE_FORBIDDEN'
-        : unverified.some(([, v]) => v === 'STILL_EXISTS')
-          ? 'R2_DELETE_NOT_VERIFIED_STILL_EXISTS'
-          : unverified.length > 0
-            ? 'R2_DELETE_TRANSIENT_ERROR'
-            : 'LOCAL_STAGING_NOT_REMOVED';
-      if (hasForbidden) {
-        this.logger.error(
+
+      // ── (ج) الخطوة 6: التحقق الصارم ──
+      const verification = await this.verifyKeys(provider, pre.keys);
+      const stagingGone = await this.isStagingDirAbsent(pre.assetUuid);
+      const unverified = Object.entries(verification).filter(
+        ([, v]) => v !== 'VERIFIED_DELETED',
+      );
+
+      if (unverified.length > 0 || !stagingGone) {
+        const hasForbidden = unverified.some(
+          ([, v]) => v === 'R2_DELETE_FORBIDDEN',
+        );
+        const reasonCode = hasForbidden
+          ? 'R2_DELETE_FORBIDDEN'
+          : unverified.some(([, v]) => v === 'STILL_EXISTS')
+            ? 'R2_DELETE_NOT_VERIFIED_STILL_EXISTS'
+            : unverified.length > 0
+              ? 'R2_DELETE_TRANSIENT_ERROR'
+              : 'LOCAL_STAGING_NOT_REMOVED';
+        if (hasForbidden) {
+          this.logger.error(
+            JSON.stringify({
+              event: 'R2_DELETE_FORBIDDEN',
+              severity: 'CRITICAL',
+              jobId: ctx.jobId,
+              assetUuid: pre.assetUuid,
+              keys: unverified
+                .filter(([, v]) => v === 'R2_DELETE_FORBIDDEN')
+                .map(([k]) => k),
+            }),
+          );
+        }
+        const patch: DeleteObjectsStepState = {
+          delete_keys: pre.keys,
+          delete_phase: 'VERIFY_FAILED',
+          delete_verification: verification,
+          delete_staging_verified: stagingGone,
+        };
+        await this.queue.failOrRetryJob(
+          ctx,
+          `${reasonCode}: ${unverified
+            .map(([k, v]) => `${k}=${v}`)
+            .join(
+              ', ',
+            )}${deleteErrors.length ? ` | deleteErrors: ${deleteErrors.join('; ')}` : ''}`,
+          { stepStatePatch: patch as unknown as Partial<JobStepState> },
+        );
+        return;
+      }
+
+      // ── (د) الخطوة 7: الحذف النهائي لصف الأصل تحت السياج والقفل ──
+      lease?.ensureActiveOrAbort();
+      const finalOutcome = await this.queue.runFencedMutation(ctx, (tx) =>
+        this.finalPurge(tx, job.media_asset_id, ctx.jobId),
+      );
+
+      if (finalOutcome.purged) {
+        this.logger.log(
           JSON.stringify({
-            event: 'R2_DELETE_FORBIDDEN',
-            severity: 'CRITICAL',
-            jobId: ctx.jobId,
+            event: 'MEDIA_ASSET_PURGED',
             assetUuid: pre.assetUuid,
-            keys: unverified
-              .filter(([, v]) => v === 'R2_DELETE_FORBIDDEN')
-              .map(([k]) => k),
+            kind: finalOutcome.kind,
+            ownerType: finalOutcome.ownerType,
+            schoolId: finalOutcome.schoolId,
+            storageProvider: pre.provider,
+            deletedAt: finalOutcome.deletedAt,
+            keysVerifiedDeleted: pre.keys.length,
+            jobId: ctx.jobId,
+            jobsSummary: finalOutcome.jobsSummary,
           }),
         );
+        return;
       }
-      const patch: DeleteObjectsStepState = {
-        delete_keys: pre.keys,
-        delete_phase: 'VERIFY_FAILED',
-        delete_verification: verification,
-        delete_staging_verified: stagingGone,
-      };
-      await this.queue.failOrRetryJob(
-        ctx,
-        `${reasonCode}: ${unverified
-          .map(([k, v]) => `${k}=${v}`)
-          .join(
-            ', ',
-          )}${deleteErrors.length ? ` | deleteErrors: ${deleteErrors.join('; ')}` : ''}`,
-        { stepStatePatch: patch as unknown as Partial<JobStepState> },
-      );
-      return;
-    }
 
-    // ── (د) الخطوة 7: الحذف النهائي لصف الأصل تحت السياج والقفل ──
-    const finalOutcome = await this.queue.runFencedMutation(ctx, (tx) =>
-      this.finalPurge(tx, job.media_asset_id, ctx.jobId),
-    );
-
-    if (finalOutcome.purged) {
-      this.logger.log(
+      // لا يُحذف الصف: حالة شاذة (مرجع ظهر بعد حذف الكائنات) — تنبيه حرج ومهمة FAILED
+      this.logger.error(
         JSON.stringify({
-          event: 'MEDIA_ASSET_PURGED',
+          event: 'MEDIA_DELETE_FINAL_RECHECK_FAILED',
+          severity: 'CRITICAL',
+          reason: finalOutcome.reason,
           assetUuid: pre.assetUuid,
-          kind: finalOutcome.kind,
-          ownerType: finalOutcome.ownerType,
-          schoolId: finalOutcome.schoolId,
-          storageProvider: pre.provider,
-          deletedAt: finalOutcome.deletedAt,
-          keysVerifiedDeleted: pre.keys.length,
           jobId: ctx.jobId,
-          jobsSummary: finalOutcome.jobsSummary,
         }),
       );
-      return;
+      if (finalOutcome.reason === 'OTHER_ACTIVE_JOBS') {
+        await this.queue.failOrRetryJob(ctx, 'DELETE_FINAL_DEFERRED_ACTIVE_JOBS');
+        return;
+      }
+      await this.queue.failOrRetryJob(
+        ctx,
+        `DELETE_FINAL_RECHECK_FAILED: ${finalOutcome.reason}`,
+        { forceTerminalFailure: true },
+      );
+    } catch (err: unknown) {
+      if (err instanceof DeletionLeaseLostError) {
+        this.logger.warn(
+          JSON.stringify({
+            event: 'DELETE_DEFERRED_B5_LEASE_YIELD_OR_LOST',
+            assetUuid: pre.assetUuid,
+            jobId: ctx.jobId,
+            reason: err.reasonCode,
+          }),
+        );
+        await this.queue.runFencedMutation(ctx, async (tx, jobRow) => {
+          await tx.mediaProcessingJob.update({
+            where: { id: jobRow.id },
+            data: {
+              status: 'RETRYING',
+              nextRetryAt: new Date(Date.now() + 5 * 60_000),
+              lockedBy: null,
+              leaseUntil: null,
+              lastError: `DELETE_DEFERRED_B5_LEASE_LOST: ${err.reasonCode}`,
+            },
+          });
+        });
+        return;
+      }
+      throw err;
+    } finally {
+      await lease?.release();
     }
-
-    // لا يُحذف الصف: حالة شاذة (مرجع ظهر بعد حذف الكائنات) — تنبيه حرج ومهمة FAILED
-    this.logger.error(
-      JSON.stringify({
-        event: 'MEDIA_DELETE_FINAL_RECHECK_FAILED',
-        severity: 'CRITICAL',
-        reason: finalOutcome.reason,
-        assetUuid: pre.assetUuid,
-        jobId: ctx.jobId,
-      }),
-    );
-    if (finalOutcome.reason === 'OTHER_ACTIVE_JOBS') {
-      await this.queue.failOrRetryJob(ctx, 'DELETE_FINAL_DEFERRED_ACTIVE_JOBS');
-      return;
-    }
-    await this.queue.failOrRetryJob(
-      ctx,
-      `DELETE_FINAL_RECHECK_FAILED: ${finalOutcome.reason}`,
-      { forceTerminalFailure: true },
-    );
   }
 
   /**
@@ -330,7 +422,12 @@ export class DeleteObjectsProcessor {
 
     const asset = await tx.mediaAsset.findUniqueOrThrow({
       where: { id: locked.id },
-      select: { uuid: true, variantsJson: true, storageKey: true },
+      select: {
+        uuid: true,
+        variantsJson: true,
+        storageKey: true,
+        originalStorageKey: true,
+      },
     });
     const siblingJobs = await tx.mediaProcessingJob.findMany({
       where: { mediaAssetId: locked.id, id: { not: jobRow.id } },
@@ -341,7 +438,10 @@ export class DeleteObjectsProcessor {
       jobRow.step_state_json,
     ) as DeleteObjectsStepState;
     const keySet = new Set<string>(prevState.delete_keys ?? []);
-    for (const k of extractAdoptedStorageKeys(asset.variantsJson)) {
+    for (const k of extractAdoptedStorageKeys(
+      asset.variantsJson,
+      asset.originalStorageKey,
+    )) {
       keySet.add(k);
     }
     for (const sj of siblingJobs) {

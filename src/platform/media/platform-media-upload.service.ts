@@ -18,6 +18,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   UnprocessableEntityException,
 } from '@nestjs/common';
 import {
@@ -28,7 +29,9 @@ import {
 } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CompleteUploadSessionDto } from '../../school/media/dto/complete-upload-session.dto';
 import { InitUploadSessionDto } from '../../school/media/dto/init-upload-session.dto';
+import { DirectUploadService } from '../../shared/media/direct-upload.service';
 import { MediaAccessPolicyService } from '../../shared/media/media-access-policy.service';
 import { computeFileDigest } from '../../shared/media/file-digest.util';
 import {
@@ -62,6 +65,7 @@ export class PlatformMediaUploadService {
     private readonly accessPolicy: MediaAccessPolicyService,
     private readonly config: VideoMediaConfig,
     private readonly r2Storage: R2StorageProvider,
+    @Optional() private readonly directUpload?: DirectUploadService,
   ) {}
 
   /**
@@ -92,6 +96,21 @@ export class PlatformMediaUploadService {
     // W-058: فحص الحجم ونوع المحتوى في المنصة
     this.validation.validateFileSize(dto.totalSizeBytes, kind);
     this.validation.validateContentType(dto.contentType, kind, 'PLATFORM');
+
+    if (
+      this.directUpload?.shouldUseDirectR2(dto, {
+        ownerType: 'PLATFORM',
+        schoolUuid: null,
+      })
+    ) {
+      return this.directUpload.initDirectSession(dto, {
+        ownerType: 'PLATFORM',
+        schoolId: null,
+        schoolUuid: null,
+        uploaderUserId: null,
+        platformUserId: actor.platformUserId,
+      });
+    }
 
     const chunkSize = dto.chunkSizeBytes || DEFAULT_CHUNK_SIZE;
     const expiresAt = new Date(
@@ -147,6 +166,14 @@ export class PlatformMediaUploadService {
   async probeSession(sessionUuid: string, actor: PlatformUploadActor) {
     const session = await this.getOwnedSession(sessionUuid, actor);
 
+    if (
+      session.uploadTransport &&
+      session.uploadTransport !== 'VPS_CHUNKED' &&
+      this.directUpload
+    ) {
+      return this.directUpload.probeDirectSession(session.id);
+    }
+
     const reconciled = await this.validation.reconcileSessionOnProbe(
       this.prisma,
       this.storage,
@@ -179,6 +206,22 @@ export class PlatformMediaUploadService {
     };
   }
 
+  /** ②.ب طلب/تجديد روابط UploadPart الموقّعة للرفع المباشر */
+  async requestUploadParts(
+    sessionUuid: string,
+    partNumbers: number[],
+    actor: PlatformUploadActor,
+  ) {
+    const session = await this.getOwnedSession(sessionUuid, actor);
+    if (
+      session.uploadTransport !== 'DIRECT_R2_MULTIPART' ||
+      !this.directUpload
+    ) {
+      throw new BadRequestException('INVALID_UPLOAD_TRANSPORT');
+    }
+    return this.directUpload.requestUploadParts(session.id, partNumbers);
+  }
+
   /**
    * ③ Upload Chunk — محمية بـ W-063 و W-057 + تسلسل ذرّي ومصالحة ملف القرص
    */
@@ -195,6 +238,12 @@ export class PlatformMediaUploadService {
         uuid: sessionUuid,
         load: async () => {
           const session = await this.getOwnedSession(sessionUuid, actor);
+          if (
+            session.uploadTransport &&
+            session.uploadTransport !== 'VPS_CHUNKED'
+          ) {
+            throw new BadRequestException('INVALID_UPLOAD_TRANSPORT');
+          }
           return {
             id: session.id,
             uuid: session.uuid,
@@ -217,7 +266,20 @@ export class PlatformMediaUploadService {
   /**
    * ④ Complete Session — محمية بـ W-063 وقفل تزامني كامل (withSessionLock + FOR UPDATE + File Recovery)
    */
-  async completeSession(sessionUuid: string, actor: PlatformUploadActor) {
+  async completeSession(
+    sessionUuid: string,
+    actor: PlatformUploadActor,
+    dto?: CompleteUploadSessionDto,
+  ) {
+    const preSession = await this.getOwnedSession(sessionUuid, actor);
+    if (
+      preSession.uploadTransport &&
+      preSession.uploadTransport !== 'VPS_CHUNKED' &&
+      this.directUpload
+    ) {
+      return this.directUpload.completeDirectSession(preSession.id, dto);
+    }
+
     return this.validation.withSessionLock(sessionUuid, async () => {
       const session = await this.getOwnedSession(sessionUuid, actor);
 
@@ -593,6 +655,15 @@ export class PlatformMediaUploadService {
    * ⑤ Cancel Session — محمية بـ W-063 + قفل الجلسة الكامل (withSessionLock + FOR UPDATE)
    */
   async cancelSession(sessionUuid: string, actor: PlatformUploadActor) {
+    const preSession = await this.getOwnedSession(sessionUuid, actor);
+    if (
+      preSession.uploadTransport &&
+      preSession.uploadTransport !== 'VPS_CHUNKED' &&
+      this.directUpload
+    ) {
+      return this.directUpload.cancelDirectSession(preSession.id);
+    }
+
     return this.validation.executeSerializedCancelSession(
       this.prisma,
       this.storage,

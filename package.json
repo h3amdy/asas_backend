@@ -28,7 +28,10 @@
     "media:r2:migrate:dry-run": "npx ts-node src/tools/media-r2-migration.cli.ts migrate --dry-run",
     "media:r2:migrate": "npx ts-node src/tools/media-r2-migration.cli.ts migrate --execute",
     "media:r2:cleanup:dry-run": "npx ts-node src/tools/media-r2-migration.cli.ts cleanup-local --dry-run",
-    "media:r2:cleanup": "npx ts-node src/tools/media-r2-migration.cli.ts cleanup-local --execute"
+    "media:r2:cleanup": "npx ts-node src/tools/media-r2-migration.cli.ts cleanup-local --execute",
+    "media:backfill:dry-run": "npx ts-node src/tools/media-backfill.cli.ts --dry-run",
+    "media:backfill:execute": "npx ts-node src/tools/media-backfill.cli.ts --execute",
+    "media:upload:reconcile": "npx ts-node src/tools/media-upload-reconcile.cli.ts"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1162.0",

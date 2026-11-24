@@ -3,7 +3,16 @@
 //   - إزالة @Max(52_428_800) الصلب من DTO ونقل فحص السقف حسب kind إلى الخدمة المركزية
 //     (UploadValidationHelper.validateFileSize) لإعادة FILE_TOO_LARGE مع max_size_bytes.
 //   - إضافة subjectUuid و lessonUuid الاختياريين للتحقق المبكر من ملكية المعلم (§4.1).
-import { IsEnum, IsInt, IsOptional, IsString, Min } from 'class-validator';
+import {
+  IsEnum,
+  IsIn,
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  Min,
+} from 'class-validator';
 import { MediaKind } from '@prisma/client';
 
 export class InitUploadSessionDto {
@@ -29,4 +38,21 @@ export class InitUploadSessionDto {
   @IsString()
   @IsOptional()
   lessonUuid?: string;
+
+  /** M2: Explicit Client Opt-In — غيابه يرجع VPS_CHUNKED حتمياً لحماية التطبيقات المنشورة */
+  @IsOptional()
+  @IsIn(['VPS_CHUNKED', 'DIRECT_R2'])
+  uploadModePreference?: 'VPS_CHUNKED' | 'DIRECT_R2';
+
+  /** M2: بصمة SHA-256 (hex 64)؛ إلزامية لـ SINGLE_PUT واختيارية عند البدء لـ MULTIPART */
+  @IsOptional()
+  @Matches(/^[a-f0-9]{64}$/i, {
+    message: 'originalSha256 must be a 64-char hex SHA-256 digest',
+  })
+  originalSha256?: string | null;
+
+  /** M2: مفتاح منع تكرار إنشاء الجلسة (Idempotency) */
+  @IsOptional()
+  @IsUUID()
+  clientRequestUuid?: string;
 }

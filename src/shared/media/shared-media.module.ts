@@ -18,7 +18,11 @@ import { VideoTranscodeProcessor } from './worker/video-transcode.processor';
 import { MoveSourceProcessor } from './worker/move-source.processor';
 import { MediaWorkerService } from './worker/media-worker.service';
 import { DeleteObjectsProcessor } from './worker/delete-objects.processor';
+import { VerifyOriginalProcessor } from './worker/verify-original.processor';
 import { MediaR2MigrationService } from './media-r2-migration.service';
+import { B5BackupProtectionService } from './b5-backup-protection.service';
+import { DirectUploadService } from './direct-upload.service';
+import { MediaBackfillService } from './media-backfill.service';
 
 /**
  * 🎬 وحدة الوسائط المشتركة
@@ -57,8 +61,12 @@ import { MediaR2MigrationService } from './media-r2-migration.service';
     VideoTranscodeProcessor,
     MoveSourceProcessor,
     DeleteObjectsProcessor,
+    VerifyOriginalProcessor,
     MediaWorkerService,
     MediaR2MigrationService,
+    B5BackupProtectionService,
+    DirectUploadService,
+    MediaBackfillService,
   ],
   exports: [
     StorageService,
@@ -77,8 +85,12 @@ import { MediaR2MigrationService } from './media-r2-migration.service';
     VideoTranscodeProcessor,
     MoveSourceProcessor,
     DeleteObjectsProcessor,
+    VerifyOriginalProcessor,
     MediaWorkerService,
     MediaR2MigrationService,
+    B5BackupProtectionService,
+    DirectUploadService,
+    MediaBackfillService,
   ],
 })
 export class SharedMediaModule {}

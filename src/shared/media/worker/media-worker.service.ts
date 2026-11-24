@@ -26,6 +26,8 @@ import {
 } from './delete-objects.processor';
 import { MoveSourceProcessor } from './move-source.processor';
 import { VideoTranscodeProcessor } from './video-transcode.processor';
+import { VerifyOriginalProcessor } from './verify-original.processor';
+import { DirectUploadService, VERIFY_ORIGINAL_JOB } from '../direct-upload.service';
 
 @Injectable()
 export class MediaWorkerService implements OnApplicationShutdown {
@@ -46,6 +48,10 @@ export class MediaWorkerService implements OnApplicationShutdown {
     private readonly storageRegistry: ObjectStorageRegistry,
     @Optional()
     private readonly deleteObjectsProcessor?: DeleteObjectsProcessor,
+    @Optional()
+    private readonly verifyOriginalProcessor?: VerifyOriginalProcessor,
+    @Optional()
+    private readonly directUploadService?: DirectUploadService,
   ) {
     const shortId = crypto.randomUUID().slice(0, 8);
     this.workerId = `video-worker-${os.hostname()}-${process.pid}-${shortId}`;
@@ -168,6 +174,17 @@ export class MediaWorkerService implements OnApplicationShutdown {
           effectiveAbort,
         );
         break;
+      case VERIFY_ORIGINAL_JOB:
+        if (!this.verifyOriginalProcessor) {
+          await this.queue.releaseOnGracefulShutdown(ctx);
+          break;
+        }
+        await this.verifyOriginalProcessor.processClaimedJob(
+          job,
+          ctx,
+          effectiveAbort,
+        );
+        break;
       default:
         await this.queue.failOrRetryJob(
           ctx,
@@ -193,17 +210,24 @@ export class MediaWorkerService implements OnApplicationShutdown {
     keysDeleted: number;
     generationsClosed: number;
     generationsVerifiedAbsent: number;
+    recoveredDirectCompleting?: number;
   }> {
     const leaseRes = await this.queue.recoverStaleLeases();
     const sweepRes = await this.queue.sweepOrphanGenerationKeys(
       (name: StorageProviderName) => this.storageRegistry.get(name),
     );
+    let recoveredDirectCompleting = 0;
+    if (this.directUploadService) {
+      recoveredDirectCompleting =
+        await this.directUploadService.recoverStaleCompletingSessions();
+    }
     return {
       recoveredToRetrying: leaseRes.recoveredToRetrying,
       markedFailed: leaseRes.markedFailed,
       keysDeleted: sweepRes.keysDeleted,
       generationsClosed: sweepRes.generationsClosed,
       generationsVerifiedAbsent: sweepRes.generationsVerifiedAbsent,
+      recoveredDirectCompleting,
     };
   }
 

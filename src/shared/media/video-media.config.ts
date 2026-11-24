@@ -52,6 +52,38 @@ export const DEFAULT_MEDIA_UNLINKED_ASSET_TTL_HOURS = 24;
 /** VIDEO P4-6: الحد الأقصى لمحاولات مهمة DELETE_OBJECTS قبل FAILED (يبقى صف الأصل محفوظاً) */
 export const DEFAULT_MEDIA_DELETE_MAX_ATTEMPTS = 10;
 
+// ── إعدادات الرفع المباشر إلى R2 (M2 — v1.8 §7.1.2, §10.2 P9/P10) ──
+export const DEFAULT_DIRECT_MULTIPART_THRESHOLD_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const DEFAULT_DIRECT_PART_SIZE_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const MIN_DIRECT_PART_SIZE_BYTES = 5 * 1024 * 1024; // 5 MiB (S3/R2 min)
+export const MAX_DIRECT_PART_SIZE_BYTES = 50 * 1024 * 1024; // 50 MiB
+export const DEFAULT_DIRECT_PART_URL_TTL_SEC = 900; // 15 min (D2)
+export const DEFAULT_DIRECT_SESSION_TTL_SEC = 43_200; // 12 hours (< 24h R2 Lifecycle)
+export const DEFAULT_COMPLETE_LEASE_SEC = 120; // 120s
+export const DEFAULT_R2_REQUEST_TIMEOUT_SEC = 60; // 60s (< 120s lease)
+export const DEFAULT_COMPLETE_UNKNOWN_WINDOW_SEC = 86_400; // 24 hours
+export const DEFAULT_COMPLETE_QUIET_PERIOD_SEC = 900; // 15 min (E1)
+export const DEFAULT_COMPLETE_MAX_ATTEMPTS = 3; // E1 cap
+export const DEFAULT_DIRECT_SYNC_VERIFY_MAX_BYTES = 20 * 1024 * 1024; // >= 20 MiB -> VERIFY_ORIGINAL worker
+
+export interface DirectUploadSettings {
+  kinds: MediaR2RolloutKind[];
+  owners: MediaR2RolloutOwner[];
+  schoolUuids: string[];
+  multipartThresholdBytes: number;
+  partSizeBytes: number;
+  partUrlTtlSec: number;
+  sessionTtlSec: number;
+  completeLeaseSec: number;
+  r2RequestTimeoutSec: number;
+  completeUnknownWindowSec: number;
+  completeQuietPeriodSec: number;
+  completeMaxAttempts: number;
+  syncVerifyMaxBytes: number;
+  problems: string[];
+  notes: string[];
+}
+
 // ── إعدادات ضبط FFmpeg القابلة للتهيئة (VIDEO PERFORMANCE — chat339) ──
 // القيم الافتراضية تطابق السلوك السابق تماماً (veryfast + خيط مشفّر واحد + خيط فلتر واحد
 // + خيوط فك ترميز تلقائية) حتى لا يتغير شيء ما لم تُضبط المتغيرات صراحةً.
@@ -357,7 +389,9 @@ export interface ParsedVideoMediaEnv {
   settings: VideoMediaSettings;
   /** B4: أعلام التفعيل التدريجي للوسائط غير الفيديو */
   rollout: ParsedMediaR2Rollout;
-  /** B4: هل R2 مطلوب؟ (الفيديو مفعّل أو MEDIA_R2_KINDS غير فارغ) */
+  /** M2: إعدادات الرفع المباشر إلى R2 لغير الفيديو */
+  directUpload: DirectUploadSettings;
+  /** B4/M2: هل R2 مطلوب؟ (الفيديو مفعّل أو MEDIA_R2_KINDS أو MEDIA_DIRECT_UPLOAD_KINDS غير فارغ) */
   r2Required: boolean;
   /** null عند التعطيل أو عند نقص أي متغير */
   r2: R2Credentials | null;
@@ -584,6 +618,167 @@ export function assertSafeR2SandboxEnvironment(
 }
 
 /**
+ * M2 — دالة نقية لتحليل إعدادات الرفع المباشر إلى R2 (غير الفيديو) وبروتوكول E1.
+ * - القيمة الافتراضية لـ MEDIA_DIRECT_UPLOAD_KINDS فارغة (معطّل افتراضياً).
+ * - القيمة VIDEO تُتجاهل دائماً في M2 (يبقى الفيديو على VPS_CHUNKED).
+ */
+export function parseDirectUploadConfig(env: Env): DirectUploadSettings {
+  const problems: string[] = [];
+  const notes: string[] = [];
+  const splitList = (raw: string | undefined, upper = true): string[] =>
+    (raw ?? '')
+      .split(',')
+      .map((v) => (upper ? v.trim().toUpperCase() : v.trim()))
+      .filter((v) => v.length > 0);
+
+  const kinds: MediaR2RolloutKind[] = [];
+  for (const value of splitList(env.MEDIA_DIRECT_UPLOAD_KINDS)) {
+    if (value === 'VIDEO') {
+      notes.push(
+        'MEDIA_DIRECT_UPLOAD_KINDS: القيمة VIDEO تُتجاهل في M2 — يبقى الفيديو 100% على VPS_CHUNKED.',
+      );
+      continue;
+    }
+    if (!(MEDIA_R2_ROLLOUT_KINDS as readonly string[]).includes(value)) {
+      problems.push(
+        `MEDIA_DIRECT_UPLOAD_KINDS: قيمة غير معروفة "${value}" (المسموح في M2: ${MEDIA_R2_ROLLOUT_KINDS.join(', ')}).`,
+      );
+      continue;
+    }
+    if (!kinds.includes(value as MediaR2RolloutKind)) {
+      kinds.push(value as MediaR2RolloutKind);
+    }
+  }
+
+  const rawOwners = splitList(env.MEDIA_DIRECT_UPLOAD_OWNERS);
+  let owners: MediaR2RolloutOwner[] = [];
+  if (rawOwners.length === 0) {
+    // الأمان المحافظ (§7.1.2): البدء بالمنصة عند التفعيل بلا تحديد صريح
+    owners = ['PLATFORM'];
+  } else {
+    for (const value of rawOwners) {
+      if (!(MEDIA_R2_ROLLOUT_OWNERS as readonly string[]).includes(value)) {
+        problems.push(
+          `MEDIA_DIRECT_UPLOAD_OWNERS: قيمة غير معروفة "${value}" (المسموح: ${MEDIA_R2_ROLLOUT_OWNERS.join(', ')}).`,
+        );
+        continue;
+      }
+      if (!owners.includes(value as MediaR2RolloutOwner)) {
+        owners.push(value as MediaR2RolloutOwner);
+      }
+    }
+  }
+
+  const schoolUuids = Array.from(
+    new Set(splitList(env.MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS, false)),
+  );
+
+  const multipartThresholdBytes = readBoundedInt(
+    env,
+    'MEDIA_DIRECT_MULTIPART_THRESHOLD_BYTES',
+    DEFAULT_DIRECT_MULTIPART_THRESHOLD_BYTES,
+    MIN_DIRECT_PART_SIZE_BYTES,
+    MAX_VIDEO_MAX_SIZE_BYTES,
+    problems,
+  );
+  const partSizeBytes = readBoundedInt(
+    env,
+    'MEDIA_DIRECT_PART_SIZE_BYTES',
+    DEFAULT_DIRECT_PART_SIZE_BYTES,
+    MIN_DIRECT_PART_SIZE_BYTES,
+    MAX_DIRECT_PART_SIZE_BYTES,
+    problems,
+  );
+  const partUrlTtlSec = readBoundedInt(
+    env,
+    'MEDIA_DIRECT_PART_URL_TTL_SEC',
+    DEFAULT_DIRECT_PART_URL_TTL_SEC,
+    30,
+    1_800,
+    problems,
+  );
+  const sessionTtlSec = readBoundedInt(
+    env,
+    'MEDIA_DIRECT_SESSION_TTL_SEC',
+    DEFAULT_DIRECT_SESSION_TTL_SEC,
+    300,
+    82_800, // أقل من 24h Lifecycle دائماً
+    problems,
+  );
+  const completeLeaseSec = readBoundedInt(
+    env,
+    'MEDIA_COMPLETE_LEASE_SEC',
+    DEFAULT_COMPLETE_LEASE_SEC,
+    15,
+    3_600,
+    problems,
+  );
+  const r2RequestTimeoutSec = readBoundedInt(
+    env,
+    'MEDIA_R2_REQUEST_TIMEOUT_SEC',
+    DEFAULT_R2_REQUEST_TIMEOUT_SEC,
+    5,
+    1_800,
+    problems,
+  );
+  if (r2RequestTimeoutSec >= completeLeaseSec) {
+    problems.push(
+      `MEDIA_R2_REQUEST_TIMEOUT_SEC (${r2RequestTimeoutSec}s) يجب أن تكون أقل صراحةً من MEDIA_COMPLETE_LEASE_SEC (${completeLeaseSec}s).`,
+    );
+  }
+  const completeUnknownWindowSec = readBoundedInt(
+    env,
+    'MEDIA_COMPLETE_UNKNOWN_WINDOW_SEC',
+    DEFAULT_COMPLETE_UNKNOWN_WINDOW_SEC,
+    60,
+    604_800,
+    problems,
+  );
+  const completeQuietPeriodSec = readBoundedInt(
+    env,
+    'MEDIA_COMPLETE_QUIET_PERIOD_SEC',
+    DEFAULT_COMPLETE_QUIET_PERIOD_SEC,
+    5,
+    86_400,
+    problems,
+  );
+  const completeMaxAttempts = readBoundedInt(
+    env,
+    'MEDIA_COMPLETE_MAX_ATTEMPTS',
+    DEFAULT_COMPLETE_MAX_ATTEMPTS,
+    1,
+    20,
+    problems,
+  );
+  const syncVerifyMaxBytes = readBoundedInt(
+    env,
+    'MEDIA_DIRECT_SYNC_VERIFY_MAX_BYTES',
+    DEFAULT_DIRECT_SYNC_VERIFY_MAX_BYTES,
+    1_048_576,
+    MAX_VIDEO_MAX_SIZE_BYTES,
+    problems,
+  );
+
+  return {
+    kinds,
+    owners,
+    schoolUuids,
+    multipartThresholdBytes,
+    partSizeBytes,
+    partUrlTtlSec,
+    sessionTtlSec,
+    completeLeaseSec,
+    r2RequestTimeoutSec,
+    completeUnknownWindowSec,
+    completeQuietPeriodSec,
+    completeMaxAttempts,
+    syncVerifyMaxBytes,
+    problems,
+    notes,
+  };
+}
+
+/**
  * دالة نقية (بدون آثار جانبية) لتحليل متغيرات البيئة — قابلة للاختبار مباشرة.
  * لا تفحص ffprobe (ذلك في onModuleInit لأنه يتطلب تشغيل عملية).
  */
@@ -624,15 +819,23 @@ export function parseVideoMediaEnv(env: Env): ParsedVideoMediaEnv {
   const warnings: string[] = [];
   const errors: string[] = [];
 
-  // B4: R2 مطلوب إذا كان الفيديو مفعّلاً أو MEDIA_R2_KINDS غير فارغ
+  // B4/M2: R2 مطلوب إذا كان الفيديو مفعّلاً أو MEDIA_R2_KINDS أو MEDIA_DIRECT_UPLOAD_KINDS غير فارغ
   const rollout = parseMediaR2Rollout(env);
-  const r2Required = uploadEnabled || rollout.kinds.length > 0;
-  warnings.push(...rollout.notes);
+  const directUpload = parseDirectUploadConfig(env);
+  const directEnabled = directUpload.kinds.length > 0;
+  const r2Required = uploadEnabled || rollout.kinds.length > 0 || directEnabled;
+  warnings.push(...rollout.notes, ...directUpload.notes);
 
   if (uploadEnabled) {
     errors.push(...numericProblems);
   } else {
     warnings.push(...numericProblems);
+  }
+
+  if (directEnabled) {
+    errors.push(...directUpload.problems);
+  } else {
+    warnings.push(...directUpload.problems);
   }
 
   if (r2Required) {
@@ -658,6 +861,7 @@ export function parseVideoMediaEnv(env: Env): ParsedVideoMediaEnv {
   return {
     settings: { uploadEnabled, maxSizeBytes, chunkSizeBytes, ffprobeBin },
     rollout,
+    directUpload,
     r2Required,
     r2,
     missingR2Vars: [...missingR2Vars],
@@ -684,15 +888,15 @@ export class VideoMediaConfig implements OnModuleInit {
 
     if (!this.parsed.settings.uploadEnabled) {
       if (this.parsed.r2Required) {
-        // B4: الفيديو معطّل لكن MEDIA_R2_KINDS غير فارغ ← R2 مطلوب (بلا ffprobe)
+        // B4/M2: الفيديو معطّل لكن MEDIA_R2_KINDS أو MEDIA_DIRECT_UPLOAD_KINDS غير فارغ ← R2 مطلوب (بلا ffprobe)
         if (this.parsed.errors.length > 0) {
           const error = new VideoMediaConfigError(this.parsed.errors);
           this.logger.error(error.message);
           throw error;
         }
         this.logger.log(
-          `☁️ رفع الفيديو معطّل، لكن R2 مفعّل للأنواع: ${this.parsed.rollout.kinds.join(',')} ` +
-            `(المالكون: ${this.parsed.rollout.owners.join(',')}), bucket=${this.parsed.r2!.bucketName}`,
+          `☁️ رفع الفيديو معطّل، لكن R2 مفعّل (rollout=${this.parsed.rollout.kinds.join(',') || 'none'}, ` +
+            `direct=${this.parsed.directUpload.kinds.join(',') || 'none'}), bucket=${this.parsed.r2!.bucketName}`,
         );
         return;
       }
@@ -762,6 +966,38 @@ export class VideoMediaConfig implements OnModuleInit {
   /** B4: المالكون المفعّلون لـ R2 (MEDIA_R2_OWNERS) */
   get mediaR2Owners(): ReadonlySet<MediaR2RolloutOwner> {
     return new Set(this.parsed.rollout.owners);
+  }
+
+  /** M2: إعدادات الرفع المباشر إلى R2 لغير الفيديو */
+  get directUpload(): DirectUploadSettings {
+    return this.parsed.directUpload;
+  }
+
+  /**
+   * M2 — التحقق من أهلية الرفع المباشر إلى R2 وفق أعلام الخادم وقواعد المرحلة M2:
+   * - VIDEO مرفوض دائماً في M2 (يبقى 100% على VPS_CHUNKED).
+   * - DOCUMENT مرفوض للمدارس (PLATFORM فقط).
+   * - إذا MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS غير فارغة عند owner=SCHOOL، يجب أن ينتمي schoolUuid للقائمة.
+   */
+  isDirectUploadAllowed(params: {
+    kind: string;
+    ownerType: string;
+    schoolUuid?: string | null;
+  }): boolean {
+    if (this.parsed.r2 === null) return false;
+    const k = String(params.kind).toUpperCase();
+    const o = String(params.ownerType).toUpperCase();
+    if (k === 'VIDEO') return false;
+    if (k === 'DOCUMENT' && o !== 'PLATFORM') return false;
+    const d = this.parsed.directUpload;
+    if (!d.kinds.includes(k as MediaR2RolloutKind)) return false;
+    if (!d.owners.includes(o as MediaR2RolloutOwner)) return false;
+    if (o === 'SCHOOL' && d.schoolUuids.length > 0) {
+      if (!params.schoolUuid || !d.schoolUuids.includes(params.schoolUuid)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -978,6 +1214,8 @@ export class VideoMediaConfig implements OnModuleInit {
       missingR2Vars: this.parsed.missingR2Vars,
       mediaR2Kinds: [...this.parsed.rollout.kinds],
       mediaR2Owners: [...this.parsed.rollout.owners],
+      directUploadKinds: [...this.parsed.directUpload.kinds],
+      directUploadOwners: [...this.parsed.directUpload.owners],
     };
   }
 
@@ -995,10 +1233,20 @@ export class VideoMediaConfig implements OnModuleInit {
     const problems: string[] = [];
 
     if (!this.parsed.settings.uploadEnabled) {
-      problems.push(
-        'VIDEO_UPLOAD_ENABLED=false — لا يُسمح بتشغيل عامل معالجة الفيديو عندما تكون الميزة معطلة.',
-      );
-      throw new VideoMediaConfigError(problems);
+      if (this.parsed.directUpload.kinds.length === 0) {
+        problems.push(
+          'VIDEO_UPLOAD_ENABLED=false — لا يُسمح بتشغيل عامل معالجة الفيديو عندما تكون الميزة معطلة.',
+        );
+        throw new VideoMediaConfigError(problems);
+      }
+      // وضع عامل الرفع المباشر الخفيف (VERIFY_ORIGINAL): يتطلب R2 فقط ولا يشترط FFmpeg
+      if (this.parsed.missingR2Vars.length > 0) {
+        problems.push(
+          `تفعيل الرفع المباشر يتطلب متغيرات R2 كاملة، الناقص: ${this.parsed.missingR2Vars.join(', ')}`,
+        );
+        throw new VideoMediaConfigError(problems);
+      }
+      return;
     }
 
     const activeProvider =

@@ -1,7 +1,8 @@
 // src/owner/backup/services/backup-orchestrator.service.ts
 
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { B5BackupProtectionService } from '../../../shared/media/b5-backup-protection.service';
 import { LocalStorageProvider } from '../storage/local-storage.provider';
 import { STORAGE_DIRS } from '../storage/storage-provider.interface';
 import { PreflightValidatorService } from './preflight-validator.service';
@@ -53,6 +54,7 @@ export class BackupOrchestratorService {
     private readonly pgDumpEngine: PgDumpEngine,
     private readonly mediaEngine: MediaBackupEngine,
     private readonly configEngine: ConfigBackupEngine,
+    @Optional() private readonly b5Protection?: B5BackupProtectionService,
   ) {}
 
   /**
@@ -89,9 +91,9 @@ export class BackupOrchestratorService {
       // Advisory Lock (رقم ثابت وفريد لعمليات النسخ)
       await tx.$executeRawUnsafe('SELECT pg_advisory_xact_lock(8675309)');
 
-      // التحقق من عدم وجود Job أو Restore قيد التنفيذ
+      // التحقق من عدم وجود Job أو Restore قيد التنفيذ (PENDING أو RUNNING)
       const runningBackup = await tx.backupJob.findFirst({
-        where: { status: 'RUNNING' },
+        where: { status: { in: ['PENDING', 'RUNNING'] } },
       });
       if (runningBackup) {
         throw new Error('BACKUP_ALREADY_RUNNING');
@@ -101,7 +103,7 @@ export class BackupOrchestratorService {
       // لأنه يُستدعى من داخل عملية Restore نفسها
       if (params.triggeredBy !== 'PRE_RESTORE') {
         const runningRestore = await tx.restoreJob.findFirst({
-          where: { status: 'RUNNING' },
+          where: { status: { in: ['PENDING', 'RUNNING'] } },
         });
         if (runningRestore) {
           throw new Error('RESTORE_ALREADY_RUNNING');
@@ -185,6 +187,33 @@ export class BackupOrchestratorService {
 
       // ── 2. PREPARE WORKSPACE ──
       await this.storage.ensureDirectory(workDir);
+
+      // ── 2b. B5 DRAIN BARRIER (انتظار تفريغ أي إيجارات حذف نشطة قبل pg_dump) ──
+      if (
+        this.b5Protection &&
+        typeof this.b5Protection.waitForActiveDeletionLeasesToDrain === 'function'
+      ) {
+        const drain = await this.b5Protection.waitForActiveDeletionLeasesToDrain({
+          ownerLabel: `backup:${job.uuid}`,
+          onWarn: async (msg, meta) => {
+            await this.backupLogger.logBackupEvent({
+              backupJobId: jobId,
+              level: 'WARN',
+              phase: 'PREFLIGHT',
+              message: msg,
+              metadata: meta,
+            });
+          },
+        });
+        if (!drain.drained) {
+          await this.failJob(
+            jobId,
+            `BACKUP_BLOCKED_BY_ACTIVE_MEDIA_DELETION: active deletion leases (${drain.activeLeases.length}) did not drain in time`,
+            workDir,
+          );
+          return;
+        }
+      }
 
       // ── 3. DATABASE DUMP ──
       const databaseUrl = process.env.DATABASE_URL;
@@ -471,12 +500,26 @@ export class BackupOrchestratorService {
         );
       }
 
-      // كتابة sidecar manifest.json بجانب الأرشيف للوصول السريع
-      await fsp.writeFile(
+      // كتابة ذرية لملفات manifest الجانبية (tmp ثم rename) قبل المعاملة النهائية التي تُعلن COMPLETED
+      await this.atomicWriteFile(
         sidecarManifestPath,
         JSON.stringify(manifest, null, 2),
-        'utf-8',
       );
+      if (r2MediaKeys.length > 0) {
+        await this.atomicWriteFile(
+          `${finalArchivePath}.r2_manifest.json`,
+          JSON.stringify(
+            {
+              version: '1.0',
+              createdAt: new Date().toISOString(),
+              totalKeys: r2MediaKeys.length,
+              keys: r2MediaKeys,
+            },
+            null,
+            2,
+          ),
+        );
+      }
 
       const instanceStatus: BackupInstanceStatus = overallConsistency;
 
@@ -688,6 +731,15 @@ export class BackupOrchestratorService {
       stream.on('end', () => resolve(hash.digest('hex')));
       stream.on('error', reject);
     });
+  }
+
+  private async atomicWriteFile(
+    targetPath: string,
+    content: string,
+  ): Promise<void> {
+    const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomUUID()}`;
+    await fsp.writeFile(tmpPath, content, 'utf-8');
+    await fsp.rename(tmpPath, targetPath);
   }
 
   /**

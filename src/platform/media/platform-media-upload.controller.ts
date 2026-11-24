@@ -19,7 +19,9 @@ import {
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { PrismaService } from '../../prisma/prisma.service';
+import { CompleteUploadSessionDto } from '../../school/media/dto/complete-upload-session.dto';
 import { InitUploadSessionDto } from '../../school/media/dto/init-upload-session.dto';
+import { RequestUploadPartsDto } from '../../school/media/dto/request-upload-parts.dto';
 import { PlatformJwtAuthGuard } from '../auth/guards/platform-jwt-auth.guard';
 import {
   PlatformMediaUploadService,
@@ -75,6 +77,23 @@ export class PlatformMediaUploadController {
   }
 
   /**
+   * ②.ب Request / Refresh presigned part URLs (DIRECT_R2_MULTIPART)
+   */
+  @Post('sessions/:uuid/parts')
+  async requestUploadParts(
+    @Param('uuid') uuid: string,
+    @Body() dto: RequestUploadPartsDto,
+    @Req() req: AuthenticatedPlatformRequest,
+  ) {
+    const actor = await this.resolvePlatformActor(req);
+    return this.uploadService.requestUploadParts(
+      uuid,
+      dto.part_numbers,
+      actor,
+    );
+  }
+
+  /**
    * ③ Upload chunk (binary body with Content-Range header)
    */
   @Put('sessions/:uuid/chunks')
@@ -97,12 +116,18 @@ export class PlatformMediaUploadController {
   @Post('sessions/:uuid/complete')
   async completeSession(
     @Param('uuid') uuid: string,
+    @Body() dto: CompleteUploadSessionDto,
     @Req() req: AuthenticatedPlatformRequest,
     @Res({ passthrough: true }) res: Response,
   ) {
     const actor = await this.resolvePlatformActor(req);
-    const result = await this.uploadService.completeSession(uuid, actor);
-    if ('already_completed' in result) {
+    const result = await this.uploadService.completeSession(uuid, actor, dto);
+    const rec = result as Record<string, unknown>;
+    const isAsync202 =
+      rec.code === 'COMPLETE_OUTCOME_PENDING' ||
+      rec.original_status === 'UPLOADING' ||
+      (!('original_status' in rec) && 'already_completed' in rec);
+    if (isAsync202) {
       res.status(HttpStatus.ACCEPTED);
     }
     return result;

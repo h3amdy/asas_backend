@@ -12,6 +12,7 @@ import * as fsp from 'fs/promises';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as readline from 'readline';
+import { extractAdoptedStorageKeys } from '../../../shared/media/queue/media-job-queue.service';
 
 const execFileAsync = promisify(execFile);
 
@@ -141,6 +142,7 @@ export class PgDumpEngine {
       const r2KeysMap = new Map<string, R2ManifestEntry>();
       let inMediaTable = false;
       let storageKeyIndex = -1;
+      let originalStorageKeyIndex = -1;
       let variantsJsonIndex = -1;
       let storageProviderIndex = -1;
       let uuidIndex = -1;
@@ -152,7 +154,7 @@ export class PgDumpEngine {
       });
 
       rl.on('line', (line: string) => {
-        // بداية نسخ بيانات الجدول
+        // بداية نسخ بيانات الجدول (مطابقة جدول media_assets الفعلي فقط)
         if (
           line.startsWith('COPY') &&
           line.includes('media_assets')
@@ -163,8 +165,9 @@ export class PgDumpEngine {
           if (columnsMatch) {
             const columns = columnsMatch[1]
               .split(',')
-              .map((c) => c.trim());
+              .map((c) => c.trim().replace(/^"|"$/g, ''));
             storageKeyIndex = columns.indexOf('storage_key');
+            originalStorageKeyIndex = columns.indexOf('original_storage_key');
             variantsJsonIndex = columns.indexOf('variants_json');
             storageProviderIndex = columns.indexOf('storage_provider');
             uuidIndex = columns.indexOf('uuid');
@@ -179,7 +182,7 @@ export class PgDumpEngine {
           return;
         }
 
-        // استخراج storage_key + variants_json من كل سطر بيانات
+        // استخراج storage_key + original_storage_key + variants_json (المسطحة والمتداخلة)
         if (inMediaTable) {
           const fields = line.split('\t');
 
@@ -200,44 +203,36 @@ export class PgDumpEngine {
               ? fields[kindIndex]
               : '';
 
-          // 1. storage_key الأساسي
-          if (storageKeyIndex >= 0 && fields.length > storageKeyIndex) {
-            const key = fields[storageKeyIndex];
-            if (key && key !== '\\N') {
-              if (isR2) {
-                r2KeysMap.set(key, { storageKey: key, kind, assetUuid });
-              } else {
-                localKeysSet.add(key);
-              }
+          const recordKey = (rawKey: string | undefined) => {
+            if (!rawKey || rawKey === '\\N') return;
+            if (isR2) {
+              r2KeysMap.set(rawKey, { storageKey: rawKey, kind, assetUuid });
+            } else {
+              localKeysSet.add(rawKey);
             }
-          }
+          };
 
-          // 2. استخراج كل storage_key من variants_json
-          // بعد المعالجة، الصور تُحذف original.jpg وتُنشأ original.webp + medium.webp + small.webp
-          // هذه المسارات موجودة فقط في variants_json وليس في storage_key
-          if (variantsJsonIndex >= 0 && fields.length > variantsJsonIndex) {
-            const variantsRaw = fields[variantsJsonIndex];
-            if (variantsRaw && variantsRaw !== '\\N') {
-              try {
-                const variants = JSON.parse(variantsRaw);
-                for (const variantName of Object.keys(variants)) {
-                  const variant = variants[variantName];
-                  if (variant?.storage_key) {
-                    if (isR2) {
-                      r2KeysMap.set(variant.storage_key, {
-                        storageKey: variant.storage_key,
-                        kind,
-                        assetUuid,
-                      });
-                    } else {
-                      localKeysSet.add(variant.storage_key);
-                    }
-                  }
-                }
-              } catch {
-                // تجاهل JSON غير صالح
-              }
-            }
+          // 1. storage_key الأساسي و original_storage_key
+          if (storageKeyIndex >= 0 && fields.length > storageKeyIndex) {
+            recordKey(fields[storageKeyIndex]);
+          }
+          const origKeyRaw =
+            originalStorageKeyIndex >= 0 &&
+            fields.length > originalStorageKeyIndex &&
+            fields[originalStorageKeyIndex] !== '\\N'
+              ? fields[originalStorageKeyIndex]
+              : null;
+
+          // 2. استخراج جميع المفاتيح من variants_json (المسطحة + المتداخلة للفيديو) + original_storage_key
+          const variantsRaw =
+            variantsJsonIndex >= 0 &&
+            fields.length > variantsJsonIndex &&
+            fields[variantsJsonIndex] !== '\\N'
+              ? fields[variantsJsonIndex]
+              : null;
+
+          for (const key of extractAdoptedStorageKeys(variantsRaw, origKeyRaw)) {
+            recordKey(key);
           }
         }
       });

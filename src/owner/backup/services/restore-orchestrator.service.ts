@@ -1,7 +1,11 @@
 // src/owner/backup/services/restore-orchestrator.service.ts
 
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
+import {
+  BACKUP_COORD_ADVISORY_LOCK,
+  B5BackupProtectionService,
+} from '../../../shared/media/b5-backup-protection.service';
 import { LocalStorageProvider } from '../storage/local-storage.provider';
 import { STORAGE_DIRS } from '../storage/storage-provider.interface';
 import { BackupLoggerService } from './backup-logger.service';
@@ -59,6 +63,7 @@ export class RestoreOrchestratorService {
     private readonly backupOrchestrator: BackupOrchestratorService,
     private readonly dbRestoreEngine: DbRestoreEngine,
     private readonly r2Storage: R2StorageProvider,
+    @Optional() private readonly b5Protection?: B5BackupProtectionService,
   ) {}
 
   /**
@@ -76,14 +81,14 @@ export class RestoreOrchestratorService {
       await tx.$executeRawUnsafe('SELECT pg_advisory_xact_lock(8675309)');
 
       const runningBackup = await tx.backupJob.findFirst({
-        where: { status: 'RUNNING' },
+        where: { status: { in: ['PENDING', 'RUNNING'] } },
       });
       if (runningBackup) {
         throw new Error('BACKUP_ALREADY_RUNNING');
       }
 
       const runningRestore = await tx.restoreJob.findFirst({
-        where: { status: 'RUNNING' },
+        where: { status: { in: ['PENDING', 'RUNNING'] } },
       });
       if (runningRestore) {
         throw new Error('RESTORE_ALREADY_RUNNING');
@@ -162,6 +167,32 @@ export class RestoreOrchestratorService {
         where: { id: jobId },
         data: { status: 'RUNNING', startedAt: new Date() },
       });
+
+      // B5 Drain Barrier: انتظار تفريغ جميع إيجارات الحذف قبل أي خطوة استعادة
+      if (
+        this.b5Protection &&
+        typeof this.b5Protection.waitForActiveDeletionLeasesToDrain === 'function'
+      ) {
+        const drain = await this.b5Protection.waitForActiveDeletionLeasesToDrain({
+          ownerLabel: `restore:${job.uuid}`,
+          onWarn: async (msg, meta) => {
+            await this.backupLogger.writeLog({
+              restoreJobId: jobId,
+              level: 'WARN',
+              phase: 'RESTORE_VALIDATE',
+              message: `${msg} ${JSON.stringify(meta)}`,
+            });
+          },
+        });
+        if (!drain.drained) {
+          await this.failJob(
+            jobId,
+            `RESTORE_BLOCKED_BY_ACTIVE_MEDIA_DELETION: active deletion leases (${drain.activeLeases.length}) did not drain in time`,
+            workDir,
+          );
+          return;
+        }
+      }
 
       // ── 1. VALIDATE ──
       const validateStart = Date.now();
@@ -447,28 +478,80 @@ export class RestoreOrchestratorService {
         dbRestored = true;
 
         // ── إعادة بناء حالة DB بعد الاستعادة ──
-        // 1. تنظيف Jobs العالقة (كانت RUNNING وقت أخذ النسخة)
-        try {
-          await this.prisma.backupJob.updateMany({
-            where: { status: 'RUNNING' },
-            data: {
-              status: 'FAILED',
-              errorMessage: 'Interrupted by database restore',
-              finishedAt: new Date(),
+        // 1. تنظيف Jobs والإيجارات العالقة + إعادة تسجيل RestoreJob(RUNNING) فوراً في معاملة واحدة
+        let atomicResetDone = false;
+        if (
+          this.b5Protection &&
+          typeof this.prisma.$transaction === 'function'
+        ) {
+          const recreated = await this.prisma.$transaction(
+            async (tx) => {
+              await tx.$executeRawUnsafe(
+                `SELECT pg_advisory_xact_lock(${BACKUP_COORD_ADVISORY_LOCK})`,
+              );
+              await tx.backupJob.updateMany({
+                where: { status: { in: ['PENDING', 'RUNNING'] } },
+                data: {
+                  status: 'FAILED',
+                  errorMessage: 'Interrupted by database restore',
+                  finishedAt: new Date(),
+                },
+              });
+              await tx.restoreJob.updateMany({
+                where: { status: { in: ['PENDING', 'RUNNING'] } },
+                data: {
+                  status: 'FAILED' as RestoreJobStatus,
+                  errorMessage: 'Interrupted by database restore',
+                  finishedAt: new Date(),
+                },
+              });
+              await this.b5Protection!.reapAllLeasesUnderLock(tx);
+              return tx.restoreJob.create({
+                data: {
+                  uuid: job.uuid,
+                  restoreDatabase: params.restoreDatabase,
+                  restoreMedia: params.restoreMedia,
+                  restoreConfiguration: params.restoreConfiguration,
+                  initiatedByUserUuid: job.initiatedByUserUuid ?? 'owner',
+                  status: 'RUNNING',
+                  startedAt: job.startedAt ?? new Date(),
+                },
+                select: { id: true },
+              });
             },
-          });
-          await this.prisma.restoreJob.updateMany({
-            where: { status: 'RUNNING' },
-            data: {
-              status: 'FAILED' as RestoreJobStatus,
-              errorMessage: 'Interrupted by database restore',
-              finishedAt: new Date(),
-            },
-          });
-          this.logger.log('Cleaned up stale RUNNING jobs after DB restore');
-        } catch (cleanupErr) {
-          const msg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr);
-          this.logger.warn(`Could not clean stale jobs: ${msg}`);
+            { timeout: 15_000, maxWait: 10_000 },
+          );
+          currentJobId = recreated.id;
+          atomicResetDone = true;
+          this.logger.log(
+            `Atomic post-restore state reset completed (active RestoreJob id: ${currentJobId})`,
+          );
+        } else {
+          try {
+            await this.prisma.backupJob.updateMany({
+              where: { status: 'RUNNING' },
+              data: {
+                status: 'FAILED',
+                errorMessage: 'Interrupted by database restore',
+                finishedAt: new Date(),
+              },
+            });
+            await this.prisma.restoreJob.updateMany({
+              where: { status: 'RUNNING' },
+              data: {
+                status: 'FAILED' as RestoreJobStatus,
+                errorMessage: 'Interrupted by database restore',
+                finishedAt: new Date(),
+              },
+            });
+            this.logger.log('Cleaned up stale RUNNING jobs after DB restore');
+          } catch (cleanupErr) {
+            const msg =
+              cleanupErr instanceof Error
+                ? cleanupErr.message
+                : String(cleanupErr);
+            this.logger.warn(`Could not clean stale jobs: ${msg}`);
+          }
         }
 
         // 2. إيجاد backupInstance بالـ UUID (الـ ID الرقمي قد يتغير بعد الاستعادة)
@@ -562,23 +645,36 @@ export class RestoreOrchestratorService {
         if (params.restoreDatabase && (!resolvedSafetyBackupId || safetyVerificationError)) {
           const fatalMsg = safetyVerificationError ?? 'Required safety backup could not be verified or registered in restored DB';
           try {
-            const failedJob = await this.prisma.restoreJob.create({
-              data: {
-                uuid: job.uuid,
-                backupInstanceId: resolvedInstanceId,
-                safetyBackupId: null,
-                restoreDatabase: params.restoreDatabase,
-                restoreMedia: params.restoreMedia,
-                restoreConfiguration: params.restoreConfiguration,
-                initiatedByUserUuid: job.initiatedByUserUuid ?? 'owner',
-                status: 'FAILED',
-                errorMessage: fatalMsg,
-                startedAt: job.startedAt ?? new Date(),
-                finishedAt: new Date(),
-              },
-              select: { id: true },
-            });
-            currentJobId = failedJob.id;
+            if (atomicResetDone) {
+              await this.prisma.restoreJob.update({
+                where: { id: currentJobId },
+                data: {
+                  backupInstanceId: resolvedInstanceId,
+                  safetyBackupId: null,
+                  status: 'FAILED',
+                  errorMessage: fatalMsg,
+                  finishedAt: new Date(),
+                },
+              });
+            } else {
+              const failedJob = await this.prisma.restoreJob.create({
+                data: {
+                  uuid: job.uuid,
+                  backupInstanceId: resolvedInstanceId,
+                  safetyBackupId: null,
+                  restoreDatabase: params.restoreDatabase,
+                  restoreMedia: params.restoreMedia,
+                  restoreConfiguration: params.restoreConfiguration,
+                  initiatedByUserUuid: job.initiatedByUserUuid ?? 'owner',
+                  status: 'FAILED',
+                  errorMessage: fatalMsg,
+                  startedAt: job.startedAt ?? new Date(),
+                  finishedAt: new Date(),
+                },
+                select: { id: true },
+              });
+              currentJobId = failedJob.id;
+            }
           } catch (jobCreateErr) {
             this.logger.error(`Failed to record failed restore job: ${jobCreateErr}`);
           }
@@ -591,24 +687,37 @@ export class RestoreOrchestratorService {
           throw new Error(fatalMsg);
         }
 
-        // 4. إعادة إنشاء سجل Restore Job بالمعرفات المتسقة وتحديث currentJobId فوراً
+        // 4. استكمال معرفات Restore Job بالمعرفات المتسقة
         try {
-          const createdJob = await this.prisma.restoreJob.create({
-            data: {
-              uuid: job.uuid,
-              backupInstanceId: resolvedInstanceId,
-              safetyBackupId: resolvedSafetyBackupId,
-              restoreDatabase: params.restoreDatabase,
-              restoreMedia: params.restoreMedia,
-              restoreConfiguration: params.restoreConfiguration,
-              initiatedByUserUuid: job.initiatedByUserUuid ?? 'owner',
-              status: 'RUNNING',
-              startedAt: job.startedAt ?? new Date(),
-            },
-            select: { id: true },
-          });
-          currentJobId = createdJob.id;
-          this.logger.log(`Restore job record re-created after DB restore (new id: ${currentJobId})`);
+          if (atomicResetDone) {
+            await this.prisma.restoreJob.update({
+              where: { id: currentJobId },
+              data: {
+                backupInstanceId: resolvedInstanceId,
+                safetyBackupId: resolvedSafetyBackupId,
+              },
+            });
+            this.logger.log(
+              `Restore job record updated with restored FK IDs (id: ${currentJobId})`,
+            );
+          } else {
+            const createdJob = await this.prisma.restoreJob.create({
+              data: {
+                uuid: job.uuid,
+                backupInstanceId: resolvedInstanceId,
+                safetyBackupId: resolvedSafetyBackupId,
+                restoreDatabase: params.restoreDatabase,
+                restoreMedia: params.restoreMedia,
+                restoreConfiguration: params.restoreConfiguration,
+                initiatedByUserUuid: job.initiatedByUserUuid ?? 'owner',
+                status: 'RUNNING',
+                startedAt: job.startedAt ?? new Date(),
+              },
+              select: { id: true },
+            });
+            currentJobId = createdJob.id;
+            this.logger.log(`Restore job record re-created after DB restore (new id: ${currentJobId})`);
+          }
         } catch (createErr) {
           const msg = createErr instanceof Error ? createErr.message : String(createErr);
           this.logger.error(`Could not re-create restore job record: ${msg}`);

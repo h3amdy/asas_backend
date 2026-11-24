@@ -22,11 +22,17 @@
 
 import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
 import {
+  AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
   CopyObjectCommand,
+  CreateMultipartUploadCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListPartsCommand,
+  PutObjectCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -494,6 +500,315 @@ export class R2StorageProvider
     expiresInSec: number = R2_PRESIGN_DEFAULT_TTL_SEC,
   ): Promise<{ url: string; expiresAt: Date }> {
     assertValidObjectKey(key);
+    this.assertValidTtl(expiresInSec, 'r2.presign');
+    const { client, bucket } = this.getClient();
+    const url = await getSignedUrl(
+      client,
+      new GetObjectCommand({ Bucket: bucket, Key: key }),
+      {
+        expiresIn: expiresInSec,
+      },
+    );
+    return { url, expiresAt: new Date(Date.now() + expiresInSec * 1000) };
+  }
+
+  // ── عقود الرفع المباشر (M2 Direct R2 Upload) ─────────────────
+
+  /**
+   * توليد رابط PutObject موقّع للرفع الأحادي (< 8 MiB) مع إلزام x-amz-checksum-sha256.
+   */
+  async getPresignedPutUrl(
+    key: string,
+    opts: { contentType: string; sha256Base64: string; expiresInSec: number },
+  ): Promise<{
+    url: string;
+    expiresAt: Date;
+    requiredHeaders: Record<string, string>;
+  }> {
+    assertValidObjectKey(key);
+    this.assertValidTtl(opts.expiresInSec, 'r2.presignPut');
+    const { client, bucket } = this.getClient();
+    const cmd = new PutObjectCommand({
+      Bucket: bucket,
+      Key: key,
+      ContentType: opts.contentType,
+      ChecksumSHA256: opts.sha256Base64,
+    });
+    const url = await getSignedUrl(client, cmd, {
+      expiresIn: opts.expiresInSec,
+      unhoistableHeaders: new Set(['x-amz-checksum-sha256']),
+    });
+    return {
+      url,
+      expiresAt: new Date(Date.now() + opts.expiresInSec * 1000),
+      requiredHeaders: {
+        'Content-Type': opts.contentType,
+        'x-amz-checksum-sha256': opts.sha256Base64,
+      },
+    };
+  }
+
+  /** إنشاء جلسة Multipart على R2 (دون ChecksumAlgorithm تجنباً لـ 501 NotImplemented) */
+  async createMultipartUpload(
+    key: string,
+    contentType: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<{ uploadId: string }> {
+    assertValidObjectKey(key);
+    const { client, bucket } = this.getClient();
+    const timeoutMs = opts?.timeoutMs ?? this.getDirectRequestTimeoutMs();
+    try {
+      const res = await client.send(
+        new CreateMultipartUploadCommand({
+          Bucket: bucket,
+          Key: key,
+          ContentType: contentType,
+        }),
+        { abortSignal: AbortSignal.timeout(timeoutMs) },
+      );
+      if (!res.UploadId) {
+        throw new StorageOperationError(
+          'UNKNOWN',
+          'MISSING_UPLOAD_ID',
+          true,
+          undefined,
+          'r2.createMultipart',
+        );
+      }
+      return { uploadId: res.UploadId };
+    } catch (err) {
+      throw classifyStorageError(err, 'r2.createMultipart');
+    }
+  }
+
+  /** توليد رابط UploadPart موقّع لجزء محدد (قصير الصلاحية <= 15 دقيقة) */
+  async getPresignedUploadPartUrl(
+    key: string,
+    uploadId: string,
+    partNumber: number,
+    expiresInSec: number,
+  ): Promise<{ url: string; expiresAt: Date }> {
+    assertValidObjectKey(key);
+    this.assertValidTtl(expiresInSec, 'r2.presignPart');
+    const { client, bucket } = this.getClient();
+    const url = await getSignedUrl(
+      client,
+      new UploadPartCommand({
+        Bucket: bucket,
+        Key: key,
+        UploadId: uploadId,
+        PartNumber: partNumber,
+      }),
+      { expiresIn: expiresInSec },
+    );
+    return { url, expiresAt: new Date(Date.now() + expiresInSec * 1000) };
+  }
+
+  /**
+   * جلب جميع الأجزاء المرفوعة من R2 مع معالجة الترقيم الكامل (IsTruncated / NextPartNumberMarker).
+   * يعيد NO_SUCH_UPLOAD صراحةً إذا أزال R2 الـ UploadId.
+   */
+  async listAllParts(
+    key: string,
+    uploadId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<
+    | {
+        kind: 'FOUND';
+        parts: Array<{ partNumber: number; etag: string; sizeBytes: number }>;
+      }
+    | { kind: 'NO_SUCH_UPLOAD' }
+  > {
+    assertValidObjectKey(key);
+    const { client, bucket } = this.getClient();
+    const timeoutMs = opts?.timeoutMs ?? this.getDirectRequestTimeoutMs();
+    const parts: Array<{ partNumber: number; etag: string; sizeBytes: number }> =
+      [];
+    let partNumberMarker: string | undefined = undefined;
+
+    try {
+      while (true) {
+        const res = await client.send(
+          new ListPartsCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: uploadId,
+            MaxParts: 1000,
+            PartNumberMarker: partNumberMarker,
+          }),
+          { abortSignal: AbortSignal.timeout(timeoutMs) },
+        );
+        for (const p of res.Parts ?? []) {
+          if (typeof p.PartNumber === 'number') {
+            parts.push({
+              partNumber: p.PartNumber,
+              etag: p.ETag ?? '',
+              sizeBytes: Number(p.Size ?? 0),
+            });
+          }
+        }
+        if (!res.IsTruncated || !res.NextPartNumberMarker) {
+          break;
+        }
+        partNumberMarker = String(res.NextPartNumberMarker);
+      }
+      return { kind: 'FOUND', parts };
+    } catch (err) {
+      const classified = classifyStorageError(err, 'r2.listParts');
+      if (classified.kind === 'NOT_FOUND') {
+        return { kind: 'NO_SUCH_UPLOAD' };
+      }
+      throw classified;
+    }
+  }
+
+  /** إتمام رفع Multipart باستخدام قائمة الأجزاء المجمّدة تحت مهلة صريحة (< lease) */
+  async completeMultipartUpload(
+    key: string,
+    uploadId: string,
+    parts: Array<{ partNumber: number; etag: string }>,
+    opts?: { timeoutMs?: number },
+  ): Promise<{ etag: string | null }> {
+    assertValidObjectKey(key);
+    const { client, bucket } = this.getClient();
+    const timeoutMs = opts?.timeoutMs ?? this.getDirectRequestTimeoutMs();
+    const sorted = [...parts]
+      .sort((a, b) => a.partNumber - b.partNumber)
+      .map((p) => ({ PartNumber: p.partNumber, ETag: p.etag }));
+    try {
+      const res = await client.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId: uploadId,
+          MultipartUpload: { Parts: sorted },
+        }),
+        { abortSignal: AbortSignal.timeout(timeoutMs) },
+      );
+      return { etag: res.ETag ?? null };
+    } catch (err) {
+      throw classifyStorageError(err, 'r2.completeMultipart');
+    }
+  }
+
+  /** إجهاض رفع Multipart في R2 (غياب UploadId يُعامل كمنتهٍ بأمان) */
+  async abortMultipartUpload(
+    key: string,
+    uploadId: string,
+    opts?: { timeoutMs?: number },
+  ): Promise<void> {
+    assertValidObjectKey(key);
+    const { client, bucket } = this.getClient();
+    const timeoutMs = opts?.timeoutMs ?? this.getDirectRequestTimeoutMs();
+    try {
+      await client.send(
+        new AbortMultipartUploadCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId: uploadId,
+        }),
+        { abortSignal: AbortSignal.timeout(timeoutMs) },
+      );
+    } catch (err) {
+      const c = classifyStorageError(err, 'r2.abortMultipart');
+      if (c.kind !== 'NOT_FOUND') throw c;
+    }
+  }
+
+  /** فحص HeadObject موسّع يُرجع ChecksumSHA256 عند توفره (الوجود والحجم فقط ما لم يُثبت S1 خلافه) */
+  async headObjectDetailed(key: string): Promise<
+    | {
+        kind: 'FOUND';
+        info: {
+          key: string;
+          sizeBytes: number;
+          etag: string | null;
+          contentType: string | null;
+          checksumSha256Base64: string | null;
+        };
+      }
+    | { kind: 'NOT_FOUND' }
+    | { kind: 'FORBIDDEN' }
+    | { kind: 'ERROR'; code: string; retryable: boolean; httpStatus?: number }
+  > {
+    assertValidObjectKey(key);
+    const { client, bucket } = this.getClient();
+    try {
+      const res = await client.send(
+        new HeadObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          ChecksumMode: 'ENABLED',
+        }),
+        { abortSignal: AbortSignal.timeout(this.getDirectRequestTimeoutMs()) },
+      );
+      return {
+        kind: 'FOUND',
+        info: {
+          key,
+          sizeBytes: Number(res.ContentLength ?? 0),
+          etag: res.ETag ?? null,
+          contentType: res.ContentType ?? null,
+          checksumSha256Base64: res.ChecksumSHA256 ?? null,
+        },
+      };
+    } catch (err) {
+      const c = classifyStorageError(err, 'r2.headDetailed');
+      if (c.kind === 'NOT_FOUND') return { kind: 'NOT_FOUND' };
+      if (c.kind === 'FORBIDDEN') return { kind: 'FORBIDDEN' };
+      return {
+        kind: 'ERROR',
+        code: c.code,
+        retryable: c.retryable,
+        httpStatus: c.httpStatus,
+      };
+    }
+  }
+
+  /** قراءة أول maxBytes (افتراضياً 4 KiB) لفحص Magic Bytes دون تنزيل كامل الملف */
+  async readObjectHeadBytes(key: string, maxBytes = 4096): Promise<Buffer> {
+    assertValidObjectKey(key);
+    const stream = await this.getObjectStream(key, {
+      start: 0,
+      end: Math.max(0, maxBytes - 1),
+    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(
+        Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array),
+      );
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /** قراءة الكائن بالتدفق لحساب SHA-256 الفعلي دون تحميل كامل الملف في الذاكرة */
+  async streamComputeSha256(
+    key: string,
+    options: TransferOptions = {},
+  ): Promise<{ bytes: number; sha256Hex: string }> {
+    assertValidObjectKey(key);
+    const { client, bucket } = this.getClient();
+    try {
+      const res = await client.send(
+        new GetObjectCommand({ Bucket: bucket, Key: key }),
+        { abortSignal: options.abortSignal },
+      );
+      const remote = await hashReadable(
+        res.Body as Readable,
+        options.onProgress,
+        options.abortSignal,
+      );
+      return { bytes: remote.bytes, sha256Hex: remote.sha256Hex };
+    } catch (err) {
+      throw classifyStorageError(err, 'r2.streamSha256', options.abortSignal);
+    }
+  }
+
+  private getDirectRequestTimeoutMs(): number {
+    return (this.config.directUpload?.r2RequestTimeoutSec ?? 60) * 1000;
+  }
+
+  private assertValidTtl(expiresInSec: number, op: string): void {
     if (
       !Number.isInteger(expiresInSec) ||
       expiresInSec < 1 ||
@@ -504,18 +819,9 @@ export class R2StorageProvider
         'INVALID_TTL',
         false,
         undefined,
-        'r2.presign',
+        op,
       );
     }
-    const { client, bucket } = this.getClient();
-    const url = await getSignedUrl(
-      client,
-      new GetObjectCommand({ Bucket: bucket, Key: key }),
-      {
-        expiresIn: expiresInSec,
-      },
-    );
-    return { url, expiresAt: new Date(Date.now() + expiresInSec * 1000) };
   }
 
   // ── داخلي ─────────────────────────────────────────────
