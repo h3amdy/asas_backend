@@ -13,6 +13,7 @@ import {
   BackupTriggerType,
   MediaKind,
   MediaUploadStatus,
+  Prisma,
   ProcessingStatus,
 } from '@prisma/client';
 import { execFile } from 'child_process';
@@ -22,6 +23,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { InitUploadSessionDto } from '../../../school/media/dto/init-upload-session.dto';
 import {
   B5BackupProtectionService,
   DeletionLeaseLostError,
@@ -32,6 +34,12 @@ import { computeFileDigest } from '../file-digest.util';
 import { LocalObjectStorageProvider } from '../local-object-storage.provider';
 import { MediaAccessPolicyService } from '../media-access-policy.service';
 import { MediaLifecycleService } from '../media-lifecycle.service';
+import {
+  CopyObjectOptions,
+  LocalFileDigest,
+  TransferOptions,
+  UploadFromFileOptions,
+} from '../object-storage.interface';
 import { ObjectStorageRegistry } from '../object-storage.registry';
 import { MediaJobQueueService } from '../queue/media-job-queue.service';
 import { R2StorageProvider } from '../r2-storage.provider';
@@ -41,10 +49,16 @@ import { VideoMediaConfig } from '../video-media.config';
 import { DeleteObjectsProcessor } from './delete-objects.processor';
 import { MediaWorkerService } from './media-worker.service';
 import { MoveSourceProcessor } from './move-source.processor';
-import { ResourceGuardService, SystemResourceReader } from './resource-guard.service';
+import {
+  ResourceGuardService,
+  SystemResourceReader,
+} from './resource-guard.service';
 import { TranscodeSlotLockService } from './transcode-slot-lock.service';
 import { VerifyOriginalProcessor } from './verify-original.processor';
-import { VideoTranscodeProcessor } from './video-transcode.processor';
+import {
+  VideoTranscodeProcessor,
+  VideoVariantsManifest,
+} from './video-transcode.processor';
 
 const execFileAsync = promisify(execFile);
 const PROJECT_ROOT = path.resolve(__dirname, '../../../..');
@@ -54,7 +68,11 @@ function assertSafeTestDb(dbName: string): void {
     throw new Error(`SAFETY: invalid test DB name "${dbName}"`);
   }
   const lower = dbName.toLowerCase();
-  if (lower.includes('prod') || lower.includes('staging') || lower.includes('dev')) {
+  if (
+    lower.includes('prod') ||
+    lower.includes('staging') ||
+    lower.includes('dev')
+  ) {
     throw new Error(`SAFETY: protected DB name "${dbName}"`);
   }
 }
@@ -74,7 +92,10 @@ function buildSyntheticIsoMp4(meta: {
   durationSec?: number;
   faststart?: boolean;
 }): Buffer {
-  const ftyp = makeIsoBox('ftyp', Buffer.from('isom\x00\x00\x02\x00isomiso2avc1mp41', 'latin1'));
+  const ftyp = makeIsoBox(
+    'ftyp',
+    Buffer.from('isom\x00\x00\x02\x00isomiso2avc1mp41', 'latin1'),
+  );
   const freeMeta = makeIsoBox(
     'free',
     Buffer.from(
@@ -176,8 +197,12 @@ fs.mkdirSync(path.dirname(outPath), { recursive: true });
 fs.writeFileSync(outPath, outBuf);
 `;
 
-  await fsp.writeFile(path.join(binDir, 'ffprobe'), ffprobeScript, { mode: 0o755 });
-  await fsp.writeFile(path.join(binDir, 'ffmpeg'), ffmpegScript, { mode: 0o755 });
+  await fsp.writeFile(path.join(binDir, 'ffprobe'), ffprobeScript, {
+    mode: 0o755,
+  });
+  await fsp.writeFile(path.join(binDir, 'ffmpeg'), ffmpegScript, {
+    mode: 0o755,
+  });
 }
 
 /** محوّل تخزين محلي ينفّذ واجهات R2StorageProvider في الاختبار التكاملي دون أي شبكة */
@@ -187,14 +212,21 @@ function createLocalBackedR2Adapter(
 ): R2StorageProvider {
   const adapter = {
     name: 'R2' as const,
-    uploadFromFile: (p: string, k: string, opts: any) =>
+    uploadFromFile: (p: string, k: string, opts: UploadFromFileOptions) =>
       localProvider.uploadFromFile(p, k, opts),
-    copyObject: (s: string, d: string, opts: any) =>
+    copyObject: (s: string, d: string, opts?: CopyObjectOptions) =>
       localProvider.copyObject(s, d, opts),
-    verifyStoredObjectSha256: (k: string, e: any, opts: any) =>
-      localProvider.verifyStoredObjectSha256(k, e, opts),
-    downloadToFile: (k: string, dst: string, e: any, opts: any) =>
-      localProvider.downloadToFile(k, dst, e, opts),
+    verifyStoredObjectSha256: (
+      k: string,
+      e: LocalFileDigest,
+      opts?: TransferOptions,
+    ) => localProvider.verifyStoredObjectSha256(k, e, opts),
+    downloadToFile: (
+      k: string,
+      dst: string,
+      e: LocalFileDigest,
+      opts?: TransferOptions,
+    ) => localProvider.downloadToFile(k, dst, e, opts),
     headObject: (k: string) => localProvider.headObject(k),
     headObjectDetailed: async (k: string) => {
       const h = await localProvider.headObject(k);
@@ -221,26 +253,34 @@ function createLocalBackedR2Adapter(
       const d = await computeFileDigest(storage.resolvePath(k));
       return { bytes: d.sizeBytes, sha256Hex: d.sha256Hex };
     },
-    getObjectStream: (k: string, r?: any) => localProvider.getObjectStream(k, r),
+    getObjectStream: (k: string, r?: { start: number; end?: number }) =>
+      localProvider.getObjectStream(k, r),
     deleteObject: (k: string) => localProvider.deleteObject(k),
-    getPresignedPutUrl: async (k: string, opts: any) => ({
-      url: `https://sandbox.local/${k}`,
-      expiresAt: new Date(Date.now() + 900_000),
-      requiredHeaders: {
-        'Content-Type': opts.contentType,
-        'x-amz-checksum-sha256': opts.sha256Base64,
-      },
-    }),
-    createMultipartUpload: async () => ({ uploadId: `up-${crypto.randomUUID()}` }),
-    listAllParts: async (_k: string, _uploadId: string) => ({
-      kind: 'FOUND' as const,
-      parts: [{ partNumber: 1, etag: '"p1"', sizeBytes: 8 * 1024 * 1024 }],
-    }),
-    completeMultipartUpload: async () => ({ etag: '"mp-final"' }),
-    getPresignedUploadPartUrl: async (k: string, _u: string, partNum: number) => ({
-      url: `https://sandbox.local/${k}?part=${partNum}`,
-      expiresAt: new Date(Date.now() + 900_000),
-    }),
+    getPresignedPutUrl: (
+      k: string,
+      opts: { contentType: string; sha256Base64: string },
+    ) =>
+      Promise.resolve({
+        url: `https://sandbox.local/${k}`,
+        expiresAt: new Date(Date.now() + 900_000),
+        requiredHeaders: {
+          'Content-Type': opts.contentType,
+          'x-amz-checksum-sha256': opts.sha256Base64,
+        },
+      }),
+    createMultipartUpload: () =>
+      Promise.resolve({ uploadId: `up-${crypto.randomUUID()}` }),
+    listAllParts: () =>
+      Promise.resolve({
+        kind: 'FOUND' as const,
+        parts: [{ partNumber: 1, etag: '"p1"', sizeBytes: 8 * 1024 * 1024 }],
+      }),
+    completeMultipartUpload: () => Promise.resolve({ etag: '"mp-final"' }),
+    getPresignedUploadPartUrl: (k: string, _u: string, partNum: number) =>
+      Promise.resolve({
+        url: `https://sandbox.local/${k}?part=${partNum}`,
+        expiresAt: new Date(Date.now() + 900_000),
+      }),
   };
   return adapter as unknown as R2StorageProvider;
 }
@@ -281,7 +321,13 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     const dbUser = process.env.PGUSER || process.env.USER || 'postgres';
     tempDbUrl = `postgresql://${dbUser}@localhost:5432/${tempDbName}`;
 
-    await execFileAsync('createdb', ['-h', 'localhost', '-p', '5432', tempDbName]);
+    await execFileAsync('createdb', [
+      '-h',
+      'localhost',
+      '-p',
+      '5432',
+      tempDbName,
+    ]);
     dbCreated = true;
 
     await execFileAsync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -289,7 +335,9 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
       env: { ...process.env, DATABASE_URL: tempDbUrl },
     });
 
-    prisma = new PrismaService({ datasourceUrl: tempDbUrl } as any);
+    prisma = new PrismaService({
+      datasourceUrl: tempDbUrl,
+    } as unknown as ConstructorParameters<typeof PrismaService>[0]);
     await prisma.$connect();
 
     tmpStorageDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'm3-lanes-pg-'));
@@ -322,13 +370,21 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     storage = new StorageService();
     localProvider = new LocalObjectStorageProvider(storage);
     r2Adapter = createLocalBackedR2Adapter(localProvider, storage);
-    storageRegistry = { get: () => r2Adapter } as unknown as ObjectStorageRegistry;
+    storageRegistry = {
+      get: () => r2Adapter,
+    } as unknown as ObjectStorageRegistry;
 
     queue = new MediaJobQueueService(prisma, config);
     ffprobe = new FfprobeService(config);
     b5 = new B5BackupProtectionService(prisma, config);
     const validation = new UploadValidationHelper(config);
-    directUpload = new DirectUploadService(prisma, config, r2Adapter, storage, validation);
+    directUpload = new DirectUploadService(
+      prisma,
+      config,
+      r2Adapter,
+      storage,
+      validation,
+    );
 
     const accessPolicy = new MediaAccessPolicyService(prisma);
     const lifecycle = new MediaLifecycleService(accessPolicy);
@@ -343,7 +399,12 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
       lifecycle,
       b5,
     );
-    moveProcessor = new MoveSourceProcessor(prisma, config, storageRegistry, queue);
+    moveProcessor = new MoveSourceProcessor(
+      prisma,
+      config,
+      storageRegistry,
+      queue,
+    );
     transcodeProcessor = new VideoTranscodeProcessor(
       prisma,
       config,
@@ -353,15 +414,20 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
       queue,
     );
     jest
-      .spyOn(transcodeProcessor as any, 'getFreeDiskBytes')
+      .spyOn(
+        transcodeProcessor as unknown as {
+          getFreeDiskBytes: () => Promise<number>;
+        },
+        'getFreeDiskBytes',
+      )
       .mockResolvedValue(20_000_000_000);
 
     const healthyReader: SystemResourceReader = {
       platform: 'linux',
       getLoadAvg1m: () => 0.4,
-      sampleCpuBusyPct: async () => 12,
-      getAvailableRamMb: async () => 10_000,
-      getFreeDiskBytes: async () => 50_000_000_000n,
+      sampleCpuBusyPct: () => Promise.resolve(12),
+      getAvailableRamMb: () => Promise.resolve(10_000),
+      getFreeDiskBytes: () => Promise.resolve(50_000_000_000n),
     };
     resourceGuard = new ResourceGuardService(config, healthyReader);
     slotLock = new TranscodeSlotLockService(config);
@@ -419,7 +485,9 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
       else process.env[k] = v;
     }
     if (tmpStorageDir) {
-      await fsp.rm(tmpStorageDir, { recursive: true, force: true }).catch(() => undefined);
+      await fsp
+        .rm(tmpStorageDir, { recursive: true, force: true })
+        .catch(() => undefined);
     }
   });
 
@@ -446,7 +514,10 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
         status: 'PENDING',
         priority: 40,
         idempotencyKey: `TRANSCODE_VIDEO:${heavyAssetUuid}`,
-        payloadJson: JSON.stringify({ assetUuid: heavyAssetUuid, sourceOrigin: 'R2_ORIGINAL' }),
+        payloadJson: JSON.stringify({
+          assetUuid: heavyAssetUuid,
+          sourceOrigin: 'R2_ORIGINAL',
+        }),
         nextRetryAt: new Date(Date.now() - 1000),
       },
     });
@@ -465,17 +536,23 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
         );
     });
 
-    const heavyPromise = workerService.processHeavyLaneOnce('heavy-w1', undefined, {
-      databaseUrl: tempDbUrl,
-      lockFilePath,
-    });
+    const heavyPromise = workerService.processHeavyLaneOnce(
+      'heavy-w1',
+      undefined,
+      {
+        databaseUrl: tempDbUrl,
+        lockFilePath,
+      },
+    );
     await heavyStarted;
 
     // 2. بينما Heavy Lane مشغول، نُدرج مهمة VERIFY_ORIGINAL لفيديو جديد على Fast Lane
     const lightBytes = buildSyntheticIsoMp4({ width: 640, height: 360 });
     const lightAssetUuid = crypto.randomUUID();
     const lightKey = `${schoolUuid}/${lightAssetUuid}/original.mp4`;
-    await fsp.mkdir(path.dirname(storage.resolvePath(lightKey)), { recursive: true });
+    await fsp.mkdir(path.dirname(storage.resolvePath(lightKey)), {
+      recursive: true,
+    });
     await fsp.writeFile(storage.resolvePath(lightKey), lightBytes);
     const lightDigest = await computeFileDigest(storage.resolvePath(lightKey));
 
@@ -551,27 +628,29 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
 
   it('R4: فيديو SINGLE_PUT (< 8 MiB) + مصالحة E1 PROBE_AND_ADOPT يكتملان عبر VERIFY_ORIGINAL -> TRANSCODE_VIDEO -> DONE بلا video-sources/ready/', async () => {
     // 1. مسار SINGLE_PUT (< 8 MiB)
-    const videoBytes = buildSyntheticIsoMp4({ width: 1280, height: 720, faststart: true });
+    const videoBytes = buildSyntheticIsoMp4({
+      width: 1280,
+      height: 720,
+      faststart: true,
+    });
     const tmpUpload = path.join(tmpStorageDir, 'client-single.mp4');
     await fsp.writeFile(tmpUpload, videoBytes);
     const digest = await computeFileDigest(tmpUpload);
 
-    const init = await directUpload.initDirectSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: digest.sizeBytes,
-        originalSha256: digest.sha256Hex,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
-      {
-        ownerType: 'SCHOOL',
-        schoolId,
-        schoolUuid,
-        uploaderUserId: null,
-        platformUserId: null,
-      },
-    );
+    const singleInitDto: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: digest.sizeBytes,
+      originalSha256: digest.sha256Hex,
+      uploadModePreference: 'DIRECT_R2',
+    };
+    const init = await directUpload.initDirectSession(singleInitDto, {
+      ownerType: 'SCHOOL',
+      schoolId,
+      schoolUuid,
+      uploaderUserId: null,
+      platformUserId: null,
+    });
     expect(init.transport).toBe('DIRECT_R2_SINGLE_PUT');
     const sessRow = await prisma.mediaUploadSession.findUniqueOrThrow({
       where: { uuid: init.upload_session_uuid },
@@ -582,17 +661,21 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     await fsp.writeFile(storage.resolvePath(sessRow.r2TempKey!), videoBytes);
 
     const completed = await directUpload.completeDirectSession(sessRow.id, {
-      originalSha256: digest.sha256Hex,
+      original_sha256: digest.sha256Hex,
     });
     expect(completed.variants_status).toBe('QUEUED');
 
     // تشغيل Fast Lane (VERIFY_ORIGINAL) ثم Heavy Lane (TRANSCODE_VIDEO)
     const fast = await workerService.processFastLaneOnce('fast-r4');
     expect(fast.jobType).toBe('VERIFY_ORIGINAL');
-    const heavy = await workerService.processHeavyLaneOnce('heavy-r4', undefined, {
-      databaseUrl: tempDbUrl,
-      lockFilePath,
-    });
+    const heavy = await workerService.processHeavyLaneOnce(
+      'heavy-r4',
+      undefined,
+      {
+        databaseUrl: tempDbUrl,
+        lockFilePath,
+      },
+    );
     expect(heavy.jobType).toBe('TRANSCODE_VIDEO');
 
     const finalAsset = await prisma.mediaAsset.findUniqueOrThrow({
@@ -600,37 +683,45 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     });
     expect(finalAsset.processingStatus).toBe(ProcessingStatus.DONE);
     expect(finalAsset.variantsStatus).toBe('VARIANTS_READY');
-    const manifest = JSON.parse(finalAsset.variantsJson!);
-    expect(manifest.source.storage_key).toBe(sessRow.r2TempKey);
-    expect(manifest.source.storage_key).not.toContain('video-sources/ready/');
+    const manifest = JSON.parse(
+      finalAsset.variantsJson!,
+    ) as VideoVariantsManifest;
+    expect(manifest.source?.storage_key).toBe(sessRow.r2TempKey);
+    expect(manifest.source?.storage_key).not.toContain('video-sources/ready/');
 
     // 1.ب مسار MULTIPART (8 MiB = جزءان 5 MiB + 3 MiB) يمر عبر ListParts + complete + VERIFY_ORIGINAL (80)
     const exact8MibLen = 8 * 1024 * 1024;
-    const mpHead = makeIsoBox('ftyp', Buffer.from('isom\x00\x00\x02\x00isomiso2avc1mp41', 'latin1'));
+    const mpHead = makeIsoBox(
+      'ftyp',
+      Buffer.from('isom\x00\x00\x02\x00isomiso2avc1mp41', 'latin1'),
+    );
     const mpMoov = makeIsoBox('moov', Buffer.alloc(32));
     const mpMdatLen = exact8MibLen - mpHead.length - mpMoov.length;
     const mpMdatHdr = Buffer.alloc(8);
     mpMdatHdr.writeUInt32BE(mpMdatLen, 0);
     mpMdatHdr.write('mdat', 4, 4, 'ascii');
-    const mpUploadBuf = Buffer.concat([mpHead, mpMoov, mpMdatHdr, Buffer.alloc(mpMdatLen - 8)]);
+    const mpUploadBuf = Buffer.concat([
+      mpHead,
+      mpMoov,
+      mpMdatHdr,
+      Buffer.alloc(mpMdatLen - 8),
+    ]);
     const mpSha = crypto.createHash('sha256').update(mpUploadBuf).digest('hex');
 
-    const mpInit = await directUpload.initDirectSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: mpUploadBuf.length,
-        originalSha256: mpSha,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
-      {
-        ownerType: 'SCHOOL',
-        schoolId,
-        schoolUuid,
-        uploaderUserId: null,
-        platformUserId: null,
-      },
-    );
+    const mpInitDto: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: mpUploadBuf.length,
+      originalSha256: mpSha,
+      uploadModePreference: 'DIRECT_R2',
+    };
+    const mpInit = await directUpload.initDirectSession(mpInitDto, {
+      ownerType: 'SCHOOL',
+      schoolId,
+      schoolUuid,
+      uploaderUserId: null,
+      platformUserId: null,
+    });
     expect(mpInit.transport).toBe('DIRECT_R2_MULTIPART');
     const mpSess = await prisma.mediaUploadSession.findUniqueOrThrow({
       where: { uuid: mpInit.upload_session_uuid },
@@ -641,7 +732,7 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     await fsp.writeFile(storage.resolvePath(mpSess.r2TempKey!), mpUploadBuf);
     const mpComplete = await directUpload.completeDirectSession(mpSess.id, {
       parts: [{ part_number: 1, etag: '"p1"' }],
-      originalSha256: mpSha,
+      original_sha256: mpSha,
     });
     expect(mpComplete.variants_status).toBe('QUEUED');
     const mpFast = await workerService.processFastLaneOnce('fast-mp');
@@ -655,7 +746,9 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     // 2. مسار E1 PROBE_AND_ADOPT لفيديو عالق في COMPLETE_REQUESTED
     const e1AssetUuid = crypto.randomUUID();
     const e1Key = `${schoolUuid}/${e1AssetUuid}/original.mp4`;
-    await fsp.mkdir(path.dirname(storage.resolvePath(e1Key)), { recursive: true });
+    await fsp.mkdir(path.dirname(storage.resolvePath(e1Key)), {
+      recursive: true,
+    });
     await fsp.writeFile(storage.resolvePath(e1Key), videoBytes);
     const e1Asset = await prisma.mediaAsset.create({
       data: {
@@ -707,8 +800,13 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     const createDeletedAsset = async (tag: string) => {
       const uuid = crypto.randomUUID();
       const key = `${schoolUuid}/${uuid}/360p.mp4`;
-      await fsp.mkdir(path.dirname(storage.resolvePath(key)), { recursive: true });
-      await fsp.writeFile(storage.resolvePath(key), Buffer.from(`media-${tag}`));
+      await fsp.mkdir(path.dirname(storage.resolvePath(key)), {
+        recursive: true,
+      });
+      await fsp.writeFile(
+        storage.resolvePath(key),
+        Buffer.from(`media-${tag}`),
+      );
       const asset = await prisma.mediaAsset.create({
         data: {
           uuid,
@@ -756,8 +854,12 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
       workerService.processFastLaneOnce('fast-b5-1'),
     ]);
 
-    const j1 = await prisma.mediaProcessingJob.findUniqueOrThrow({ where: { id: d1.job.id } });
-    const j2 = await prisma.mediaProcessingJob.findUniqueOrThrow({ where: { id: d2.job.id } });
+    const j1 = await prisma.mediaProcessingJob.findUniqueOrThrow({
+      where: { id: d1.job.id },
+    });
+    const j2 = await prisma.mediaProcessingJob.findUniqueOrThrow({
+      where: { id: d2.job.id },
+    });
     expect(j1.status).toBe('RETRYING');
     expect(j1.lastError).toContain('DELETE_DEFERRED_B5_BACKUP_LOCK');
     expect(j2.status).toBe('RETRYING');
@@ -801,7 +903,7 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
         sha256: 'b'.repeat(64),
         storagePath: path.join(tmpStorageDir, 'pinned.tar.zst'),
         isPinned: true,
-        missingMedia: null,
+        missingMedia: Prisma.DbNull,
       },
     });
     const instLease = await b5.acquireDeletionLease({
@@ -816,4 +918,3 @@ describe('M3-2 PostgreSQL Integration — Two-Lane Isolation, R4 Video Parity & 
     expect((await localProvider.headObject(d1.key)).kind).toBe('FOUND');
   });
 });
-

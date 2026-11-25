@@ -13,7 +13,6 @@ import {
   AppType,
   MediaKind,
   MediaUploadStatus,
-  ProcessingStatus,
   UserType,
 } from '@prisma/client';
 import { execFile } from 'child_process';
@@ -23,6 +22,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { promisify } from 'util';
 import { PrismaService } from '../../prisma/prisma.service';
+import { InitUploadSessionDto } from '../../school/media/dto/init-upload-session.dto';
 import { MediaUploadService } from '../../school/media/media-upload.service';
 import { DirectUploadService } from './direct-upload.service';
 import { DiskSpaceGuardService } from './disk-space-guard.service';
@@ -45,19 +45,32 @@ function assertSafeTestDb(dbName: string): void {
     throw new Error(`SAFETY: invalid test DB name "${dbName}"`);
   }
   const lower = dbName.toLowerCase();
-  if (lower.includes('prod') || lower.includes('staging') || lower.includes('dev')) {
+  if (
+    lower.includes('prod') ||
+    lower.includes('staging') ||
+    lower.includes('dev')
+  ) {
     throw new Error(`SAFETY: protected DB name "${dbName}"`);
   }
 }
 
 function buildValidMp4HeaderBuffer(): Buffer {
-  const ftyp = Buffer.from('00000018667479706d703432000000006d70343269736f6d', 'hex');
+  const ftyp = Buffer.from(
+    '00000018667479706d703432000000006d70343269736f6d',
+    'hex',
+  );
   return Buffer.concat([ftyp, Buffer.alloc(64)]);
 }
 
 interface MockR2State {
-  multipartUploads: Map<string, Array<{ partNumber: number; etag: string; sizeBytes: number }>>;
-  objects: Map<string, { sizeBytes: number; etag: string; sha256Hex: string; header: Buffer }>;
+  multipartUploads: Map<
+    string,
+    Array<{ partNumber: number; etag: string; sizeBytes: number }>
+  >;
+  objects: Map<
+    string,
+    { sizeBytes: number; etag: string; sha256Hex: string; header: Buffer }
+  >;
   abortCalls: string[];
   deleteCalls: string[];
   completeCalls: string[];
@@ -66,30 +79,35 @@ interface MockR2State {
 function createMockR2Provider(state: MockR2State): R2StorageProvider {
   const provider = {
     name: 'R2' as const,
-    createMultipartUpload: jest.fn(async (key: string) => {
+    createMultipartUpload: jest.fn((key: string) => {
       const uploadId = `mp-${crypto.randomUUID()}`;
       state.multipartUploads.set(uploadId, []);
-      return { uploadId, key };
+      return Promise.resolve({ uploadId, key });
     }),
-    getPresignedPutUrl: jest.fn(async (key: string) => ({
-      url: `https://r2-sandbox.test/put/${key}`,
-      expiresAt: new Date(Date.now() + 900_000),
-      requiredHeaders: { 'x-amz-checksum-sha256': 'stub=' },
-    })),
-    getPresignedUploadPartUrl: jest.fn(async (key: string, uploadId: string, partNumber: number) => ({
-      url: `https://r2-sandbox.test/part/${key}?uploadId=${uploadId}&partNumber=${partNumber}`,
-      expiresAt: new Date(Date.now() + 900_000),
-    })),
-    listAllParts: jest.fn(async (_key: string, uploadId: string) => {
+    getPresignedPutUrl: jest.fn((key: string) =>
+      Promise.resolve({
+        url: `https://r2-sandbox.test/put/${key}`,
+        expiresAt: new Date(Date.now() + 900_000),
+        requiredHeaders: { 'x-amz-checksum-sha256': 'stub=' },
+      }),
+    ),
+    getPresignedUploadPartUrl: jest.fn(
+      (key: string, uploadId: string, partNumber: number) =>
+        Promise.resolve({
+          url: `https://r2-sandbox.test/part/${key}?uploadId=${uploadId}&partNumber=${partNumber}`,
+          expiresAt: new Date(Date.now() + 900_000),
+        }),
+    ),
+    listAllParts: jest.fn((_key: string, uploadId: string) => {
       const parts = state.multipartUploads.get(uploadId);
-      if (!parts) return { kind: 'NO_SUCH_UPLOAD' as const };
-      return { kind: 'FOUND' as const, parts };
+      if (!parts) return Promise.resolve({ kind: 'NO_SUCH_UPLOAD' as const });
+      return Promise.resolve({ kind: 'FOUND' as const, parts });
     }),
-    completeMultipartUpload: jest.fn(async (key: string, uploadId: string) => {
+    completeMultipartUpload: jest.fn((key: string, uploadId: string) => {
       state.completeCalls.push(`${key}:${uploadId}`);
       const parts = state.multipartUploads.get(uploadId);
       if (!parts) {
-        return { kind: 'NO_SUCH_UPLOAD' as const };
+        return Promise.resolve({ kind: 'NO_SUCH_UPLOAD' as const });
       }
       const total = parts.reduce((acc, p) => acc + p.sizeBytes, 0);
       const etag = `"${crypto.createHash('md5').update(key).digest('hex')}-${parts.length}"`;
@@ -99,44 +117,49 @@ function createMockR2Provider(state: MockR2State): R2StorageProvider {
         sha256Hex: crypto.createHash('sha256').update(key).digest('hex'),
         header: buildValidMp4HeaderBuffer(),
       });
-      return { etag };
+      return Promise.resolve({ etag });
     }),
-    headObjectDetailed: jest.fn(async (key: string) => {
+    headObjectDetailed: jest.fn((key: string) => {
       const obj = state.objects.get(key);
-      if (!obj) return { kind: 'NOT_FOUND' as const };
-      return {
+      if (!obj) return Promise.resolve({ kind: 'NOT_FOUND' as const });
+      return Promise.resolve({
         kind: 'FOUND' as const,
         info: {
           key,
           sizeBytes: obj.sizeBytes,
           etag: obj.etag,
         },
-      };
+      });
     }),
-    headObject: jest.fn(async (key: string) => {
+    headObject: jest.fn((key: string) => {
       const obj = state.objects.get(key);
-      if (!obj) return { kind: 'NOT_FOUND' as const };
-      return {
+      if (!obj) return Promise.resolve({ kind: 'NOT_FOUND' as const });
+      return Promise.resolve({
         kind: 'FOUND' as const,
         info: { key, sizeBytes: obj.sizeBytes, etag: obj.etag },
-      };
+      });
     }),
-    readObjectHeadBytes: jest.fn(async (key: string) => {
+    readObjectHeadBytes: jest.fn((key: string) => {
       const obj = state.objects.get(key);
-      return obj ? obj.header : buildValidMp4HeaderBuffer();
+      return Promise.resolve(obj ? obj.header : buildValidMp4HeaderBuffer());
     }),
-    streamComputeSha256: jest.fn(async (key: string) => {
+    streamComputeSha256: jest.fn((key: string) => {
       const obj = state.objects.get(key);
-      if (!obj) throw new Error(`OBJECT_NOT_FOUND: ${key}`);
-      return { bytes: obj.sizeBytes, sha256Hex: obj.sha256Hex };
+      if (!obj) return Promise.reject(new Error(`OBJECT_NOT_FOUND: ${key}`));
+      return Promise.resolve({
+        bytes: obj.sizeBytes,
+        sha256Hex: obj.sha256Hex,
+      });
     }),
-    abortMultipartUpload: jest.fn(async (key: string, uploadId: string) => {
+    abortMultipartUpload: jest.fn((key: string, uploadId: string) => {
       state.abortCalls.push(`${key}:${uploadId}`);
       state.multipartUploads.delete(uploadId);
+      return Promise.resolve();
     }),
-    deleteObject: jest.fn(async (key: string) => {
+    deleteObject: jest.fn((key: string) => {
       state.deleteCalls.push(key);
       state.objects.delete(key);
+      return Promise.resolve();
     }),
   };
   return provider as unknown as R2StorageProvider;
@@ -204,10 +227,16 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
       ffprobe,
       validation,
     );
-    const directUpload = new DirectUploadService(prisma, cfg, r2, storage, validation);
+    const directUpload = new DirectUploadService(
+      prisma,
+      cfg,
+      r2,
+      storage,
+      validation,
+    );
     const processing = new MediaProcessingService(prisma, storage, cfg, r2);
     const accessPolicy = {
-      assertSchoolUploadAllowed: jest.fn(async () => undefined),
+      assertSchoolUploadAllowed: jest.fn(() => Promise.resolve(undefined)),
     } as unknown as MediaAccessPolicyService;
     const schoolUpload = new MediaUploadService(
       prisma,
@@ -221,7 +250,16 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     const queue = new MediaJobQueueService(prisma, cfg);
     const verifyProcessor = new VerifyOriginalProcessor(prisma, r2, queue);
 
-    return { cfg, r2, storage, diskGuard, directUpload, schoolUpload, verifyProcessor, queue };
+    return {
+      cfg,
+      r2,
+      storage,
+      diskGuard,
+      directUpload,
+      schoolUpload,
+      verifyProcessor,
+      queue,
+    };
   }
 
   beforeAll(async () => {
@@ -231,7 +269,13 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     const dbUser = process.env.PGUSER || process.env.USER || 'postgres';
     tempDbUrl = `postgresql://${dbUser}@localhost:5432/${tempDbName}`;
 
-    await execFileAsync('createdb', ['-h', 'localhost', '-p', '5432', tempDbName]);
+    await execFileAsync('createdb', [
+      '-h',
+      'localhost',
+      '-p',
+      '5432',
+      tempDbName,
+    ]);
     dbCreated = true;
 
     await execFileAsync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -247,14 +291,24 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     process.env.R2_SECRET_ACCESS_KEY = 'test-secret';
     process.env.R2_BUCKET_NAME = 'asas-media-poc';
 
-    prisma = new PrismaService({ datasourceUrl: tempDbUrl } as any);
+    prisma = new PrismaService({
+      datasourceUrl: tempDbUrl,
+    } as unknown as ConstructorParameters<typeof PrismaService>[0]);
     await prisma.$connect();
 
     const sA = await prisma.school.create({
-      data: { name: 'مدرسة الاختبار أ', schoolCode: 99341, appType: AppType.PUBLIC },
+      data: {
+        name: 'مدرسة الاختبار أ',
+        schoolCode: 99341,
+        appType: AppType.PUBLIC,
+      },
     });
     const sB = await prisma.school.create({
-      data: { name: 'مدرسة الاختبار ب', schoolCode: 99342, appType: AppType.PUBLIC },
+      data: {
+        name: 'مدرسة الاختبار ب',
+        schoolCode: 99342,
+        appType: AppType.PUBLIC,
+      },
     });
     schoolAId = sA.id;
     schoolAUuid = sA.uuid;
@@ -321,7 +375,9 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
       else process.env[k] = v;
     }
     if (tmpStorageDir) {
-      await fsp.rm(tmpStorageDir, { recursive: true, force: true }).catch(() => undefined);
+      await fsp
+        .rm(tmpStorageDir, { recursive: true, force: true })
+        .catch(() => undefined);
     }
   });
 
@@ -341,13 +397,14 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     });
 
     // 1. مدرسة A تطلب DIRECT_R2 (24 MiB) -> DIRECT_R2_MULTIPART
+    const directDtoA: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 24 * 1024 * 1024,
+      uploadModePreference: 'DIRECT_R2',
+    };
     const directRes = (await stack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 24 * 1024 * 1024,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      directDtoA,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -355,12 +412,13 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     expect(directRes.transport).toBe('DIRECT_R2_MULTIPART');
 
     // 2. مدرسة A بتطبيق قديم (بدون uploadModePreference) -> VPS_CHUNKED (10 MB)
+    const legacyDtoA: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 10_000_000,
+    };
     const legacyRes = (await stack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 10_000_000,
-      } as any,
+      legacyDtoA,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -369,13 +427,14 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     expect(legacyRes.chunk_size_bytes).toBeGreaterThan(0);
 
     // 3. مدرسة B غير مدرجة في allowlist تطلب DIRECT_R2 -> تسقط بأمان إلى VPS_CHUNKED (8 MB)
+    const fallbackDtoB: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 8_000_000,
+      uploadModePreference: 'DIRECT_R2',
+    };
     const schoolBFallback = (await stack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 8_000_000,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      fallbackDtoB,
       schoolBId,
       schoolBUuid,
       { userId: teacherB1Id, role: 'TEACHER' },
@@ -393,7 +452,12 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
       stack.schoolUpload.probeSession(directSessUuid, schoolBId, teacherB1Id),
     ).rejects.toThrow(NotFoundException);
     await expect(
-      stack.schoolUpload.completeSession(directSessUuid, schoolBId, schoolBUuid, teacherB1Id),
+      stack.schoolUpload.completeSession(
+        directSessUuid,
+        schoolBId,
+        schoolBUuid,
+        teacherB1Id,
+      ),
     ).rejects.toThrow(NotFoundException);
     await expect(
       stack.schoolUpload.cancelSession(directSessUuid, schoolBId, teacherB1Id),
@@ -421,13 +485,14 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     });
 
     const totalSize = 10 * 1024 * 1024; // 10 MiB = 8 MiB + 2 MiB (2 parts)
+    const initDto2: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: totalSize,
+      uploadModePreference: 'DIRECT_R2',
+    };
     const initRes = (await enabledStack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: totalSize,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      initDto2,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -453,13 +518,14 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     });
 
     // 1. أي طلب initSession جديد حتى مع uploadModePreference='DIRECT_R2' يتجه إلى VPS_CHUNKED
+    const postRollbackDto: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 5_000_000,
+      uploadModePreference: 'DIRECT_R2',
+    };
     const newPostRollback = (await rolledBackStack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 5_000_000,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      postRollbackDto,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -474,12 +540,13 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     )) as Record<string, unknown>;
     expect(probeAfterRollback.transport).toBe('DIRECT_R2_MULTIPART');
 
-    const partsAfterRollback = (await rolledBackStack.schoolUpload.requestUploadParts(
-      sessionUuid,
-      schoolAId,
-      [2],
-      teacherA1Id,
-    )) as Record<string, unknown>;
+    const partsAfterRollback =
+      (await rolledBackStack.schoolUpload.requestUploadParts(
+        sessionUuid,
+        schoolAId,
+        [2],
+        teacherA1Id,
+      )) as Record<string, unknown>;
     expect(Array.isArray(partsAfterRollback.parts)).toBe(true);
 
     const expectedSha = crypto.createHash('sha256').update(r2Key).digest('hex');
@@ -494,9 +561,13 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     expect(completeRes.processing_status).toBe('PROCESSING');
 
     // VerifyOriginalProcessor يكمل التثبيت (ORIGINAL_STORED) ويجدول TRANSCODE_VIDEO (40)
-    const claimedVerify = await rolledBackStack.queue.claimNextJob('rollback-verify-w1', 120, {
-      allowedJobTypes: ['VERIFY_ORIGINAL'],
-    });
+    const claimedVerify = await rolledBackStack.queue.claimNextJob(
+      'rollback-verify-w1',
+      120,
+      {
+        allowedJobTypes: ['VERIFY_ORIGINAL'],
+      },
+    );
     expect(claimedVerify?.job_type).toBe('VERIFY_ORIGINAL');
     await rolledBackStack.verifyProcessor.processClaimedJob(claimedVerify!, {
       jobId: claimedVerify!.id,
@@ -532,13 +603,14 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
       MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS: schoolAUuid,
     });
 
+    const initDto3: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 12 * 1024 * 1024,
+      uploadModePreference: 'DIRECT_R2',
+    };
     const initRes = (await enabledStack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 12 * 1024 * 1024,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      initDto3,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -552,27 +624,29 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
       MEDIA_DIRECT_UPLOAD_KINDS: '',
     });
 
+    const killDirectDto: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 5_000_000,
+      uploadModePreference: 'DIRECT_R2',
+    };
     await expect(
       killSwitchStack.schoolUpload.initSession(
-        {
-          kind: MediaKind.VIDEO,
-          contentType: 'video/mp4',
-          totalSizeBytes: 5_000_000,
-          uploadModePreference: 'DIRECT_R2',
-        } as any,
+        killDirectDto,
         schoolAId,
         schoolAUuid,
         { userId: teacherA1Id, role: 'TEACHER' },
       ),
     ).rejects.toThrow(ServiceUnavailableException);
 
+    const killLegacyDto: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 5_000_000,
+    };
     await expect(
       killSwitchStack.schoolUpload.initSession(
-        {
-          kind: MediaKind.VIDEO,
-          contentType: 'video/mp4',
-          totalSizeBytes: 5_000_000,
-        } as any,
+        killLegacyDto,
         schoolAId,
         schoolAUuid,
         { userId: teacherA1Id, role: 'TEACHER' },
@@ -580,7 +654,9 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     ).rejects.toThrow(ServiceUnavailableException);
 
     // R2 و probeSession للجلسات القائمة يظلان يعملان دون انهيار
-    expect(killSwitchStack.cfg.getR2Credentials().bucketName).toBe('asas-media-poc');
+    expect(killSwitchStack.cfg.getR2Credentials().bucketName).toBe(
+      'asas-media-poc',
+    );
     const probeRes = (await killSwitchStack.schoolUpload.probeSession(
       sessionUuid,
       schoolAId,
@@ -604,14 +680,16 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
       MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS: schoolAUuid,
     });
 
+    const recMultipartDto: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 10 * 1024 * 1024,
+      uploadModePreference: 'DIRECT_R2',
+    };
+
     // أ) جلسة عالقة في COMPLETING + COMPLETE_REQUESTED مع وجود الكائن لاحقاً في R2 -> استرداد تلقائي
     const initA = (await enabledStack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 10 * 1024 * 1024,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      recMultipartDto,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -620,7 +698,10 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     const sessA = await prisma.mediaUploadSession.findUniqueOrThrow({
       where: { uuid: sessAUuid },
     });
-    const shaA = crypto.createHash('sha256').update('video-payload-a').digest('hex');
+    const shaA = crypto
+      .createHash('sha256')
+      .update('video-payload-a')
+      .digest('hex');
 
     await prisma.mediaUploadSession.update({
       where: { id: sessA.id },
@@ -676,9 +757,8 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
       where: { id: sessA.id },
       data: { completingLeaseUntil: new Date(Date.now() - 5_000) },
     });
-    const recoveredCount = await rolledBack.directUpload.recoverStaleCompletingSessions(
-      new Date(),
-    );
+    const recoveredCount =
+      await rolledBack.directUpload.recoverStaleCompletingSessions(new Date());
     expect(recoveredCount).toBe(1);
 
     const sessAAfter = await prisma.mediaUploadSession.findUniqueOrThrow({
@@ -688,12 +768,7 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
 
     // ب) جلسة تتجاوز unknownWindow -> RECONCILIATION_REQUIRED ثم PROBE_AND_ADOPT و CLOSE_NOT_IN_R2
     const initB = (await enabledStack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 10 * 1024 * 1024,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      recMultipartDto,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -702,7 +777,10 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     const sessB = await prisma.mediaUploadSession.findUniqueOrThrow({
       where: { uuid: sessBUuid },
     });
-    const shaB = crypto.createHash('sha256').update(sessB.r2TempKey!).digest('hex');
+    const shaB = crypto
+      .createHash('sha256')
+      .update(sessB.r2TempKey!)
+      .digest('hex');
 
     // إزالة uploadId من R2 (NoSuchUpload) + عدم وجود الكائن (404) + استنفاد نافذة 24h
     r2State.multipartUploads.delete(sessB.r2UploadId!);
@@ -747,13 +825,14 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
     ).rejects.toThrow(ConflictException);
 
     // بعد التراجع، الجلسة الجديدة للمستخدم نفسه تُفتح على VPS_CHUNKED دون مساس بـ sessB
+    const freshDtoAfterRec: InitUploadSessionDto = {
+      kind: MediaKind.VIDEO,
+      contentType: 'video/mp4',
+      totalSizeBytes: 6_000_000,
+      uploadModePreference: 'DIRECT_R2',
+    };
     const freshAfterRec = (await rolledBack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 6_000_000,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      freshDtoAfterRec,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },
@@ -787,12 +866,7 @@ describe('M3-4 PostgreSQL Integration — Dual Transport, Rollback, Tenant Isola
 
     // ج) CLOSE_NOT_IN_R2 بعد انتهاء quietPeriod + unknownWindow: لا يحذف ولا يدرج في media_r2_orphan_cleanup
     const initC = (await enabledStack.schoolUpload.initSession(
-      {
-        kind: MediaKind.VIDEO,
-        contentType: 'video/mp4',
-        totalSizeBytes: 10 * 1024 * 1024,
-        uploadModePreference: 'DIRECT_R2',
-      } as any,
+      recMultipartDto,
       schoolAId,
       schoolAUuid,
       { userId: teacherA1Id, role: 'TEACHER' },

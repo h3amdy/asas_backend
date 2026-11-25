@@ -15,6 +15,7 @@ import * as path from 'path';
 import { Readable } from 'stream';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PlatformMediaUploadService } from '../../platform/media/platform-media-upload.service';
+import { InitUploadSessionDto } from '../../school/media/dto/init-upload-session.dto';
 import { MediaUploadService } from '../../school/media/media-upload.service';
 import { DirectUploadService } from './direct-upload.service';
 import { DiskSpaceGuardService } from './disk-space-guard.service';
@@ -71,32 +72,43 @@ function sha256Digest(buf: Buffer) {
   };
 }
 
-function withEnv<T>(
+function withEnvSync<T>(
   overrides: Record<string, string | undefined>,
-  fn: () => Promise<T> | T,
-): Promise<T> | T {
+  fn: () => T,
+): T {
   const prev: Record<string, string | undefined> = {};
   for (const k of Object.keys(overrides)) {
     prev[k] = process.env[k];
     if (overrides[k] === undefined) delete process.env[k];
     else process.env[k] = overrides[k];
   }
-  const restore = () => {
+  try {
+    return fn();
+  } finally {
     for (const k of Object.keys(overrides)) {
       if (prev[k] === undefined) delete process.env[k];
       else process.env[k] = prev[k];
     }
-  };
+  }
+}
+
+async function withEnvAsync<T>(
+  overrides: Record<string, string | undefined>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const prev: Record<string, string | undefined> = {};
+  for (const k of Object.keys(overrides)) {
+    prev[k] = process.env[k];
+    if (overrides[k] === undefined) delete process.env[k];
+    else process.env[k] = overrides[k];
+  }
   try {
-    const res = fn();
-    if (res && typeof (res as Promise<T>).then === 'function') {
-      return (res as Promise<T>).finally(restore);
+    return await fn();
+  } finally {
+    for (const k of Object.keys(overrides)) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
     }
-    restore();
-    return res;
-  } catch (err) {
-    restore();
-    throw err;
   }
 }
 
@@ -109,7 +121,9 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
 
   afterAll(async () => {
     if (tmpDir) {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+      await fsp
+        .rm(tmpDir, { recursive: true, force: true })
+        .catch(() => undefined);
     }
   });
 
@@ -160,7 +174,12 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
         variantsJson: JSON.stringify({
           quality_ladder: [360, 480],
           preferred_variant: '480p',
-          thumb: { status: 'VERIFIED', storage_key: 't', size_bytes: 100, sha256: 'a'.repeat(64) },
+          thumb: {
+            status: 'VERIFIED',
+            storage_key: 't',
+            size_bytes: 100,
+            sha256: 'a'.repeat(64),
+          },
           variants: {},
         }),
         preferredVariant: null,
@@ -214,7 +233,7 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
     });
 
     it('R2StorageProvider.downloadToFile يبث GetObjectCommand وينظف .part عند الإجهاض أو اختلاف البصمة', async () => {
-      const cfg = withEnv(
+      const cfg = withEnvSync(
         {
           VIDEO_UPLOAD_ENABLED: 'true',
           R2_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
@@ -227,9 +246,14 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
       const r2 = new R2StorageProvider(cfg);
       const payload = Buffer.from('r2-stream-bytes-0123456789');
       const fakeClient = {
-        send: jest.fn(async () => ({
-          Body: Readable.from([payload.subarray(0, 10), payload.subarray(10)]),
-        })),
+        send: jest.fn(() =>
+          Promise.resolve({
+            Body: Readable.from([
+              payload.subarray(0, 10),
+              payload.subarray(10),
+            ]),
+          }),
+        ),
       };
       jest
         .spyOn(r2 as unknown as { createClient: () => unknown }, 'createClient')
@@ -262,14 +286,22 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
       const ok32 = path.join(tmpDir, 'ok32.mp4');
       await fsp.writeFile(
         ok32,
-        Buffer.concat([makeBox('ftyp', 12), makeBox('moov', 16), makeBox('mdat', 24)]),
+        Buffer.concat([
+          makeBox('ftyp', 12),
+          makeBox('moov', 16),
+          makeBox('mdat', 24),
+        ]),
       );
       expect(await inspectMp4Faststart(ok32)).toBe(true);
 
       const badOrder = path.join(tmpDir, 'bad-order.mp4');
       await fsp.writeFile(
         badOrder,
-        Buffer.concat([makeBox('ftyp', 12), makeBox('mdat', 24), makeBox('moov', 16)]),
+        Buffer.concat([
+          makeBox('ftyp', 12),
+          makeBox('mdat', 24),
+          makeBox('moov', 16),
+        ]),
       );
       expect(await inspectMp4Faststart(badOrder)).toBe(false);
 
@@ -312,7 +344,11 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
       const okFile = path.join(tmpDir, 'probe-faststart.mp4');
       await fsp.writeFile(
         okFile,
-        Buffer.concat([makeBox('ftyp', 12), makeBox('moov', 16), makeBox('mdat', 24)]),
+        Buffer.concat([
+          makeBox('ftyp', 12),
+          makeBox('moov', 16),
+          makeBox('mdat', 24),
+        ]),
       );
 
       const cfg = new VideoMediaConfig();
@@ -384,19 +420,23 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
       const fakeReader: SystemResourceReader = {
         platform: 'linux',
         getLoadAvg1m: () => state.load,
-        sampleCpuBusyPct: async () => state.cpu,
-        getAvailableRamMb: async () => state.ramMb,
-        getFreeDiskBytes: async () => state.diskBytes,
+        sampleCpuBusyPct: () => Promise.resolve(state.cpu),
+        getAvailableRamMb: () => Promise.resolve(state.ramMb),
+        getFreeDiskBytes: () => Promise.resolve(state.diskBytes),
       };
       const guard = new ResourceGuardService(undefined, fakeReader);
 
       expect((await guard.canAdmitTranscode()).admitted).toBe(true);
 
       state = { load: 3.1, cpu: 20, ramMb: 8192, diskBytes: 20_000_000_000n };
-      expect((await guard.canAdmitTranscode()).reasons[0]).toMatch(/LOAD_AVG_HIGH/);
+      expect((await guard.canAdmitTranscode()).reasons[0]).toMatch(
+        /LOAD_AVG_HIGH/,
+      );
 
       state = { load: 1.0, cpu: 85, ramMb: 8192, diskBytes: 20_000_000_000n };
-      expect((await guard.canAdmitTranscode()).reasons[0]).toMatch(/CPU_BUSY_HIGH/);
+      expect((await guard.canAdmitTranscode()).reasons[0]).toMatch(
+        /CPU_BUSY_HIGH/,
+      );
 
       state = { load: 1.0, cpu: 20, ramMb: 1024, diskBytes: 20_000_000_000n };
       expect((await guard.canAdmitTranscode()).reasons[0]).toMatch(/RAM_LOW/);
@@ -408,7 +448,7 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
 
   describe('6. Feature Flag Truth Table (R7) & الترتيب 503 -> 403 -> 400 للمدرسة والمنصة', () => {
     function buildUploadHarness(env: Record<string, string | undefined>) {
-      return withEnv(
+      return withEnvSync(
         {
           R2_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
           R2_ACCESS_KEY_ID: 'k',
@@ -419,10 +459,17 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
         () => {
           const config = new VideoMediaConfig();
           const validation = new UploadValidationHelper(config);
-          const initDirectSession = jest.fn().mockResolvedValue({ transport: 'DIRECT_R2_MULTIPART' });
-          const initVideoSession = jest.fn().mockResolvedValue({ transport: 'VPS_CHUNKED' });
+          const initDirectSession = jest
+            .fn()
+            .mockResolvedValue({ transport: 'DIRECT_R2_MULTIPART' });
+          const initVideoSession = jest
+            .fn()
+            .mockResolvedValue({ transport: 'VPS_CHUNKED' });
           const directUpload = {
-            shouldUseDirectR2: (dto: any, ctx: any) =>
+            shouldUseDirectR2: (
+              dto: InitUploadSessionDto,
+              ctx: { ownerType: string; schoolUuid: string | null },
+            ) =>
               dto.uploadModePreference === 'DIRECT_R2' &&
               config.isDirectUploadAllowed({
                 kind: dto.kind,
@@ -479,29 +526,23 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
         MEDIA_DIRECT_UPLOAD_KINDS: 'VIDEO',
         MEDIA_DIRECT_UPLOAD_OWNERS: 'PLATFORM,SCHOOL',
       });
+      const dto: InitUploadSessionDto = {
+        kind: MediaKind.VIDEO,
+        contentType: 'video/mp4',
+        totalSizeBytes: 10_000_000,
+        uploadModePreference: 'DIRECT_R2',
+      };
       await expect(
-        h.schoolSvc.initSession(
-          {
-            kind: MediaKind.VIDEO,
-            contentType: 'video/mp4',
-            totalSizeBytes: 10_000_000,
-            uploadModePreference: 'DIRECT_R2',
-          } as any,
-          1,
-          'school-1',
-          { userId: 7, role: 'ADMIN' },
-        ),
+        h.schoolSvc.initSession(dto, 1, 'school-1', {
+          userId: 7,
+          role: 'ADMIN',
+        }),
       ).rejects.toThrow(ServiceUnavailableException);
       await expect(
-        h.platformSvc.initSession(
-          {
-            kind: MediaKind.VIDEO,
-            contentType: 'video/mp4',
-            totalSizeBytes: 10_000_000,
-            uploadModePreference: 'DIRECT_R2',
-          } as any,
-          { platformUserId: 9, role: 'PLATFORM_ADMIN' },
-        ),
+        h.platformSvc.initSession(dto, {
+          platformUserId: 9,
+          role: 'PLATFORM_ADMIN',
+        }),
       ).rejects.toThrow(ServiceUnavailableException);
     });
 
@@ -513,56 +554,43 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
         MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS: 'school-canary',
       });
 
+      const legacyDto: InitUploadSessionDto = {
+        kind: MediaKind.VIDEO,
+        contentType: 'video/mp4',
+        totalSizeBytes: 10_000_000,
+      };
+      const directDto: InitUploadSessionDto = {
+        kind: MediaKind.VIDEO,
+        contentType: 'video/mp4',
+        totalSizeBytes: 10_000_000,
+        uploadModePreference: 'DIRECT_R2',
+      };
+
       // 1. تطبيق منشور قديم (لا يرسل uploadModePreference) -> VPS_CHUNKED
-      await h.schoolSvc.initSession(
-        {
-          kind: MediaKind.VIDEO,
-          contentType: 'video/mp4',
-          totalSizeBytes: 10_000_000,
-        } as any,
-        1,
-        'school-canary',
-        { userId: 7, role: 'ADMIN' },
-      );
+      await h.schoolSvc.initSession(legacyDto, 1, 'school-canary', {
+        userId: 7,
+        role: 'ADMIN',
+      });
       expect(h.initVideoSession).toHaveBeenCalledTimes(1);
       expect(h.initDirectSession).toHaveBeenCalledTimes(0);
 
       // 2. تطبيق حديث بمدرسة غير مدرجة -> تراجع آمن إلى VPS_CHUNKED
-      await h.schoolSvc.initSession(
-        {
-          kind: MediaKind.VIDEO,
-          contentType: 'video/mp4',
-          totalSizeBytes: 10_000_000,
-          uploadModePreference: 'DIRECT_R2',
-        } as any,
-        2,
-        'school-other',
-        { userId: 8, role: 'ADMIN' },
-      );
+      await h.schoolSvc.initSession(directDto, 2, 'school-other', {
+        userId: 8,
+        role: 'ADMIN',
+      });
       expect(h.initVideoSession).toHaveBeenCalledTimes(2);
       expect(h.initDirectSession).toHaveBeenCalledTimes(0);
 
       // 3. مدرسة كناري مفعّلة مع DIRECT_R2 + منصة -> DIRECT_R2
-      await h.schoolSvc.initSession(
-        {
-          kind: MediaKind.VIDEO,
-          contentType: 'video/mp4',
-          totalSizeBytes: 10_000_000,
-          uploadModePreference: 'DIRECT_R2',
-        } as any,
-        1,
-        'school-canary',
-        { userId: 7, role: 'ADMIN' },
-      );
-      await h.platformSvc.initSession(
-        {
-          kind: MediaKind.VIDEO,
-          contentType: 'video/mp4',
-          totalSizeBytes: 10_000_000,
-          uploadModePreference: 'DIRECT_R2',
-        } as any,
-        { platformUserId: 9, role: 'PLATFORM_ADMIN' },
-      );
+      await h.schoolSvc.initSession(directDto, 1, 'school-canary', {
+        userId: 7,
+        role: 'ADMIN',
+      });
+      await h.platformSvc.initSession(directDto, {
+        platformUserId: 9,
+        role: 'PLATFORM_ADMIN',
+      });
       expect(h.initDirectSession).toHaveBeenCalledTimes(2);
     });
 
@@ -572,25 +600,24 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
         MEDIA_DIRECT_UPLOAD_KINDS: 'VIDEO',
         MEDIA_DIRECT_UPLOAD_OWNERS: 'SCHOOL',
       });
-      (h403.accessPolicy.assertSchoolUploadAllowed as jest.Mock).mockRejectedValueOnce(
-        new ForbiddenException('NOT_ASSIGNED_TEACHER'),
-      );
+      (
+        h403.accessPolicy.assertSchoolUploadAllowed as jest.Mock
+      ).mockRejectedValueOnce(new ForbiddenException('NOT_ASSIGNED_TEACHER'));
+      const invalidMimeDto: InitUploadSessionDto = {
+        kind: MediaKind.VIDEO,
+        contentType: 'video/plain', // غير صالح لكن 403 تسبق 400
+        totalSizeBytes: 10_000_000,
+        uploadModePreference: 'DIRECT_R2',
+      };
       await expect(
-        h403.schoolSvc.initSession(
-          {
-            kind: MediaKind.VIDEO,
-            contentType: 'video/plain', // غير صالح لكن 403 تسبق 400
-            totalSizeBytes: 10_000_000,
-            uploadModePreference: 'DIRECT_R2',
-          } as any,
-          1,
-          's-1',
-          { userId: 5, role: 'TEACHER' },
-        ),
+        h403.schoolSvc.initSession(invalidMimeDto, 1, 's-1', {
+          userId: 5,
+          role: 'TEACHER',
+        }),
       ).rejects.toThrow(ForbiddenException);
 
       // 400 عند فشل validateContentType أو validateFileSize في DirectUploadService الحقيقي
-      await withEnv(
+      await withEnvAsync(
         {
           VIDEO_UPLOAD_ENABLED: 'true',
           MEDIA_DIRECT_UPLOAD_KINDS: 'VIDEO',
@@ -609,26 +636,23 @@ describe('M3-1 Foundations — Bugs, downloadToFile, Faststart, ResourceGuard, R
             {} as StorageService,
             new UploadValidationHelper(cfg),
           );
+          const badDto: InitUploadSessionDto = {
+            kind: MediaKind.VIDEO,
+            contentType: 'video/x-msvideo', // avi مرفوض -> 400
+            totalSizeBytes: 10_000_000,
+            originalSha256: 'a'.repeat(64),
+          };
           await expect(
-            svc.initDirectSession(
-              {
-                kind: MediaKind.VIDEO,
-                contentType: 'video/x-msvideo', // avi مرفوض -> 400
-                totalSizeBytes: 10_000_000,
-                originalSha256: 'a'.repeat(64),
-              } as any,
-              {
-                ownerType: 'PLATFORM',
-                schoolId: null,
-                schoolUuid: null,
-                uploaderUserId: null,
-                platformUserId: 1,
-              },
-            ),
+            svc.initDirectSession(badDto, {
+              ownerType: 'PLATFORM',
+              schoolId: null,
+              schoolUuid: null,
+              uploaderUserId: null,
+              platformUserId: 1,
+            }),
           ).rejects.toThrow(BadRequestException);
         },
       );
     });
   });
 });
-

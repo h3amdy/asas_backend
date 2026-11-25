@@ -55,7 +55,10 @@ function buildSmartSpecs(
 
   const specs: QualityVariantSpec[] = [];
   const seenDims = new Set<string>();
-  const boxes: Record<360 | 480 | 720, { shortSide: 360 | 480 | 720; longSide: number }> = {
+  const boxes: Record<
+    360 | 480 | 720,
+    { shortSide: 360 | 480 | 720; longSide: number }
+  > = {
     360: { shortSide: 360, longSide: 640 },
     480: { shortSide: 480, longSide: 854 },
     720: { shortSide: 720, longSide: 1280 },
@@ -63,7 +66,11 @@ function buildSmartSpecs(
 
   for (const tierNum of ladder) {
     const tier = boxes[tierNum];
-    const scale = Math.min(1, tier.longSide / longSrc, tier.shortSide / shortSrc);
+    const scale = Math.min(
+      1,
+      tier.longSide / longSrc,
+      tier.shortSide / shortSrc,
+    );
     const targetLong = toEven(longSrc * scale);
     const targetShort = toEven(shortSrc * scale);
     const targetWidth = isPortrait ? targetShort : targetLong;
@@ -102,7 +109,8 @@ export function decideSmartVideoPlan(
 
   // 2. شروط التوافق المباشر للحاوية والترميز والـ pix_fmt ومعدل البت
   const codecOk = info.videoCodec.toLowerCase() === 'h264';
-  const audioOk = info.isSilent || (info.audioCodec ?? '').toLowerCase() === 'aac';
+  const audioOk =
+    info.isSilent || (info.audioCodec ?? '').toLowerCase() === 'aac';
   const pixFmtOk = (info.pixFmt ?? '').toLowerCase() === 'yuv420p';
   const profileStr = (info.profile ?? '').toLowerCase();
   const profileOk = !profileStr || ALLOWED_WEB_H264_PROFILES.has(profileStr);
@@ -162,4 +170,3 @@ export function decideSmartVideoPlan(
     specs,
   };
 }
-

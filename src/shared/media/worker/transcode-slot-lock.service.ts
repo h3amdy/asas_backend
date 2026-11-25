@@ -90,7 +90,9 @@ export async function killAndVerifyProcessExited(
 
   await Promise.race([
     exitPromise,
-    new Promise<void>((resolve) => setTimeout(resolve, Math.min(timeoutMs, 1500))),
+    new Promise<void>((resolve) =>
+      setTimeout(resolve, Math.min(timeoutMs, 1500)),
+    ),
   ]);
 
   const deadline = Date.now() + timeoutMs;
@@ -124,7 +126,9 @@ export async function killAndVerifyProcessExited(
  * يكتسب قفل نواة متوافقاً مع Linux و macOS عبر fcntl.flock(LOCK_EX | LOCK_NB).
  * مربوط بـ stdin pipe: إذا قُتلت عملية Node بـ SIGKILL يُغلق الأنبوب ويخرج الحارس فيتحرر flock فوراً.
  */
-async function acquireKernelFlock(lockFilePath: string): Promise<FlockHolder | null> {
+async function acquireKernelFlock(
+  lockFilePath: string,
+): Promise<FlockHolder | null> {
   const pyCode = [
     'import fcntl, os, sys',
     'p = sys.argv[1]',
@@ -313,7 +317,9 @@ export class TranscodeSlotLockService {
 
     if (!flockHolder) {
       await client
-        .query(`SELECT pg_advisory_unlock(hashtext('${GLOBAL_TRANSCODE_LOCK_KEY}'))`)
+        .query(
+          `SELECT pg_advisory_unlock(hashtext('${GLOBAL_TRANSCODE_LOCK_KEY}'))`,
+        )
         .catch(() => undefined);
       await client.end().catch(() => undefined);
       return null;
@@ -411,4 +417,3 @@ export class TranscodeSlotLockService {
     };
   }
 }
-

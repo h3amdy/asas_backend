@@ -14,6 +14,7 @@ import * as fsp from 'fs/promises';
 import * as path from 'path';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PlatformMediaUploadService } from '../../platform/media/platform-media-upload.service';
+import { InitUploadSessionDto } from '../../school/media/dto/init-upload-session.dto';
 import { MediaUploadService } from '../../school/media/media-upload.service';
 import { DirectUploadService } from './direct-upload.service';
 import { FfprobeService } from './ffprobe.service';
@@ -76,10 +77,10 @@ const CAPTURED_REAL_FFPROBE_OUTPUT = JSON.stringify({
   },
 });
 
-function withEnv<T>(
+function withEnvSync<T>(
   overrides: Record<string, string | undefined>,
-  fn: () => Promise<T> | T,
-): Promise<T> | T {
+  fn: () => T,
+): T {
   const keys = Object.keys(overrides);
   const prev: Record<string, string | undefined> = {};
   for (const k of keys) {
@@ -87,22 +88,34 @@ function withEnv<T>(
     if (overrides[k] === undefined) delete process.env[k];
     else process.env[k] = overrides[k];
   }
-  const restore = () => {
+  try {
+    return fn();
+  } finally {
     for (const k of keys) {
       if (prev[k] === undefined) delete process.env[k];
       else process.env[k] = prev[k];
     }
-  };
+  }
+}
+
+async function withEnvAsync<T>(
+  overrides: Record<string, string | undefined>,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const keys = Object.keys(overrides);
+  const prev: Record<string, string | undefined> = {};
+  for (const k of keys) {
+    prev[k] = process.env[k];
+    if (overrides[k] === undefined) delete process.env[k];
+    else process.env[k] = overrides[k];
+  }
   try {
-    const out = fn();
-    if (out && typeof (out as Promise<unknown>).then === 'function') {
-      return (out as Promise<T>).finally(restore);
+    return await fn();
+  } finally {
+    for (const k of keys) {
+      if (prev[k] === undefined) delete process.env[k];
+      else process.env[k] = prev[k];
     }
-    restore();
-    return out;
-  } catch (err) {
-    restore();
-    throw err;
   }
 }
 
@@ -124,7 +137,7 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
     });
 
     it('في إعدادات الإنتاج الحالية (VIDEO_UPLOAD_ENABLED=true + MEDIA_R2_KINDS دون MEDIA_DIRECT_UPLOAD_*) يظل DIRECT_R2 معطلاً تماماً', () => {
-      const cfg = withEnv(
+      const cfg = withEnvSync(
         {
           VIDEO_UPLOAD_ENABLED: 'true',
           MEDIA_R2_KINDS: 'IMAGE,AUDIO,DOCUMENT',
@@ -164,7 +177,7 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
     });
 
     it('عند تفعيل MEDIA_DIRECT_UPLOAD_KINDS=VIDEO دون MEDIA_DIRECT_UPLOAD_OWNERS يقتصر التفعيل على PLATFORM ولا يتفعل للمدارس', () => {
-      const cfg = withEnv(
+      const cfg = withEnvSync(
         {
           VIDEO_UPLOAD_ENABLED: 'true',
           MEDIA_DIRECT_UPLOAD_KINDS: 'VIDEO',
@@ -193,7 +206,7 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
 
   describe('2. Tenant Isolation (School Allowlist + Cross-School + Cross-User)', () => {
     it('MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS يقيد DIRECT_R2 بالمدرسة المسموحة فقط ويرفض غيرها', async () => {
-      await withEnv(
+      await withEnvAsync(
         {
           VIDEO_UPLOAD_ENABLED: 'true',
           MEDIA_DIRECT_UPLOAD_KINDS: 'VIDEO',
@@ -208,33 +221,41 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
           const cfg = new VideoMediaConfig();
           const validation = new UploadValidationHelper(cfg);
           const r2Mock = {
-            getPresignedPutUrl: jest.fn(async (key: string) => ({
-              url: `https://r2.example.test/${key}`,
-              expiresAt: new Date(Date.now() + 900_000),
-              requiredHeaders: { 'x-amz-checksum-sha256': 'abc=' },
-            })),
+            getPresignedPutUrl: jest.fn((key: string) =>
+              Promise.resolve({
+                url: `https://r2.example.test/${key}`,
+                expiresAt: new Date(Date.now() + 900_000),
+                requiredHeaders: { 'x-amz-checksum-sha256': 'abc=' },
+              }),
+            ),
           } as unknown as R2StorageProvider;
 
           const createdAssets: Array<Record<string, unknown>> = [];
           const createdSessions: Array<Record<string, unknown>> = [];
           const prismaMock = {
-            $transaction: jest.fn(async (cb: (tx: unknown) => Promise<unknown>) =>
+            $transaction: jest.fn((cb: (tx: unknown) => Promise<unknown>) =>
               cb({
                 mediaAsset: {
-                  create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
-                    createdAssets.push(data);
-                    return { id: 101, uuid: data.uuid };
-                  }),
+                  create: jest.fn(
+                    ({ data }: { data: Record<string, unknown> }) => {
+                      createdAssets.push(data);
+                      return Promise.resolve({ id: 101, uuid: data.uuid });
+                    },
+                  ),
                 },
                 mediaUploadSession: {
-                  create: jest.fn(async ({ data }: { data: Record<string, unknown> }) => {
-                    createdSessions.push(data);
-                    return { id: 202, uuid: data.uuid };
-                  }),
+                  create: jest.fn(
+                    ({ data }: { data: Record<string, unknown> }) => {
+                      createdSessions.push(data);
+                      return Promise.resolve({ id: 202, uuid: data.uuid });
+                    },
+                  ),
                 },
               }),
             ),
-            mediaUploadSession: { findFirst: jest.fn(async () => null) },
+            mediaUploadSession: {
+              findFirst: jest.fn(() => Promise.resolve(null)),
+            },
           } as unknown as PrismaService;
 
           const directUpload = new DirectUploadService(
@@ -244,15 +265,19 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
             {} as StorageService,
             validation,
           );
-          const initVideoSession = jest.fn(async () => ({
-            upload_session_uuid: 'vps-sess-1',
-            media_asset_uuid: 'vps-asset-1',
-            chunk_size_bytes: 1_048_576,
-            max_size_bytes: 150_000_000,
-            expires_at: new Date().toISOString(),
-          }));
+          const initVideoSession = jest.fn(() =>
+            Promise.resolve({
+              upload_session_uuid: 'vps-sess-1',
+              media_asset_uuid: 'vps-asset-1',
+              chunk_size_bytes: 1_048_576,
+              max_size_bytes: 150_000_000,
+              expires_at: new Date().toISOString(),
+            }),
+          );
           const accessPolicy = {
-            assertSchoolUploadAllowed: jest.fn(async () => undefined),
+            assertSchoolUploadAllowed: jest.fn(() =>
+              Promise.resolve(undefined),
+            ),
           } as unknown as MediaAccessPolicyService;
           const schoolSvc = new MediaUploadService(
             prismaMock,
@@ -268,58 +293,49 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
           );
 
           // مدرسة أخرى غير مصرح لها ← تسقط بأمان إلى VPS_CHUNKED عبر initSession
-          const otherRes = await schoolSvc.initSession(
-            {
-              kind: MediaKind.VIDEO,
-              contentType: 'video/mp4',
-              totalSizeBytes: 5_000_000,
-              originalSha256: 'a'.repeat(64),
-              uploadModePreference: 'DIRECT_R2',
-            } as any,
+          const otherDto: InitUploadSessionDto = {
+            kind: MediaKind.VIDEO,
+            contentType: 'video/mp4',
+            totalSizeBytes: 5_000_000,
+            originalSha256: 'a'.repeat(64),
+            uploadModePreference: 'DIRECT_R2',
+          };
+          const otherRes = (await schoolSvc.initSession(
+            otherDto,
             2,
             'other-school-uuid',
             { userId: 10, role: 'ADMIN' },
-          );
-          expect((otherRes as Record<string, unknown>).upload_session_uuid).toBe(
-            'vps-sess-1',
-          );
+          )) as Record<string, unknown>;
+          expect(otherRes.upload_session_uuid).toBe('vps-sess-1');
           expect(initVideoSession).toHaveBeenCalledTimes(1);
 
           // استدعاء initDirectSession مباشرة لمدرسة غير مصرح لها ← يُرفض صراحة
           await expect(
-            directUpload.initDirectSession(
-              {
-                kind: MediaKind.VIDEO,
-                contentType: 'video/mp4',
-                totalSizeBytes: 5_000_000,
-                originalSha256: 'a'.repeat(64),
-              } as any,
-              {
-                ownerType: 'SCHOOL',
-                schoolId: 2,
-                schoolUuid: 'other-school-uuid',
-                uploaderUserId: 10,
-                platformUserId: null,
-              },
-            ),
+            directUpload.initDirectSession(otherDto, {
+              ownerType: 'SCHOOL',
+              schoolId: 2,
+              schoolUuid: 'other-school-uuid',
+              uploaderUserId: 10,
+              platformUserId: null,
+            }),
           ).rejects.toThrow(BadRequestException);
 
           // المدرسة المسموحة (pilot-school-uuid) ← تستخدم DIRECT_R2 ومفتاح R2 يبدأ بـ pilot-school-uuid/
-          const pilotRes = await schoolSvc.initSession(
-            {
-              kind: MediaKind.VIDEO,
-              contentType: 'video/mp4',
-              totalSizeBytes: 5_000_000,
-              originalSha256: 'b'.repeat(64),
-              uploadModePreference: 'DIRECT_R2',
-            } as any,
+          const pilotDto: InitUploadSessionDto = {
+            kind: MediaKind.VIDEO,
+            contentType: 'video/mp4',
+            totalSizeBytes: 5_000_000,
+            originalSha256: 'b'.repeat(64),
+            uploadModePreference: 'DIRECT_R2',
+          };
+          const pilotRes = (await schoolSvc.initSession(
+            pilotDto,
             1,
             'pilot-school-uuid',
             { userId: 7, role: 'TEACHER' },
-          );
-          expect((pilotRes as Record<string, unknown>).transport).toBe(
-            'DIRECT_R2_SINGLE_PUT',
-          );
+          )) as Record<string, unknown>;
+          expect(pilotRes.transport).toBe('DIRECT_R2_SINGLE_PUT');
+          expect(createdAssets).toHaveLength(1);
           expect(String(createdSessions[0]?.r2TempKey)).toMatch(
             /^pilot-school-uuid\/[a-f0-9-]+\/original\.mp4$/,
           );
@@ -352,10 +368,12 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
       const prismaMock = {
         mediaUploadSession: {
           findFirst: jest.fn(
-            async ({ where }: { where: { uuid: string; schoolId: number } }) =>
-              where.uuid === 'sess-55' && where.schoolId === 1
-                ? sessionOwnedBySchoolAUser7
-                : null,
+            ({ where }: { where: { uuid: string; schoolId: number } }) =>
+              Promise.resolve(
+                where.uuid === 'sess-55' && where.schoolId === 1
+                  ? sessionOwnedBySchoolAUser7
+                  : null,
+              ),
           ),
         },
       } as unknown as PrismaService;
@@ -377,9 +395,9 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
       await expect(
         schoolSvc.requestUploadParts('sess-55', 2, [1], 7),
       ).rejects.toThrow(NotFoundException);
-      await expect(schoolSvc.completeSession('sess-55', 2, 's2', 7)).rejects.toThrow(
-        NotFoundException,
-      );
+      await expect(
+        schoolSvc.completeSession('sess-55', 2, 's2', 7),
+      ).rejects.toThrow(NotFoundException);
       await expect(schoolSvc.cancelSession('sess-55', 2, 7)).rejects.toThrow(
         NotFoundException,
       );
@@ -405,23 +423,25 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
       let currentTransport = 'VPS_CHUNKED';
       const prismaMock = {
         mediaUploadSession: {
-          findFirst: jest.fn(async () => ({
-            id: 1,
-            uuid: 'sess-1',
-            mediaAssetId: 2,
-            schoolId: 1,
-            ownerType: 'SCHOOL',
-            uploaderUserId: 7,
-            kind: MediaKind.VIDEO,
-            contentType: 'video/mp4',
-            totalSizeBytes: 20_000_000n,
-            chunkSizeBytes: 1_048_576,
-            bytesReceived: 0n,
-            status: MediaUploadStatus.INITIATED,
-            uploadTransport: currentTransport,
-            expiresAt: new Date(Date.now() + 3_600_000),
-            mediaAsset: { id: 2, uuid: 'asset-2' },
-          })),
+          findFirst: jest.fn(() =>
+            Promise.resolve({
+              id: 1,
+              uuid: 'sess-1',
+              mediaAssetId: 2,
+              schoolId: 1,
+              ownerType: 'SCHOOL',
+              uploaderUserId: 7,
+              kind: MediaKind.VIDEO,
+              contentType: 'video/mp4',
+              totalSizeBytes: 20_000_000n,
+              chunkSizeBytes: 1_048_576,
+              bytesReceived: 0n,
+              status: MediaUploadStatus.INITIATED,
+              uploadTransport: currentTransport,
+              expiresAt: new Date(Date.now() + 3_600_000),
+              mediaAsset: { id: 2, uuid: 'asset-2' },
+            }),
+          ),
         },
       } as unknown as PrismaService;
 
@@ -447,12 +467,18 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
 
       currentTransport = 'DIRECT_R2_MULTIPART';
       await expect(
-        schoolSvc.uploadChunk('sess-1', 1, 'bytes 0-3/10', Buffer.from('abcd'), 7),
+        schoolSvc.uploadChunk(
+          'sess-1',
+          1,
+          'bytes 0-3/10',
+          Buffer.from('abcd'),
+          7,
+        ),
       ).rejects.toThrow(BadRequestException);
     });
 
     it('في وضع PLATFORM + Dual Transport: الطلب بدون uploadModePreference يذهب لـ VPS_CHUNKED ومع التفضيل يذهب لـ DIRECT_R2', async () => {
-      await withEnv(
+      await withEnvAsync(
         {
           VIDEO_UPLOAD_ENABLED: 'true',
           MEDIA_DIRECT_UPLOAD_KINDS: 'VIDEO',
@@ -465,11 +491,31 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
         async () => {
           const cfg = new VideoMediaConfig();
           const validation = new UploadValidationHelper(cfg);
-          const initVideoSession = jest.fn(async () => ({ transport: 'VPS_CHUNKED' }));
-          const initDirectSession = jest.fn(async () => ({ transport: 'DIRECT_R2_SINGLE_PUT' }));
+          const initVideoSession = jest.fn(() =>
+            Promise.resolve({ transport: 'VPS_CHUNKED' }),
+          );
+          const initDirectSession = jest.fn(() =>
+            Promise.resolve({ transport: 'DIRECT_R2_SINGLE_PUT' }),
+          );
           const accessPolicy = {
-            assertPlatformUploadAllowed: jest.fn(async () => undefined),
+            assertPlatformUploadAllowed: jest.fn(() =>
+              Promise.resolve(undefined),
+            ),
           } as unknown as MediaAccessPolicyService;
+
+          const directUploadStub = {
+            shouldUseDirectR2: (
+              dto: InitUploadSessionDto,
+              ctx: { ownerType: string; schoolUuid: string | null },
+            ) =>
+              dto.uploadModePreference === 'DIRECT_R2' &&
+              cfg.isDirectUploadAllowed({
+                kind: dto.kind,
+                ownerType: ctx.ownerType,
+                schoolUuid: ctx.schoolUuid,
+              }),
+            initDirectSession,
+          } as unknown as DirectUploadService;
 
           const platformSvc = new PlatformMediaUploadService(
             {} as PrismaService,
@@ -483,35 +529,29 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
             accessPolicy,
             cfg,
             {} as R2StorageProvider,
-            {
-              shouldUseDirectR2: (dto: any, ctx: any) =>
-                dto.uploadModePreference === 'DIRECT_R2' &&
-                cfg.isDirectUploadAllowed({
-                  kind: dto.kind,
-                  ownerType: ctx.ownerType,
-                  schoolUuid: ctx.schoolUuid,
-                }),
-              initDirectSession,
-            } as unknown as DirectUploadService,
+            directUploadStub,
           );
 
-          await platformSvc.initSession(
-            {
-              kind: MediaKind.VIDEO,
-              contentType: 'video/mp4',
-              totalSizeBytes: 5_000_000,
-            } as any,
-            { platformUserId: 1, role: 'PLATFORM_ADMIN' },
-          );
-          await platformSvc.initSession(
-            {
-              kind: MediaKind.VIDEO,
-              contentType: 'video/mp4',
-              totalSizeBytes: 5_000_000,
-              uploadModePreference: 'DIRECT_R2',
-            } as any,
-            { platformUserId: 1, role: 'PLATFORM_ADMIN' },
-          );
+          const legacyDto: InitUploadSessionDto = {
+            kind: MediaKind.VIDEO,
+            contentType: 'video/mp4',
+            totalSizeBytes: 5_000_000,
+          };
+          const directDto: InitUploadSessionDto = {
+            kind: MediaKind.VIDEO,
+            contentType: 'video/mp4',
+            totalSizeBytes: 5_000_000,
+            uploadModePreference: 'DIRECT_R2',
+          };
+
+          await platformSvc.initSession(legacyDto, {
+            platformUserId: 1,
+            role: 'PLATFORM_ADMIN',
+          });
+          await platformSvc.initSession(directDto, {
+            platformUserId: 1,
+            role: 'PLATFORM_ADMIN',
+          });
 
           expect(initVideoSession).toHaveBeenCalledTimes(1);
           expect(initDirectSession).toHaveBeenCalledTimes(1);
@@ -520,7 +560,7 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
     });
 
     it('VIDEO_UPLOAD_ENABLED=false يعيد 503 لكل من VPS_CHUNKED و DIRECT_R2', async () => {
-      await withEnv(
+      await withEnvAsync(
         {
           VIDEO_UPLOAD_ENABLED: 'false',
           MEDIA_DIRECT_UPLOAD_KINDS: 'VIDEO',
@@ -536,22 +576,20 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
             {} as StorageService,
             validation,
           );
+          const dto: InitUploadSessionDto = {
+            kind: MediaKind.VIDEO,
+            contentType: 'video/mp4',
+            totalSizeBytes: 1_000_000,
+            originalSha256: 'a'.repeat(64),
+          };
           await expect(
-            directUpload.initDirectSession(
-              {
-                kind: MediaKind.VIDEO,
-                contentType: 'video/mp4',
-                totalSizeBytes: 1_000_000,
-                originalSha256: 'a'.repeat(64),
-              } as any,
-              {
-                ownerType: 'PLATFORM',
-                schoolId: null,
-                schoolUuid: null,
-                uploaderUserId: null,
-                platformUserId: 1,
-              },
-            ),
+            directUpload.initDirectSession(dto, {
+              ownerType: 'PLATFORM',
+              schoolId: null,
+              schoolUuid: null,
+              uploaderUserId: null,
+              platformUserId: 1,
+            }),
           ).rejects.toThrow(ServiceUnavailableException);
         },
       );
@@ -564,7 +602,9 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
       expect(stat.size).toBeGreaterThan(10_000);
 
       // 1. فحص صندوق ISO BMFF على البايتات الحقيقية المولّدة من ffmpeg 6.1.1
-      const hasFaststart = await inspectMp4Faststart(DISPLAYMATRIX_FIXTURE_PATH);
+      const hasFaststart = await inspectMp4Faststart(
+        DISPLAYMATRIX_FIXTURE_PATH,
+      );
       expect(hasFaststart).toBe(true);
 
       // 2. التحقق من FfprobeService على مخرج ffprobe 6.1.1 الحقيقي لملف Display Matrix
@@ -594,4 +634,3 @@ describe('M3-4 Feature Flags, Dual Transport, Tenant Isolation & DisplayMatrix R
     });
   });
 });
-

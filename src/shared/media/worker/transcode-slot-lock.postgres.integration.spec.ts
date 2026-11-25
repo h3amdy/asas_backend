@@ -28,7 +28,11 @@ function assertSafeTestDb(dbName: string): void {
     throw new Error(`SAFETY: invalid test DB name "${dbName}"`);
   }
   const lower = dbName.toLowerCase();
-  if (lower.includes('prod') || lower.includes('staging') || lower.includes('dev')) {
+  if (
+    lower.includes('prod') ||
+    lower.includes('staging') ||
+    lower.includes('dev')
+  ) {
     throw new Error(`SAFETY: protected DB name "${dbName}"`);
   }
 }
@@ -75,7 +79,13 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
     const dbUser = process.env.PGUSER || process.env.USER || 'postgres';
     tempDbUrl = `postgresql://${dbUser}@localhost:5432/${tempDbName}`;
 
-    await execFileAsync('createdb', ['-h', 'localhost', '-p', '5432', tempDbName]);
+    await execFileAsync('createdb', [
+      '-h',
+      'localhost',
+      '-p',
+      '5432',
+      tempDbName,
+    ]);
     dbCreated = true;
 
     await execFileAsync('npx', ['prisma', 'migrate', 'deploy'], {
@@ -83,7 +93,9 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
       env: { ...process.env, DATABASE_URL: tempDbUrl },
     });
 
-    prisma = new PrismaService({ datasourceUrl: tempDbUrl } as any);
+    prisma = new PrismaService({
+      datasourceUrl: tempDbUrl,
+    } as unknown as ConstructorParameters<typeof PrismaService>[0]);
     await prisma.$connect();
 
     const rows = await prisma.$queryRawUnsafe<Array<{ db: string }>>(
@@ -116,7 +128,9 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
         .releaseAfterProcessExit(async () => {
           for (const child of activeChildren) {
             if (child.pid) {
-              await killAndVerifyProcessExited(child.pid, child).catch(() => undefined);
+              await killAndVerifyProcessExited(child.pid, child).catch(
+                () => undefined,
+              );
             }
           }
         })
@@ -125,7 +139,9 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
     activeLocks.clear();
     for (const child of activeChildren) {
       if (child.pid) {
-        await killAndVerifyProcessExited(child.pid, child).catch(() => undefined);
+        await killAndVerifyProcessExited(child.pid, child).catch(
+          () => undefined,
+        );
       }
     }
     activeChildren.clear();
@@ -145,7 +161,9 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
       ]).catch(() => undefined);
     }
     if (tmpDir) {
-      await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+      await fsp
+        .rm(tmpDir, { recursive: true, force: true })
+        .catch(() => undefined);
     }
   });
 
@@ -220,11 +238,13 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
         workerId: 'worker-A',
         fencingToken: BigInt(claimedA!.fencing_token),
       },
-      async () => 'tx-committed',
+      () => Promise.resolve('tx-committed'),
     );
 
     // 2. إثبات أن انتهاء معاملات Worker A لم يحرر قفل الجلسة في PostgreSQL
-    expect(await countAdvisoryLockHoldersForPid(lockA!.backendPid)).toBeGreaterThanOrEqual(1);
+    expect(
+      await countAdvisoryLockHoldersForPid(lockA!.backendPid),
+    ).toBeGreaterThanOrEqual(1);
 
     // 3. Worker B لا يستطيع اكتساب القفل وبالتالي لا يبدأ أي عملية FFmpeg ثانية
     let workerBStartedChild = false;
@@ -298,7 +318,8 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
       onLockLostResolve = r;
     });
 
-    let lockA: Awaited<ReturnType<TranscodeSlotLockService['tryAcquire']>> = null;
+    let lockA: Awaited<ReturnType<TranscodeSlotLockService['tryAcquire']>> =
+      null;
     lockA = await slotLockService.tryAcquire({
       databaseUrl: tempDbUrl,
       lockFilePath,
@@ -353,7 +374,7 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
     const jobB = await queue.claimNextJob('worker-B', 60);
     expect(jobB).not.toBeNull();
 
-    await lockB!.releaseAfterProcessExit(async () => undefined);
+    await lockB!.releaseAfterProcessExit(() => Promise.resolve());
   });
 
   it('R3-6: تحرير القفل بعد انتهاء التحويل النظيف والتحقق من خروج العملية يسمح لـ Worker B باستلام المهمة التالية', async () => {
@@ -391,7 +412,6 @@ describe('M3 Gate R3 — TranscodeSlotLockService PostgreSQL Integration Tests (
     expect(job2).not.toBeNull();
     expect(job2!.id).not.toBe(job1!.id);
 
-    await lockB!.releaseAfterProcessExit(async () => undefined);
+    await lockB!.releaseAfterProcessExit(() => Promise.resolve());
   });
 });
-

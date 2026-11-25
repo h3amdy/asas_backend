@@ -43,12 +43,7 @@ export async function inspectMp4Faststart(filePath: string): Promise<boolean> {
       }
 
       const toRead = remaining >= 16n ? 16 : 8;
-      const { bytesRead } = await fh.read(
-        headerBuf,
-        0,
-        toRead,
-        Number(offset),
-      );
+      const { bytesRead } = await fh.read(headerBuf, 0, toRead, Number(offset));
       if (bytesRead < 8) {
         return false;
       }
@@ -117,4 +112,3 @@ export async function inspectMp4Faststart(filePath: string): Promise<boolean> {
     await fh?.close().catch(() => undefined);
   }
 }
-

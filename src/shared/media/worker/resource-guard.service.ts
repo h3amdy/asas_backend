@@ -10,7 +10,6 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { Injectable, Logger, Optional } from '@nestjs/common';
-import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -69,7 +68,9 @@ function readBigIntFloorEnv(
   return val > 0n ? val : fallback;
 }
 
-export function parseLinuxMemAvailableMb(procMeminfoContent: string): number | null {
+export function parseLinuxMemAvailableMb(
+  procMeminfoContent: string,
+): number | null {
   const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(procMeminfoContent);
   if (!match) return null;
   const kb = Number(match[1]);
@@ -81,9 +82,7 @@ export function parseLinuxProcStatCpuLine(procStatContent: string): {
   idle: number;
   total: number;
 } | null {
-  const line = procStatContent
-    .split(/\r?\n/)
-    .find((l) => /^cpu\s+/.test(l));
+  const line = procStatContent.split(/\r?\n/).find((l) => /^cpu\s+/.test(l));
   if (!line) return null;
   const parts = line
     .trim()
@@ -218,7 +217,13 @@ export class ResourceGuardService {
       config?.workerMinFreeBytes ?? 5_368_709_120,
     );
     this.thresholds = {
-      maxLoadAvg: readFloatEnv(process.env, 'WORKER_MAX_LOAD_AVG', 2.6, 0.1, 64),
+      maxLoadAvg: readFloatEnv(
+        process.env,
+        'WORKER_MAX_LOAD_AVG',
+        2.6,
+        0.1,
+        64,
+      ),
       maxCpuPct: readFloatEnv(process.env, 'WORKER_MAX_CPU_PCT', 70, 5, 100),
       minFreeRamMb: readFloatEnv(
         process.env,
@@ -278,4 +283,3 @@ export class ResourceGuardService {
     return result;
   }
 }
-
