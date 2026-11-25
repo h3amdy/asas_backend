@@ -94,7 +94,9 @@ describe('M2 B5 Coordination — Real PostgreSQL Concurrency Tests', () => {
       env: { ...process.env, DATABASE_URL: tempDbUrl },
     });
 
-    prisma = new PrismaService({ datasourceUrl: tempDbUrl } as any);
+    prisma = new PrismaService({
+      datasourceUrl: tempDbUrl,
+    } as unknown as ConstructorParameters<typeof PrismaService>[0]);
     await prisma.$connect();
     config = new VideoMediaConfig();
     b5 = new B5BackupProtectionService(prisma, config);
@@ -355,12 +357,7 @@ describe('M2 B5 Coordination — Real PostgreSQL Concurrency Tests', () => {
     const registryStub = {
       get: () => r2Mock,
     } as unknown as ObjectStorageRegistry;
-    const queue = new MediaJobQueueService(
-      prisma,
-      config,
-      storageSvc,
-      registryStub,
-    );
+    const queue = new MediaJobQueueService(prisma, config);
 
     // 1) DeleteObjectsProcessor
     const delProc = new DeleteObjectsProcessor(
@@ -379,9 +376,18 @@ describe('M2 B5 Coordination — Real PostgreSQL Concurrency Tests', () => {
         media_asset_id: deletedR2Asset.id,
         job_type: 'DELETE_OBJECTS',
         status: 'PROCESSING',
+        idempotency_key: deleteJob.idempotencyKey,
         fencing_token: BigInt(1),
         attempt_count: 0,
         max_attempts: 5,
+        next_retry_at: new Date(),
+        locked_by: 'test-worker',
+        lease_until: new Date(Date.now() + 60_000),
+        heartbeat_at: new Date(),
+        last_error: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        finished_at: null,
         payload_json: JSON.stringify({ assetUuid: deletedR2Asset.uuid }),
         step_state_json: null,
       },
@@ -737,5 +743,400 @@ describe('M2 B5 Coordination — Real PostgreSQL Concurrency Tests', () => {
     expect(checkRes.protected).toBe(true);
     expect(checkRes.reason).toBe('KEY_IN_ACTIVE_OR_PINNED_BACKUP');
     expect(checkRes.backupNames).toEqual(['bk-pinned-001.tar.gz']);
+  });
+
+  it('7. M5-P2-2: دورة Backup (PgDumpEngine) → Restore → موجة DELETE_OBJECTS لأصول M3/M4 (VIDEO متداخل + IMAGE/AUDIO مسطح + original_storage_key)', async () => {
+    const videoOrigKey = 'school/s1/videos/m5-v1/original.mp4';
+    const video360Key = 'school/s1/videos/m5-v1/360p.mp4';
+    const video480Key = 'school/s1/videos/m5-v1/480p.mp4';
+    const videoThumbKey = 'school/s1/videos/m5-v1/thumb.webp';
+    const imgOrigKey = 'school/s1/images/m5-i1/original.png';
+    const imgMedKey = 'school/s1/images/m5-i1/medium.webp';
+    const imgSmallKey = 'school/s1/images/m5-i1/small.webp';
+    const audioOrigKey = 'school/s1/audio/m5-a1/original.ogg';
+    const audioLowKey = 'school/s1/audio/m5-a1/low.m4a';
+
+    const shaValid = 'e'.repeat(64);
+    const oldDeletedAt = new Date(Date.now() - 40 * 86400_000);
+
+    const videoAsset = await prisma.mediaAsset.create({
+      data: {
+        kind: MediaKind.VIDEO,
+        contentType: 'video/mp4',
+        ownerType: 'SCHOOL',
+        storageProvider: 'R2',
+        storageKey: video360Key,
+        originalStorageKey: videoOrigKey,
+        originalSha256: shaValid,
+        originalSizeBytes: BigInt(10_000_000),
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: true,
+        variantsStatus: 'VARIANTS_READY',
+        processingStatus: ProcessingStatus.DONE,
+        variantsJson: JSON.stringify({
+          schema_version: 1,
+          quality_ladder: [360, 480],
+          preferred_variant: '360p',
+          thumb: {
+            status: 'VERIFIED',
+            storage_key: videoThumbKey,
+            size_bytes: 4096,
+            sha256: shaValid,
+          },
+          variants: {
+            '360p': {
+              status: 'VERIFIED',
+              storage_key: video360Key,
+              size_bytes: 2_000_000,
+              sha256: shaValid,
+            },
+            '480p': {
+              status: 'VERIFIED',
+              storage_key: video480Key,
+              size_bytes: 3_500_000,
+              sha256: shaValid,
+            },
+          },
+        }),
+      },
+    });
+
+    const imageAsset = await prisma.mediaAsset.create({
+      data: {
+        kind: MediaKind.IMAGE,
+        contentType: 'image/png',
+        ownerType: 'PLATFORM',
+        storageProvider: 'R2',
+        storageKey: imgMedKey,
+        originalStorageKey: imgOrigKey,
+        originalSha256: shaValid,
+        originalSizeBytes: BigInt(500_000),
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: true,
+        variantsStatus: 'VARIANTS_READY',
+        processingStatus: ProcessingStatus.DONE,
+        variantsJson: JSON.stringify({
+          medium: {
+            status: 'VERIFIED',
+            storage_key: imgMedKey,
+            size_bytes: 50_000,
+            sha256: shaValid,
+            content_type: 'image/webp',
+          },
+          small: {
+            status: 'VERIFIED',
+            storage_key: imgSmallKey,
+            size_bytes: 20_000,
+            sha256: shaValid,
+            content_type: 'image/webp',
+          },
+        }),
+      },
+    });
+
+    const audioAsset = await prisma.mediaAsset.create({
+      data: {
+        kind: MediaKind.AUDIO,
+        contentType: 'audio/ogg',
+        ownerType: 'PLATFORM',
+        storageProvider: 'R2',
+        storageKey: audioLowKey,
+        originalStorageKey: audioOrigKey,
+        originalSha256: shaValid,
+        originalSizeBytes: BigInt(900_000),
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: false,
+        variantsStatus: 'VARIANTS_READY',
+        processingStatus: ProcessingStatus.DONE,
+        variantsJson: JSON.stringify({
+          low: {
+            status: 'VERIFIED',
+            storage_key: audioLowKey,
+            size_bytes: 250_000,
+            sha256: shaValid,
+            content_type: 'audio/mp4',
+          },
+        }),
+      },
+    });
+
+    // 1. تشغيل PgDumpEngine الفعلي لاستخراج كافة مفاتيح M3/M4 إلى r2_manifest.json
+    const pgDumpEngine = new PgDumpEngine();
+    const dumpDir = path.join(workDir, 'm5-pgdump-work');
+    const dumpRes = await pgDumpEngine.execute(dumpDir, tempDbUrl);
+    expect(dumpRes.success).toBe(true);
+
+    const expectedKeys = [
+      videoOrigKey,
+      video360Key,
+      video480Key,
+      videoThumbKey,
+      imgOrigKey,
+      imgMedKey,
+      imgSmallKey,
+      audioOrigKey,
+      audioLowKey,
+    ];
+    const dumpedR2Keys = new Set(
+      dumpRes.details.r2MediaKeys.map((e) => e.storageKey),
+    );
+    for (const key of expectedKeys) {
+      expect(dumpedR2Keys.has(key)).toBe(true);
+    }
+
+    // 2. تسجيل نسخة احتياطية مثبتة مع ملفها الجانبي .r2_manifest.json ثم حذف الأصول منطقياً وإنشاء موجة DELETE_OBJECTS
+    const archivePath = path.join(workDir, 'm5-backup-pinned.tar.gz');
+    fs.writeFileSync(archivePath, 'm5-archive');
+    const r2ManifestPayload = {
+      version: '1.0',
+      createdAt: new Date().toISOString(),
+      totalKeys: dumpRes.details.r2MediaKeys.length,
+      keys: dumpRes.details.r2MediaKeys,
+    };
+    fs.writeFileSync(
+      `${archivePath}.r2_manifest.json`,
+      JSON.stringify(r2ManifestPayload, null, 2),
+    );
+    const pinnedBackup = await prisma.backupInstance.create({
+      data: {
+        backupName: 'm5-backup-pinned.tar.gz',
+        status: 'SUCCESS',
+        fileSizeBytes: BigInt(10),
+        sha256: shaValid,
+        storagePath: archivePath,
+        isPinned: true,
+        missingMedia: { r2MediaKeysCount: dumpRes.details.r2MediaKeys.length },
+      },
+    });
+
+    const assets = [videoAsset, imageAsset, audioAsset];
+    for (const asset of assets) {
+      await prisma.mediaAsset.update({
+        where: { id: asset.id },
+        data: { isDeleted: true, deletedAt: oldDeletedAt },
+      });
+    }
+
+    const jobs = await Promise.all(
+      assets.map((asset) =>
+        prisma.mediaProcessingJob.create({
+          data: {
+            mediaAssetId: asset.id,
+            jobType: 'DELETE_OBJECTS',
+            status: 'PROCESSING',
+            idempotencyKey: `DELETE_OBJECTS:${asset.uuid}`,
+            lockedBy: 'm5-worker',
+            leaseUntil: new Date(Date.now() + 60_000),
+            fencingToken: BigInt(1),
+            payloadJson: JSON.stringify({ assetUuid: asset.uuid }),
+          },
+        }),
+      ),
+    );
+
+    const deletedKeyCalls: string[] = [];
+    const liveKeys = new Set<string>(expectedKeys);
+    const r2Mock = {
+      deleteObject: jest.fn((key: string) => {
+        deletedKeyCalls.push(key);
+        liveKeys.delete(key);
+        return Promise.resolve();
+      }),
+      headObject: jest.fn((key: string) =>
+        Promise.resolve(
+          liveKeys.has(key)
+            ? {
+                kind: 'FOUND',
+                info: {
+                  key,
+                  sizeBytes: 100,
+                  etag: '"e"',
+                  contentType: 'application/octet-stream',
+                },
+              }
+            : { kind: 'NOT_FOUND' },
+        ),
+      ),
+    };
+    const storageSvc = {
+      deleteVideoStagingDir: jest.fn().mockResolvedValue(undefined),
+      getVideoStagingDir: (assetUuid: string) =>
+        path.join(workDir, 'nonexistent-staging', assetUuid),
+      deleteTempFile: jest.fn(),
+      deleteAssetDir: jest.fn().mockResolvedValue(undefined),
+    } as unknown as StorageService;
+    const registryStub = {
+      get: () => r2Mock,
+    } as unknown as ObjectStorageRegistry;
+    const queue = new MediaJobQueueService(prisma, config);
+    const lifecycle = new MediaLifecycleService(
+      new MediaAccessPolicyService(prisma),
+    );
+    const delProc = new DeleteObjectsProcessor(
+      prisma,
+      config,
+      storageSvc,
+      registryStub,
+      queue,
+      lifecycle,
+      b5,
+    );
+
+    const runDeleteWave = async (token: bigint) => {
+      for (const job of jobs) {
+        await delProc.processClaimedJob(
+          {
+            id: job.id,
+            uuid: job.uuid,
+            media_asset_id: job.mediaAssetId,
+            job_type: 'DELETE_OBJECTS',
+            status: 'PROCESSING',
+            idempotency_key: job.idempotencyKey,
+            fencing_token: token,
+            attempt_count: 0,
+            max_attempts: 5,
+            next_retry_at: new Date(),
+            locked_by: 'm5-worker',
+            lease_until: new Date(Date.now() + 60_000),
+            heartbeat_at: new Date(),
+            last_error: null,
+            created_at: new Date(),
+            updated_at: new Date(),
+            finished_at: null,
+            payload_json: job.payloadJson,
+            step_state_json: null,
+          },
+          { jobId: job.id, workerId: 'm5-worker', fencingToken: token },
+        );
+      }
+    };
+
+    // 3. أثناء تثبيت النسخة الاحتياطية: الحظر الكامل لموجة DELETE_OBJECTS (0 حذف من R2)
+    await runDeleteWave(BigInt(1));
+    expect(r2Mock.deleteObject).not.toHaveBeenCalled();
+    for (const job of jobs) {
+      const row = await prisma.mediaProcessingJob.findUniqueOrThrow({
+        where: { id: job.id },
+      });
+      expect(row.status).toBe('RETRYING');
+      expect(row.lastError).toContain('KEY_IN_ACTIVE_OR_PINNED_BACKUP');
+    }
+
+    // 4. أثناء RestoreJob(RUNNING): الحظر يستمر بسبب الاستعادة النشطة
+    const restoreJob = await prisma.restoreJob.create({
+      data: {
+        backupInstanceId: pinnedBackup.id,
+        restoreDatabase: true,
+        restoreMedia: true,
+        restoreConfiguration: false,
+        initiatedByUserUuid: 'owner-m5',
+        status: 'RUNNING',
+      },
+    });
+    await prisma.mediaProcessingJob.updateMany({
+      where: { id: { in: jobs.map((j) => j.id) } },
+      data: {
+        status: 'PROCESSING',
+        fencingToken: BigInt(2),
+        lockedBy: 'm5-worker',
+        leaseUntil: new Date(Date.now() + 60_000),
+      },
+    });
+    await runDeleteWave(BigInt(2));
+    expect(r2Mock.deleteObject).not.toHaveBeenCalled();
+    for (const job of jobs) {
+      const row = await prisma.mediaProcessingJob.findUniqueOrThrow({
+        where: { id: job.id },
+      });
+      expect(row.status).toBe('RETRYING');
+      expect(row.lastError).toContain('ACTIVE_RESTORE_JOB_IN_PROGRESS');
+    }
+
+    // 4ب. التحقق عبر RestoreOrchestratorService.verifyR2ManifestSample من مطابقة رصد المفاتيح الـ 9 في R2
+    const restoreWorkDir = path.join(workDir, 'm5-restore-work');
+    fs.mkdirSync(restoreWorkDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(restoreWorkDir, 'r2_manifest.json'),
+      JSON.stringify(r2ManifestPayload, null, 2),
+    );
+    const restoreLogSpy = jest.fn().mockResolvedValue(undefined);
+    const restoreOrchForVerify = new RestoreOrchestratorService(
+      prisma,
+      {
+        ensureDirectory: jest.fn(),
+        deleteDirectory: jest.fn(),
+      } as unknown as LocalStorageProvider,
+      { writeLog: restoreLogSpy } as unknown as BackupLoggerService,
+      {} as unknown as BackupOrchestratorService,
+      {} as unknown as DbRestoreEngine,
+      r2Mock as unknown as R2StorageProvider,
+      b5,
+    );
+    await (
+      restoreOrchForVerify as unknown as {
+        verifyR2ManifestSample(dir: string, id: number): Promise<void>;
+      }
+    ).verifyR2ManifestSample(restoreWorkDir, restoreJob.id);
+    expect(restoreLogSpy).toHaveBeenCalledTimes(1);
+    const verifyLogEntry = (
+      restoreLogSpy.mock.calls[0] as Array<{
+        restoreJobId: number;
+        phase: string;
+        level: string;
+        metadata: {
+          totalR2Keys: number;
+          sampleSize: number;
+          found: number;
+          missing: number;
+          errors: number;
+        };
+      }>
+    )[0];
+    expect(verifyLogEntry).toMatchObject({
+      restoreJobId: restoreJob.id,
+      phase: 'RESTORE_VERIFY',
+      level: 'INFO',
+    });
+    expect(verifyLogEntry.metadata).toMatchObject({
+      totalR2Keys: 9,
+      sampleSize: 9,
+      found: 9,
+      missing: 0,
+      errors: 0,
+    });
+
+    // 5. بعد إكمال Restore وانتهاء نافذة الاحتفاظ وفك تثبيت النسخة: حذف كافة المفاتيح الـ 9 (الأصل + المتداخل + المسطح) دون أي يتيم
+    await prisma.restoreJob.update({
+      where: { id: restoreJob.id },
+      data: { status: 'COMPLETED', finishedAt: new Date() },
+    });
+    await prisma.backupInstance.update({
+      where: { id: pinnedBackup.id },
+      data: {
+        isPinned: false,
+        createdAt: new Date(Date.now() - 120 * 86400_000),
+      },
+    });
+    await prisma.mediaProcessingJob.updateMany({
+      where: { id: { in: jobs.map((j) => j.id) } },
+      data: {
+        status: 'PROCESSING',
+        fencingToken: BigInt(3),
+        lockedBy: 'm5-worker',
+        leaseUntil: new Date(Date.now() + 60_000),
+      },
+    });
+    await runDeleteWave(BigInt(3));
+
+    expect(new Set(deletedKeyCalls)).toEqual(new Set(expectedKeys));
+    expect(liveKeys.size).toBe(0);
+    const remainingJobs = await prisma.mediaProcessingJob.count({
+      where: { id: { in: jobs.map((j) => j.id) } },
+    });
+    expect(remainingJobs).toBe(0);
+    const remainingAssets = await prisma.mediaAsset.count({
+      where: { id: { in: assets.map((a) => a.id) } },
+    });
+    expect(remainingAssets).toBe(0);
   });
 });

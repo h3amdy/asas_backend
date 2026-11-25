@@ -8,8 +8,10 @@
 import 'dotenv/config';
 import { Logger, Module } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import * as os from 'os';
 import { PrismaModule } from './prisma/prisma.module';
 import { SharedMediaModule } from './shared/media/shared-media.module';
+import { VideoMediaConfig } from './shared/media/video-media.config';
 import { MediaWorkerService } from './shared/media/worker/media-worker.service';
 
 @Module({
@@ -17,10 +19,41 @@ import { MediaWorkerService } from './shared/media/worker/media-worker.service';
 })
 export class MediaWorkerAppModule {}
 
+/**
+ * M5 (v1.8 §3.5): يضبط أولوية عملية العامل على nice منخفض لحماية API و PostgreSQL و Sync
+ * (خصوصاً لأن عملية PROCESS_IMAGE عبر sharp تعمل داخل نفس العملية، كما يرث ffmpeg الأولوية).
+ * فشل الضبط في الحاويات المقيدة لا يُسقط العامل بل يُسجَّل كتحذير غير معطّل.
+ */
+export function applyWorkerLowPriority(
+  niceLevel: number,
+  logger?: Logger,
+  setPriorityFn: (pid: number, priority: number) => void = os.setPriority,
+): { applied: boolean; priority: number; error?: string } {
+  const numeric = Number.isFinite(niceLevel) ? Math.trunc(niceLevel) : 15;
+  const priority = Math.max(0, Math.min(19, numeric));
+
+  try {
+    setPriorityFn(0, priority);
+    logger?.log(
+      `⚙️ [WorkerPriority] تم ضبط أولوية عملية العامل على nice=${priority}.`,
+    );
+    return { applied: true, priority };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
+    logger?.warn(
+      `⚠️ [WorkerPriority] تعذّر ضبط nice=${priority} لعملية العامل (يواصل العامل بأولوية النظام): ${message}`,
+    );
+    return { applied: false, priority, error: message };
+  }
+}
+
 export async function bootstrapVideoWorker(): Promise<void> {
   const logger = new Logger('VideoWorkerMain');
   const app = await NestFactory.createApplicationContext(MediaWorkerAppModule);
   app.enableShutdownHooks();
+
+  const config = app.get(VideoMediaConfig);
+  applyWorkerLowPriority(config.ffmpegNice, logger);
 
   const workerService = app.get(MediaWorkerService);
   await workerService.start();
