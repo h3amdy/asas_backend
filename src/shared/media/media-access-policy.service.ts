@@ -34,6 +34,9 @@ export interface AssetAccessSnapshot {
   schoolId: number | null;
   storageProvider: string;
   processingStatus: string;
+  originalStatus?: string | null;
+  isOriginalPlayable?: boolean | null;
+  variantsStatus?: string | null;
   isDeleted: boolean;
 }
 
@@ -734,12 +737,7 @@ export class MediaAccessPolicyService {
       });
     }
 
-    if (String(asset.processingStatus) === 'ERROR') {
-      throw new BadRequestException({
-        error: 'ASSET_PROCESSING_FAILED',
-        message: 'لا يمكن ربط وسيط فشلت معالجته (ERROR)',
-      });
-    }
+    this.assertAssetNotProcessingFailed(asset);
 
     if (String(asset.kind) !== params.expectedKind) {
       throw new BadRequestException({
@@ -751,7 +749,9 @@ export class MediaAccessPolicyService {
     // SEC-PRF-01: منع ربط صورة شخصية لمستخدم بأصل تعليمي (تحت قفل FOR UPDATE المتماثل)
     const clientWithUser = client as unknown as {
       user?: {
-        count?: (args: { where: { avatarMediaAssetId: number } }) => Promise<number>;
+        count?: (args: {
+          where: { avatarMediaAssetId: number };
+        }) => Promise<number>;
       };
     };
     if (
@@ -797,6 +797,9 @@ export class MediaAccessPolicyService {
         ownerType: true,
         schoolId: true,
         processingStatus: true,
+        originalStatus: true,
+        isOriginalPlayable: true,
+        variantsStatus: true,
         isDeleted: true,
       },
     });
@@ -834,12 +837,7 @@ export class MediaAccessPolicyService {
       });
     }
 
-    if (String(asset.processingStatus) === 'ERROR') {
-      throw new BadRequestException({
-        error: 'ASSET_PROCESSING_FAILED',
-        message: 'لا يمكن ربط وسيط فشلت معالجته (ERROR)',
-      });
-    }
+    this.assertAssetNotProcessingFailed(asset);
 
     if (
       params.allowedKinds &&
@@ -857,7 +855,9 @@ export class MediaAccessPolicyService {
     // SEC-PRF-01: منع ربط صورة شخصية لمستخدم بأصل تعليمي أو شعار/غلاف آخر
     const clientWithUser = client as unknown as {
       user?: {
-        count?: (args: { where: { avatarMediaAssetId: number } }) => Promise<number>;
+        count?: (args: {
+          where: { avatarMediaAssetId: number };
+        }) => Promise<number>;
       };
     };
     if (
@@ -881,5 +881,41 @@ export class MediaAccessPolicyService {
       uuid: asset.uuid,
       kind: asset.kind,
     };
+  }
+
+  /**
+   * M4 (v1.8 §3.3): يرفض ربط الأصل فقط إذا فشل الأصل نفسه (ORIGINAL_FAILED)
+   * أو فشل التحويل بدون وجود أصل صالح للتشغيل المباشر.
+   * أما إذا كان ORIGINAL_STORED + isOriginalPlayable=true فيُسمح بالربط حتى لو فشل التحويل (variantsStatus=FAILED).
+   */
+  private assertAssetNotProcessingFailed(
+    asset: Pick<AssetAccessSnapshot, 'processingStatus'> &
+      Partial<
+        Pick<
+          AssetAccessSnapshot,
+          'originalStatus' | 'isOriginalPlayable' | 'variantsStatus'
+        >
+      >,
+  ): void {
+    if (asset.originalStatus === 'ORIGINAL_FAILED') {
+      throw new BadRequestException({
+        error: 'ASSET_PROCESSING_FAILED',
+        message: 'لا يمكن ربط وسيط فشل التحقق من ملفه الأصلي',
+      });
+    }
+
+    const hasFailedProcessing =
+      String(asset.processingStatus) === 'ERROR' ||
+      asset.variantsStatus === 'FAILED';
+    const hasPlayableOriginal =
+      asset.originalStatus === 'ORIGINAL_STORED' &&
+      asset.isOriginalPlayable === true;
+
+    if (hasFailedProcessing && !hasPlayableOriginal) {
+      throw new BadRequestException({
+        error: 'ASSET_PROCESSING_FAILED',
+        message: 'لا يمكن ربط وسيط فشلت معالجته (ERROR)',
+      });
+    }
   }
 }

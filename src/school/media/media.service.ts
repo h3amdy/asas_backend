@@ -16,6 +16,7 @@ import {
   generateMediaDownloadUrlResponse,
   MediaAssetStatusResponse,
   MediaDownloadUrlResponse,
+  projectLegacyProcessingStatus,
 } from '../../shared/media/video-delivery.helper';
 import { VideoMediaConfig } from '../../shared/media/video-media.config';
 
@@ -190,7 +191,7 @@ export class MediaService {
       content_type: asset.contentType,
       storage_provider: asset.storageProvider,
       variants: clientVariants,
-      processing_status: asset.processingStatus,
+      processing_status: projectLegacyProcessingStatus(asset),
       updated_at: asset.updatedAt,
     };
   }

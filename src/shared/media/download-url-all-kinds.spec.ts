@@ -111,6 +111,7 @@ describe('MEDIA-R2 A1 — download-url لكل الأنواع', () => {
         sha256: SHA_A,
         etag: '"etag-5000000"',
         content_type: 'application/pdf',
+        is_original_fallback: false,
       });
       expect(logSpy).toHaveBeenCalledTimes(1);
       const msg = String((logSpy.mock.calls[0] as unknown[])[0]);

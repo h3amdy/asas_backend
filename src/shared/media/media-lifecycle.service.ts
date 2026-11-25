@@ -83,6 +83,9 @@ export class MediaLifecycleService {
         school_id AS "schoolId",
         storage_provider AS "storageProvider",
         processing_status::text AS "processingStatus",
+        original_status AS "originalStatus",
+        is_original_playable AS "isOriginalPlayable",
+        variants_status AS "variantsStatus",
         is_deleted AS "isDeleted",
         row_version AS "rowVersion"
       FROM media_assets

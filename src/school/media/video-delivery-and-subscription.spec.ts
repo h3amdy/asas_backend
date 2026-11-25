@@ -238,6 +238,22 @@ describe('VIDEO P4-5b — Delivery Endpoints, Redaction & Real JWT Subscription 
       });
       expect(JSON.stringify(metaRes)).not.toContain('storage_key');
       expect(JSON.stringify(metaRes)).not.toContain('source.mp4');
+
+      // M4: /meta يطبّق Legacy Projection أيضاً حتى يتطابق processing_status مع /status
+      const playableFailedImage = {
+        ...readySchoolVideoAsset,
+        kind: MediaKind.IMAGE,
+        processingStatus: ProcessingStatus.ERROR,
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: true,
+        variantsStatus: 'FAILED',
+        variantsJson: null,
+      };
+      prismaMock.mediaAsset.findFirst.mockResolvedValueOnce(
+        playableFailedImage,
+      );
+      const imageMetaRes = await schoolController.getMeta(videoUuid, req);
+      expect(imageMetaRes.processing_status).toBe('DONE');
     });
 
     it('يعيد التقدم الجزئي (variants_ready من step_state_json) أثناء PROCESSING، ورمز الخطأ الآمن عند ERROR', async () => {
@@ -364,6 +380,7 @@ describe('VIDEO P4-5b — Delivery Endpoints, Redaction & Real JWT Subscription 
         sha256: 'a'.repeat(64),
         etag: '"etag-360p"',
         content_type: 'video/mp4',
+        is_original_fallback: false,
       });
 
       // التحقق من عدم تسرب الرابط الموقّع أو المسار الداخلي في السجلات

@@ -77,6 +77,96 @@ export interface MediaDownloadUrlResponse {
   sha256: string;
   etag: string | null;
   content_type: string;
+  is_original_fallback: boolean;
+}
+
+/**
+ * M4 (v1.8 §3.3.ب): إسقاط حتمي موحّد (Version-Independent Legacy Projection) من الحالة الثلاثية
+ * (`originalStatus` + `isOriginalPlayable` + `variantsStatus`) إلى `processing_status` التاريخي.
+ */
+export function projectLegacyProcessingStatus(
+  asset: { kind: string; processingStatus: string } & Partial<
+    Pick<MediaAsset, 'originalStatus' | 'isOriginalPlayable' | 'variantsStatus'>
+  >,
+): string {
+  const rawStatus = String(asset.processingStatus);
+  const kind = String(asset.kind).toUpperCase();
+  const origStatus =
+    typeof asset.originalStatus === 'string' ? asset.originalStatus : undefined;
+  const variantsStatus =
+    typeof asset.variantsStatus === 'string' ? asset.variantsStatus : undefined;
+  const playable = asset.isOriginalPlayable === true;
+
+  if (
+    !origStatus ||
+    origStatus === 'UPLOADING' ||
+    origStatus === 'LEGACY_UNVERIFIED'
+  ) {
+    return rawStatus;
+  }
+
+  if (origStatus === 'ORIGINAL_FAILED') {
+    return 'ERROR';
+  }
+
+  if (origStatus === 'LEGACY_PROCESSED_ONLY') {
+    if (variantsStatus === 'VARIANTS_READY') return 'DONE';
+    return rawStatus;
+  }
+
+  if (origStatus === 'ORIGINAL_STORED') {
+    if (kind === 'VIDEO') {
+      if (variantsStatus === 'VARIANTS_READY') return 'DONE';
+      if (variantsStatus === 'FAILED') return 'ERROR';
+      if (
+        variantsStatus === 'QUEUED' ||
+        variantsStatus === 'PROCESSING' ||
+        variantsStatus === 'PARTIAL_READY'
+      ) {
+        return 'PROCESSING';
+      }
+      if (variantsStatus === 'PENDING') {
+        return rawStatus === 'ERROR' ? 'ERROR' : 'PROCESSING';
+      }
+      return rawStatus;
+    }
+
+    // IMAGE / AUDIO / DOCUMENT
+    if (playable) {
+      if (
+        variantsStatus === 'NOT_REQUIRED' ||
+        variantsStatus === 'VARIANTS_READY' ||
+        variantsStatus === 'FAILED'
+      ) {
+        return 'DONE';
+      }
+      if (
+        variantsStatus === 'QUEUED' ||
+        variantsStatus === 'PROCESSING' ||
+        variantsStatus === 'PARTIAL_READY'
+      ) {
+        return 'PROCESSING';
+      }
+      return rawStatus;
+    }
+
+    // IMAGE / AUDIO / DOCUMENT مع isOriginalPlayable = false
+    if (variantsStatus === 'VARIANTS_READY') return 'DONE';
+    if (variantsStatus === 'FAILED') return 'ERROR';
+    if (
+      variantsStatus === 'QUEUED' ||
+      variantsStatus === 'PROCESSING' ||
+      variantsStatus === 'PARTIAL_READY'
+    ) {
+      return 'PROCESSING';
+    }
+    if (variantsStatus === 'PENDING') {
+      return rawStatus === 'ERROR' ? 'ERROR' : 'PROCESSING';
+    }
+    return rawStatus;
+  }
+
+  return rawStatus;
 }
 
 /**
@@ -169,20 +259,21 @@ export async function buildMediaAssetStatusResponse(
   prisma: PrismaService,
   asset: MediaAsset,
 ): Promise<MediaAssetStatusResponse> {
+  const projectedStatus = projectLegacyProcessingStatus(asset);
+
   if (String(asset.kind) !== 'VIDEO') {
     const sanitized = buildSanitizedVariantsMap(asset.kind, asset.variantsJson);
     const keys = Object.keys(sanitized);
     return {
       asset_uuid: asset.uuid,
       kind: asset.kind,
-      processing_status: asset.processingStatus,
+      processing_status: projectedStatus,
       ...buildAssetOriginalStatusFields(asset),
       variants_ready: keys,
       variants_planned: keys,
       preferred_variant: asset.preferredVariant ?? null,
       duration_sec: asset.durationSec ?? null,
-      error_code:
-        String(asset.processingStatus) === 'ERROR' ? 'PROCESSING_FAILED' : null,
+      error_code: projectedStatus === 'ERROR' ? 'PROCESSING_FAILED' : null,
     };
   }
 
@@ -194,7 +285,7 @@ export async function buildMediaAssetStatusResponse(
       .map(([tier]) => tier);
 
     let errorCode: string | null = null;
-    if (String(asset.processingStatus) === 'ERROR') {
+    if (projectedStatus === 'ERROR') {
       const latestErrJob = await prisma.mediaProcessingJob.findFirst({
         where: {
           mediaAssetId: asset.id,
@@ -209,7 +300,7 @@ export async function buildMediaAssetStatusResponse(
     return {
       asset_uuid: asset.uuid,
       kind: asset.kind,
-      processing_status: asset.processingStatus,
+      processing_status: projectedStatus,
       ...buildAssetOriginalStatusFields(asset),
       variants_ready: ready,
       variants_planned: planned,
@@ -258,14 +349,14 @@ export async function buildMediaAssetStatusResponse(
     .map(([tier]) => tier);
 
   const errorCode =
-    String(asset.processingStatus) === 'ERROR'
+    projectedStatus === 'ERROR'
       ? extractSafeErrorCode(latestJob?.lastError)
       : null;
 
   return {
     asset_uuid: asset.uuid,
     kind: asset.kind,
-    processing_status: asset.processingStatus,
+    processing_status: projectedStatus,
     ...buildAssetOriginalStatusFields(asset),
     variants_ready: variantsReady,
     variants_planned: variantsPlanned,
@@ -400,9 +491,116 @@ export function resolveFlatR2Variant(
   });
 }
 
+const DEFAULT_CONTENT_TYPE_BY_KIND: Record<string, string> = {
+  IMAGE: 'application/octet-stream',
+  AUDIO: 'application/octet-stream',
+  DOCUMENT: 'application/pdf',
+  VIDEO: 'video/mp4',
+};
+
+export interface PlayableOriginalAssetInput {
+  kind: string;
+  originalStatus?: string | null;
+  isOriginalPlayable?: boolean | null;
+  originalStorageKey?: string | null;
+  originalSha256?: string | null;
+  originalSizeBytes?: bigint | number | null;
+  originalContentType?: string | null;
+  contentType?: string | null;
+  etag?: string | null;
+}
+
+/**
+ * M4 (v1.8 §3.4.4): يرجع بيانات الأصل الخام المخزّن على R2 إذا وفقط إذا كان بحالة ORIGINAL_STORED
+ * وقابل للتشغيل/العرض مباشرة (isOriginalPlayable = true) مع مفتاح وبصمة SHA-256 وحجم صالح.
+ */
+export function resolvePlayableOriginalR2(
+  asset: PlayableOriginalAssetInput,
+): ResolvedFlatVariant | null {
+  if (asset.originalStatus !== 'ORIGINAL_STORED') return null;
+  if (asset.isOriginalPlayable !== true) return null;
+
+  const storageKey =
+    typeof asset.originalStorageKey === 'string'
+      ? asset.originalStorageKey.trim()
+      : '';
+  if (!storageKey) return null;
+
+  const rawSha =
+    typeof asset.originalSha256 === 'string' ? asset.originalSha256.trim() : '';
+  if (!SHA256_HEX_RE.test(rawSha)) return null;
+
+  const rawSize = asset.originalSizeBytes;
+  const sizeBytes =
+    typeof rawSize === 'bigint'
+      ? Number(rawSize)
+      : typeof rawSize === 'number'
+        ? rawSize
+        : 0;
+  if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) return null;
+
+  const kindUpper = String(asset.kind).toUpperCase();
+  const contentType =
+    (typeof asset.originalContentType === 'string' &&
+    asset.originalContentType.trim()
+      ? asset.originalContentType.trim()
+      : '') ||
+    (typeof asset.contentType === 'string' && asset.contentType.trim()
+      ? asset.contentType.trim()
+      : '') ||
+    DEFAULT_CONTENT_TYPE_BY_KIND[kindUpper] ||
+    'application/octet-stream';
+
+  return {
+    variant: 'original',
+    storageKey,
+    sizeBytes,
+    sha256: rawSha.toLowerCase(),
+    etag: typeof asset.etag === 'string' ? asset.etag : null,
+    contentType,
+  };
+}
+
+async function signAndBuildDownloadUrlResponse(params: {
+  r2Storage: R2StorageProvider;
+  ttlSec: number;
+  storageKey: string;
+  variant: string;
+  sizeBytes: number;
+  sha256: string;
+  etag: string | null;
+  contentType: string;
+  isOriginalFallback: boolean;
+  logger: Logger;
+  actorLabel: string;
+  assetUuid: string;
+  kind: string;
+}): Promise<MediaDownloadUrlResponse> {
+  const signed = await params.r2Storage.getPresignedGetUrl(
+    params.storageKey,
+    params.ttlSec,
+  );
+
+  // ⚠️ قاعدة أمنية صارمة: لا نسجّل signed.url ولا storageKey في أي سجل أبداً
+  params.logger.log(
+    `🔗 [DownloadUrl] صدر رابط موقّع: actor=${params.actorLabel}, asset=${params.assetUuid}, kind=${params.kind}, variant=${params.variant}, fallback=${String(params.isOriginalFallback)}, ttl=${params.ttlSec}s`,
+  );
+
+  return {
+    url: signed.url,
+    expires_at: signed.expiresAt.toISOString(),
+    variant: params.variant,
+    size_bytes: params.sizeBytes,
+    sha256: params.sha256,
+    etag: params.etag,
+    content_type: params.contentType,
+    is_original_fallback: params.isOriginalFallback,
+  };
+}
+
 /**
  * يبني استجابة GET /{school|platform}/media/:uuid/download-url?variant=...
- * مع تطبيق جميع حراس الجاهزية والجودة وتوليد رابط R2 موقّع محلياً دون تسجيل الرابط في أي سجل.
+ * مع تطبيق حراس الجاهزية والأصل القابل للتشغيل (M4 early original fallback) وتوليد رابط R2 موقّع.
  * يدعم جميع الأنواع: VIDEO (manifest متداخل) و IMAGE/AUDIO/DOCUMENT (variants_json مسطح).
  */
 export async function generateMediaDownloadUrlResponse(params: {
@@ -431,115 +629,323 @@ export async function generateMediaDownloadUrlResponse(params: {
   }
 
   const isVideo = String(asset.kind) === 'VIDEO';
-
-  if (String(asset.processingStatus) !== 'DONE') {
-    throw new ConflictException({
-      error: 'NOT_READY',
-      processing_status: asset.processingStatus,
-      message: isVideo
-        ? 'الفيديو لا يزال قيد المعالجة أو غير جاهز للتنزيل'
-        : 'الملف لا يزال قيد المعالجة أو غير جاهز للتنزيل',
-    });
-  }
-
-  if (!asset.variantsJson || asset.variantsJson.trim() === '') {
-    throw new ConflictException({
-      error: 'NOT_READY',
-      processing_status: asset.processingStatus,
-      message: isVideo
-        ? 'بيانات نسخ الفيديو غير جاهزة بعد'
-        : 'بيانات نسخ الملف غير جاهزة بعد',
-    });
-  }
+  const ttlSec = videoConfig.r2PresignedGetTtlSeconds;
+  const trimmedReq = (requestedVariant ?? '').trim();
+  const projectedStatus = projectLegacyProcessingStatus(asset);
+  const playableOriginal = resolvePlayableOriginalR2(asset);
+  const ALLOWED_VIDEO_TIERS = new Set(['360p', '480p', '720p']);
 
   if (!isVideo) {
-    const resolved = resolveFlatR2Variant(
-      String(asset.kind),
-      asset.variantsJson,
-      requestedVariant,
+    const kindStr = String(asset.kind);
+    const policy = FLAT_VARIANT_POLICY[kindStr];
+    if (!policy) {
+      throw new BadRequestException({
+        error: 'UNSUPPORTED_KIND',
+        message: 'نوع الوسيط غير مدعوم في التنزيل عبر الرابط الموقّع',
+      });
+    }
+
+    if (asset.originalStatus === 'ORIGINAL_FAILED') {
+      throw new ConflictException({
+        error: 'NOT_READY',
+        processing_status: projectedStatus,
+        message: 'الملف لا يزال قيد المعالجة أو غير جاهز للتنزيل',
+      });
+    }
+
+    const hasVariantsJson = Boolean(
+      asset.variantsJson && asset.variantsJson.trim() !== '',
     );
-    const ttlSec = videoConfig.r2PresignedGetTtlSeconds;
-    const signed = await r2Storage.getPresignedGetUrl(
-      resolved.storageKey,
-      ttlSec,
-    );
+    const canServeFlatVariants =
+      String(asset.processingStatus) === 'DONE' ||
+      asset.variantsStatus === 'VARIANTS_READY' ||
+      asset.variantsStatus === 'NOT_REQUIRED' ||
+      (asset.variantsStatus === 'FAILED' &&
+        asset.originalStatus === 'ORIGINAL_STORED' &&
+        asset.isOriginalPlayable === true);
 
-    // ⚠️ قاعدة أمنية صارمة: لا نسجّل signed.url ولا storageKey في أي سجل أبداً
-    logger.log(
-      `🔗 [DownloadUrl] صدر رابط موقّع: actor=${actorLabel}, asset=${asset.uuid}, kind=${asset.kind}, variant=${resolved.variant}, ttl=${ttlSec}s`,
-    );
+    if (trimmedReq && !policy.allowed.includes(trimmedReq)) {
+      if (canServeFlatVariants && hasVariantsJson) {
+        resolveFlatR2Variant(kindStr, asset.variantsJson!, requestedVariant);
+      }
+      throw new BadRequestException({
+        error: 'INVALID_VARIANT',
+        available_variants: playableOriginal ? ['original'] : [],
+        message: `النسخة المطلوبة (${trimmedReq}) غير مسموحة لهذا النوع من الملفات`,
+      });
+    }
 
-    return {
-      url: signed.url,
-      expires_at: signed.expiresAt.toISOString(),
-      variant: resolved.variant,
-      size_bytes: resolved.sizeBytes,
-      sha256: resolved.sha256,
-      etag: resolved.etag,
-      content_type: resolved.contentType,
-    };
-  }
+    if (canServeFlatVariants && hasVariantsJson) {
+      try {
+        const resolved = resolveFlatR2Variant(
+          kindStr,
+          asset.variantsJson!,
+          requestedVariant,
+        );
+        if (
+          resolved.variant === 'original' &&
+          asset.originalStatus === 'ORIGINAL_STORED' &&
+          asset.isOriginalPlayable === false
+        ) {
+          throw new ConflictException({
+            error: 'NOT_READY',
+            processing_status: projectedStatus,
+            message: 'الملف لا يزال قيد المعالجة أو غير جاهز للتنزيل',
+          });
+        }
+        const isImplicitOriginalFallback =
+          resolved.variant === 'original' &&
+          trimmedReq !== 'original' &&
+          policy.defaultVariant !== 'original';
+        return signAndBuildDownloadUrlResponse({
+          r2Storage,
+          ttlSec,
+          storageKey: resolved.storageKey,
+          variant: resolved.variant,
+          sizeBytes: resolved.sizeBytes,
+          sha256: resolved.sha256,
+          etag: resolved.etag,
+          contentType: resolved.contentType,
+          isOriginalFallback: isImplicitOriginalFallback,
+          logger,
+          actorLabel,
+          assetUuid: asset.uuid,
+          kind: kindStr,
+        });
+      } catch (err) {
+        if (err instanceof BadRequestException) {
+          const canFallback =
+            playableOriginal !== null &&
+            (trimmedReq === 'original' || policy.fallbackToOriginal);
+          if (!canFallback) throw err;
+        } else if (err instanceof ConflictException) {
+          if (
+            asset.originalStatus === 'ORIGINAL_STORED' &&
+            asset.isOriginalPlayable === false
+          ) {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
+    }
 
-  const manifest = parseVariantsManifest(asset.variantsJson);
+    const canServeNonVideoOriginalFallback =
+      playableOriginal !== null &&
+      (trimmedReq === '' ||
+        trimmedReq === 'original' ||
+        (policy.fallbackToOriginal && policy.allowed.includes(trimmedReq)));
 
-  const availableVariants: string[] = [
-    ...Object.keys(manifest.variants).filter(
-      (tier) => manifest.variants[tier]?.status === 'VERIFIED',
-    ),
-    ...(manifest.thumb?.status === 'VERIFIED' ? ['thumb'] : []),
-  ];
+    if (canServeNonVideoOriginalFallback && playableOriginal) {
+      return signAndBuildDownloadUrlResponse({
+        r2Storage,
+        ttlSec,
+        storageKey: playableOriginal.storageKey,
+        variant: 'original',
+        sizeBytes: playableOriginal.sizeBytes,
+        sha256: playableOriginal.sha256,
+        etag: playableOriginal.etag,
+        contentType: playableOriginal.contentType,
+        isOriginalFallback: true,
+        logger,
+        actorLabel,
+        assetUuid: asset.uuid,
+        kind: kindStr,
+      });
+    }
 
-  const targetVariant =
-    (requestedVariant ?? '').trim() ||
-    asset.preferredVariant ||
-    manifest.preferred_variant ||
-    availableVariants[0] ||
-    '360p';
-
-  let storageKey: string;
-  let sizeBytes: number;
-  let sha256: string;
-  let etag: string | null;
-  let contentType: string;
-
-  if (targetVariant === 'thumb' && manifest.thumb?.status === 'VERIFIED') {
-    storageKey = manifest.thumb.storage_key;
-    sizeBytes = manifest.thumb.size_bytes;
-    sha256 = manifest.thumb.sha256;
-    etag = manifest.thumb.etag ?? null;
-    contentType = 'image/webp';
-  } else if (manifest.variants[targetVariant]?.status === 'VERIFIED') {
-    const rec = manifest.variants[targetVariant];
-    storageKey = rec.storage_key;
-    sizeBytes = rec.size_bytes;
-    sha256 = rec.sha256;
-    etag = rec.etag ?? null;
-    contentType = 'video/mp4';
-  } else {
-    throw new BadRequestException({
-      error: 'INVALID_VARIANT',
-      available_variants: availableVariants,
-      message: `الجودة المطلوبة (${targetVariant}) غير متوفرة لهذا الفيديو`,
+    throw new ConflictException({
+      error: 'NOT_READY',
+      processing_status: projectedStatus,
+      message: 'الملف لا يزال قيد المعالجة أو غير جاهز للتنزيل',
     });
   }
 
-  const ttlSec = videoConfig.r2PresignedGetTtlSeconds;
-  const signed = await r2Storage.getPresignedGetUrl(storageKey, ttlSec);
+  // VIDEO
+  const allowVideoFallback = videoConfig.allowVideoOriginalFallback !== false;
+  const canUseVideoOriginalFallback =
+    allowVideoFallback && playableOriginal !== null;
 
-  // ⚠️ قاعدة أمنية صارمة: لا نسجّل signed.url ولا storageKey في أي سجل أبداً
-  logger.log(
-    `🔗 [DownloadUrl] صدر رابط موقّع: actor=${actorLabel}, asset=${asset.uuid}, variant=${targetVariant}, ttl=${ttlSec}s`,
+  const canServeManifestVariants =
+    asset.originalStatus !== 'ORIGINAL_FAILED' &&
+    (String(asset.processingStatus) === 'DONE' ||
+      asset.variantsStatus === 'VARIANTS_READY' ||
+      asset.variantsStatus === 'PARTIAL_READY');
+
+  const manifest =
+    canServeManifestVariants &&
+    asset.variantsJson &&
+    asset.variantsJson.trim() !== ''
+      ? parseVariantsManifest(asset.variantsJson)
+      : null;
+
+  const verifiedTiers = manifest
+    ? Object.keys(manifest.variants).filter(
+        (tier) => manifest.variants[tier]?.status === 'VERIFIED',
+      )
+    : [];
+  const hasVerifiedThumb = Boolean(
+    manifest && manifest.thumb?.status === 'VERIFIED',
   );
 
-  return {
-    url: signed.url,
-    expires_at: signed.expiresAt.toISOString(),
-    variant: targetVariant,
-    size_bytes: sizeBytes,
-    sha256,
-    etag,
-    content_type: contentType,
-  };
+  const availableVariants: string[] = [
+    ...verifiedTiers,
+    ...(hasVerifiedThumb ? ['thumb'] : []),
+    ...(canUseVideoOriginalFallback ? ['original'] : []),
+  ];
+
+  const signVideoOriginalFallback = () =>
+    signAndBuildDownloadUrlResponse({
+      r2Storage,
+      ttlSec,
+      storageKey: playableOriginal!.storageKey,
+      variant: 'original',
+      sizeBytes: playableOriginal!.sizeBytes,
+      sha256: playableOriginal!.sha256,
+      etag: playableOriginal!.etag,
+      contentType: playableOriginal!.contentType || 'video/mp4',
+      isOriginalFallback: true,
+      logger,
+      actorLabel,
+      assetUuid: asset.uuid,
+      kind: 'VIDEO',
+    });
+
+  if (trimmedReq === 'original') {
+    if (canUseVideoOriginalFallback) {
+      return signVideoOriginalFallback();
+    }
+    if (availableVariants.length > 0) {
+      throw new BadRequestException({
+        error: 'INVALID_VARIANT',
+        available_variants: availableVariants,
+        message: 'النسخة المطلوبة (original) غير متوفرة لهذا الفيديو',
+      });
+    }
+    throw new ConflictException({
+      error: 'NOT_READY',
+      processing_status: projectedStatus,
+      message: 'الفيديو لا يزال قيد المعالجة أو غير جاهز للتنزيل',
+    });
+  }
+
+  if (trimmedReq === 'thumb') {
+    if (hasVerifiedThumb && manifest?.thumb) {
+      return signAndBuildDownloadUrlResponse({
+        r2Storage,
+        ttlSec,
+        storageKey: manifest.thumb.storage_key,
+        variant: 'thumb',
+        sizeBytes: manifest.thumb.size_bytes,
+        sha256: manifest.thumb.sha256,
+        etag: manifest.thumb.etag ?? null,
+        contentType: 'image/webp',
+        isOriginalFallback: false,
+        logger,
+        actorLabel,
+        assetUuid: asset.uuid,
+        kind: 'VIDEO',
+      });
+    }
+    if (availableVariants.length > 0) {
+      throw new BadRequestException({
+        error: 'INVALID_VARIANT',
+        available_variants: availableVariants,
+        message: 'الصورة المصغّرة (thumb) غير متوفرة لهذا الفيديو',
+      });
+    }
+    throw new ConflictException({
+      error: 'NOT_READY',
+      processing_status: projectedStatus,
+      message: 'الفيديو لا يزال قيد المعالجة أو غير جاهز للتنزيل',
+    });
+  }
+
+  if (trimmedReq !== '') {
+    if (!ALLOWED_VIDEO_TIERS.has(trimmedReq)) {
+      throw new BadRequestException({
+        error: 'INVALID_VARIANT',
+        available_variants: availableVariants,
+        message: `الجودة المطلوبة (${trimmedReq}) غير متوفرة لهذا الفيديو`,
+      });
+    }
+    const rec = manifest?.variants[trimmedReq];
+    if (canServeManifestVariants && rec?.status === 'VERIFIED') {
+      return signAndBuildDownloadUrlResponse({
+        r2Storage,
+        ttlSec,
+        storageKey: rec.storage_key,
+        variant: trimmedReq,
+        sizeBytes: rec.size_bytes,
+        sha256: rec.sha256,
+        etag: rec.etag ?? null,
+        contentType: 'video/mp4',
+        isOriginalFallback: false,
+        logger,
+        actorLabel,
+        assetUuid: asset.uuid,
+        kind: 'VIDEO',
+      });
+    }
+    if (verifiedTiers.length > 0) {
+      throw new BadRequestException({
+        error: 'INVALID_VARIANT',
+        available_variants: availableVariants,
+        message: `الجودة المطلوبة (${trimmedReq}) غير متوفرة لهذا الفيديو`,
+      });
+    }
+    if (canUseVideoOriginalFallback) {
+      return signVideoOriginalFallback();
+    }
+    throw new ConflictException({
+      error: 'NOT_READY',
+      processing_status: projectedStatus,
+      message: 'الفيديو لا يزال قيد المعالجة أو غير جاهز للتنزيل',
+    });
+  }
+
+  // الطلب الافتراضي (دون تحديد variant)
+  if (canServeManifestVariants && manifest && verifiedTiers.length > 0) {
+    const preferredFromAsset =
+      asset.preferredVariant &&
+      manifest.variants[asset.preferredVariant]?.status === 'VERIFIED'
+        ? asset.preferredVariant
+        : null;
+    const preferredFromManifest =
+      manifest.preferred_variant &&
+      manifest.variants[manifest.preferred_variant]?.status === 'VERIFIED'
+        ? manifest.preferred_variant
+        : null;
+    const targetVariant =
+      preferredFromAsset || preferredFromManifest || verifiedTiers[0];
+    const rec = manifest.variants[targetVariant];
+    return signAndBuildDownloadUrlResponse({
+      r2Storage,
+      ttlSec,
+      storageKey: rec.storage_key,
+      variant: targetVariant,
+      sizeBytes: rec.size_bytes,
+      sha256: rec.sha256,
+      etag: rec.etag ?? null,
+      contentType: 'video/mp4',
+      isOriginalFallback: false,
+      logger,
+      actorLabel,
+      assetUuid: asset.uuid,
+      kind: 'VIDEO',
+    });
+  }
+
+  if (canUseVideoOriginalFallback) {
+    return signVideoOriginalFallback();
+  }
+
+  throw new ConflictException({
+    error: 'NOT_READY',
+    processing_status: projectedStatus,
+    message: 'الفيديو لا يزال قيد المعالجة أو غير جاهز للتنزيل',
+  });
 }
 
 /**

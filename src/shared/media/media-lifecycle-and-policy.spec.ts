@@ -290,6 +290,87 @@ describe('P4-5a — MediaAccessPolicyService (S4 Read Isolation & W-061 Write Is
         });
       }
     });
+
+    it('M4: يسمح بربط فيديو/صورة ORIGINAL_STORED + isOriginalPlayable=true حتى لو variantsStatus=FAILED و processingStatus=ERROR', async () => {
+      const playableFailedVideo: AssetAccessSnapshot = {
+        ...schoolAVideoAsset,
+        processingStatus: ProcessingStatus.ERROR,
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: true,
+        variantsStatus: 'FAILED',
+      };
+
+      await expect(
+        policy.assertCanLinkAssetToLessonItem(prismaMock, playableFailedVideo, {
+          expectedKind: 'VIDEO',
+          targetOwnerType: 'SCHOOL',
+          schoolId: 10,
+        }),
+      ).resolves.toBeUndefined();
+
+      prismaMock.mediaAsset.findFirst.mockResolvedValueOnce({
+        id: 501,
+        uuid: '55555555-5555-4555-8555-555555555555',
+        kind: MediaKind.IMAGE,
+        ownerType: 'SCHOOL',
+        schoolId: 10,
+        processingStatus: ProcessingStatus.ERROR,
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: true,
+        variantsStatus: 'FAILED',
+        isDeleted: false,
+      });
+
+      await expect(
+        policy.assertCanLinkNonVideoAsset(
+          prismaMock,
+          '55555555-5555-4555-8555-555555555555',
+          {
+            targetOwnerType: 'SCHOOL',
+            schoolId: 10,
+            allowedKinds: ['IMAGE'],
+          },
+        ),
+      ).resolves.toMatchObject({ id: 501, kind: MediaKind.IMAGE });
+    });
+
+    it('M4: يرفض الربط عند ORIGINAL_FAILED أو عدم قابلية الأصل للتشغيل مع FAILED بـ 400 ASSET_PROCESSING_FAILED', async () => {
+      const failedOriginal: AssetAccessSnapshot = {
+        ...schoolAVideoAsset,
+        processingStatus: ProcessingStatus.ERROR,
+        originalStatus: 'ORIGINAL_FAILED',
+        isOriginalPlayable: false,
+        variantsStatus: 'NONE',
+      };
+
+      await expect(
+        policy.assertCanLinkAssetToLessonItem(prismaMock, failedOriginal, {
+          expectedKind: 'VIDEO',
+          targetOwnerType: 'SCHOOL',
+          schoolId: 10,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      const nonPlayableFailedVariants: AssetAccessSnapshot = {
+        ...schoolAVideoAsset,
+        processingStatus: ProcessingStatus.DONE,
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: false,
+        variantsStatus: 'FAILED',
+      };
+
+      await expect(
+        policy.assertCanLinkAssetToLessonItem(
+          prismaMock,
+          nonPlayableFailedVariants,
+          {
+            expectedKind: 'VIDEO',
+            targetOwnerType: 'SCHOOL',
+            schoolId: 10,
+          },
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
   });
 });
 

@@ -228,6 +228,144 @@ describe('B2 — PublicMediaController: شعار على R2', () => {
     expect(storage.fileExists).toHaveBeenCalledWith('logos/m.webp');
     expect(r2.getPresignedGetUrl).not.toHaveBeenCalled();
   });
+
+  it('M4: يرفض LEGACY_UNVERIFIED و ORIGINAL_FAILED بـ 404 قبل أي توقيع رابط', async () => {
+    const unverified = setup({ originalStatus: 'LEGACY_UNVERIFIED' });
+    await expect(
+      unverified.controller.download(
+        UUID,
+        undefined,
+        undefined,
+        undefined,
+        makeRes(),
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(unverified.r2.getPresignedGetUrl).not.toHaveBeenCalled();
+
+    const failed = setup({ originalStatus: 'ORIGINAL_FAILED' });
+    await expect(
+      failed.controller.download(
+        UUID,
+        undefined,
+        undefined,
+        undefined,
+        makeRes(),
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(failed.r2.getPresignedGetUrl).not.toHaveBeenCalled();
+  });
+
+  it('M4: يمنع تسريب HEIC/TIFF/SVG غير القابلة للعرض في R2 و LOCAL بـ 404 حتى مع ?variant=original', async () => {
+    const heicR2 = setup({
+      originalStatus: 'ORIGINAL_STORED',
+      isOriginalPlayable: false,
+      variantsJson: JSON.stringify({
+        original: {
+          ...variant('original'),
+          content_type: 'image/heic',
+        },
+      }),
+    });
+    await expect(
+      heicR2.controller.download(
+        UUID,
+        'original',
+        undefined,
+        undefined,
+        makeRes(),
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(heicR2.r2.getPresignedGetUrl).not.toHaveBeenCalled();
+
+    const svgLocal = setup({
+      storageProvider: 'LOCAL',
+      contentType: 'image/svg+xml',
+      variantsJson: JSON.stringify({
+        original: {
+          storage_key: 'logos/o.svg',
+          etag: '"svg"',
+          content_type: 'image/svg+xml',
+        },
+      }),
+    });
+    await expect(
+      svgLocal.controller.download(
+        UUID,
+        'original',
+        undefined,
+        undefined,
+        makeRes(),
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+    expect(svgLocal.storage.fileExists).not.toHaveBeenCalled();
+  });
+
+  it('M4: يحافظ على شعارات LEGACY_PROCESSED_ONLY ويدعم fallback للأصل القابل للعرض عند غياب variantsJson على R2', async () => {
+    const legacyOk = setup({
+      originalStatus: 'LEGACY_PROCESSED_ONLY',
+      variantsStatus: 'VARIANTS_READY',
+    });
+    const resLegacy = makeRes();
+    await legacyOk.controller.download(
+      UUID,
+      undefined,
+      undefined,
+      undefined,
+      resLegacy,
+    );
+    expect(resLegacy.statusCode).toBe(302);
+    expect(resLegacy.redirectedTo).toContain('media/logo/medium.webp');
+
+    const earlyPlayable = setup({
+      variantsJson: null,
+      originalStatus: 'ORIGINAL_STORED',
+      isOriginalPlayable: true,
+      variantsStatus: 'QUEUED',
+      originalStorageKey: 'media/logo/raw-original.png',
+      originalSha256: SHA,
+      originalSizeBytes: 12345,
+      originalContentType: 'image/png',
+    });
+    const resEarly = makeRes();
+    await earlyPlayable.controller.download(
+      UUID,
+      undefined,
+      undefined,
+      undefined,
+      resEarly,
+    );
+    expect(resEarly.statusCode).toBe(302);
+    expect(resEarly.redirectedTo).toContain('media/logo/raw-original.png');
+
+    // M4 Review Fix: UPLOADING قبل DONE -> 404، و variantsJson تالف في LOCAL -> 404 (وليس 500)
+    const uploadingLogo = setup({
+      originalStatus: 'UPLOADING',
+      processingStatus: 'PENDING',
+    });
+    await expect(
+      uploadingLogo.controller.download(
+        UUID,
+        undefined,
+        undefined,
+        undefined,
+        makeRes(),
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    const brokenLocalJson = setup({
+      storageProvider: 'LOCAL',
+      variantsJson: '{broken-json',
+    });
+    await expect(
+      brokenLocalJson.controller.download(
+        UUID,
+        undefined,
+        undefined,
+        undefined,
+        makeRes(),
+      ),
+    ).rejects.toBeInstanceOf(NotFoundException);
+  });
 });
 
 describe('B2 — PresignedUrlCache', () => {

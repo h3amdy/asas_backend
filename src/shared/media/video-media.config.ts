@@ -1073,6 +1073,14 @@ export class VideoMediaConfig implements OnModuleInit {
     return raw !== 'false' && raw !== '0' && raw !== 'no' && raw !== 'off';
   }
 
+  /** M4 (v1.8 §7.2): علم تراجع السماح بالارتداد للأصل الخام للفيديو في download-url — الافتراضي true */
+  get allowVideoOriginalFallback(): boolean {
+    const raw = (this.envRef.MEDIA_ALLOW_VIDEO_ORIGINAL_FALLBACK ?? '')
+      .trim()
+      .toLowerCase();
+    return raw !== 'false' && raw !== '0' && raw !== 'no' && raw !== 'off';
+  }
+
   /** B4: الأنواع غير الفيديو المفعّلة لـ R2 (MEDIA_R2_KINDS) */
   get mediaR2Kinds(): ReadonlySet<MediaR2RolloutKind> {
     return new Set(this.parsed.rollout.kinds);
