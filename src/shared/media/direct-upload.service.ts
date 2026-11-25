@@ -33,15 +33,22 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CompleteUploadSessionDto } from '../../school/media/dto/complete-upload-session.dto';
 import { InitUploadSessionDto } from '../../school/media/dto/init-upload-session.dto';
 import {
+  isOriginalMimePlayable,
   isSniffCompatibleWithKind,
+  isUnsupportedImageMime,
   normalizeSniffForKind,
   sniffMediaType,
 } from './media-magic-bytes';
+export { isOriginalMimePlayable };
 import { R2StorageProvider } from './r2-storage.provider';
 import { StorageOperationError } from './storage-errors';
 import { StorageService } from './storage.service';
 import { UploadValidationHelper } from './upload-validation.helper';
 import { VideoMediaConfig } from './video-media.config';
+import {
+  buildLightMediaJobSpec,
+  isLightMediaKind,
+} from './worker/light-media.util';
 
 export const VERIFY_ORIGINAL_JOB = 'VERIFY_ORIGINAL';
 export const MIN_MULTIPART_PART_BYTES = 5 * 1024 * 1024; // 5 MiB
@@ -105,27 +112,6 @@ export interface FrozenVerifiedPart {
   size_bytes: number;
 }
 
-/** صيغ الـ MIME المتوافقة مباشرة عبر Android + iOS + Web (§3.3.أ) */
-const DIRECTLY_PLAYABLE_MIMES = new Set<string>([
-  'image/jpeg',
-  'image/png',
-  'image/webp',
-  'image/gif',
-  'audio/mpeg',
-  'audio/aac',
-  'audio/mp4',
-  'audio/wav',
-  'application/pdf',
-]);
-
-export function isOriginalMimePlayable(
-  normalizedContentType: string,
-  kind: MediaKind,
-): boolean {
-  if (kind === MediaKind.VIDEO) return false;
-  return DIRECTLY_PLAYABLE_MIMES.has(normalizedContentType.toLowerCase());
-}
-
 export function normalizeEtag(etag: string | null | undefined): string {
   return (etag ?? '').trim().replace(/^"+|"+$/g, '');
 }
@@ -165,12 +151,19 @@ export class DirectUploadService {
     private readonly validation: UploadValidationHelper,
   ) {}
 
-  /** هل الطلب مؤهل ومفعّل لـ DIRECT_R2 وفق قاعدة Explicit Client Opt-In؟ */
+  /** هل الطلب مؤهل ومفعّل لـ DIRECT_R2 وفق قاعدة Explicit Client Opt-In وبوابة الطابور؟ */
   shouldUseDirectR2(
     dto: InitUploadSessionDto,
     ctx: Pick<DirectInitContext, 'ownerType' | 'schoolUuid'>,
   ): boolean {
     if (dto.uploadModePreference !== 'DIRECT_R2') {
+      return false;
+    }
+    // M3-AB-1 (P0-2 & D5): إذا تعطل طابور المعالجة لـ IMAGE/AUDIO، يرتد الطلب حتمياً لـ VPS_CHUNKED المحصَّن
+    if (
+      (dto.kind === MediaKind.IMAGE || dto.kind === MediaKind.AUDIO) &&
+      !this.config.isQueuedProcessingEnabled(dto.kind)
+    ) {
       return false;
     }
     return this.config.isDirectUploadAllowed({
@@ -200,7 +193,11 @@ export class DirectUploadService {
     }
 
     this.validation.validateFileSize(dto.totalSizeBytes, dto.kind);
-    this.validation.validateContentType(dto.contentType, dto.kind, ctx.ownerType);
+    this.validation.validateContentType(
+      dto.contentType,
+      dto.kind,
+      ctx.ownerType,
+    );
 
     // منع التكرار بـ clientRequestUuid
     if (dto.clientRequestUuid) {
@@ -327,7 +324,10 @@ export class DirectUploadService {
     // MULTIPART: إنشاء UploadId في R2 خارج أي معاملة ثم حفظه في صف الجلسة
     let uploadId: string;
     try {
-      const mp = await this.r2.createMultipartUpload(r2TempKey, dto.contentType);
+      const mp = await this.r2.createMultipartUpload(
+        r2TempKey,
+        dto.contentType,
+      );
       uploadId = mp.uploadId;
     } catch (err) {
       await this.prisma.mediaUploadSession.update({
@@ -715,8 +715,8 @@ export class DirectUploadService {
     }
 
     // 2. خارج معاملة DB تماماً: تنفيذ خطوات R2
-    let currentToken = decision.token;
-    let currentLease = decision.leaseUntil;
+    const currentToken = decision.token;
+    const currentLease = decision.leaseUntil;
     const snap = decision.sessionSnapshot;
     const expectedSha256 = decision.expectedSha256;
 
@@ -802,11 +802,7 @@ export class DirectUploadService {
       await options?.onPhaseCommitted?.('PARTS_VERIFIED');
 
       // ضمان مهلة القفل قبل الإرسال: leaseUntil > NOW() + r2RequestTimeoutSec
-      currentLease = await this.ensureLeaseHeadroom(
-        snap.id,
-        currentToken,
-        currentLease,
-      );
+      await this.ensureLeaseHeadroom(snap.id, currentToken, currentLease);
 
       // (ج) تثبيت COMPLETE_REQUESTED + complete_request_started_at + complete_attempt_count قبل إرسال CompleteMultipartUpload
       const attemptNow = new Date();
@@ -950,10 +946,7 @@ export class DirectUploadService {
     // التمييز الصريح بانتماء المجموعة: PRE_SEND_PHASES vs COMPLETE_REQUESTED
     if (!phase || PRE_SEND_PHASES.has(phase)) {
       // الصف 1: لم يُرسل طلب الإكمال بعد (PRE_SEND_PHASES)
-      if (
-        snap.uploadTransport === 'DIRECT_R2_MULTIPART' &&
-        snap.r2UploadId
-      ) {
+      if (snap.uploadTransport === 'DIRECT_R2_MULTIPART' && snap.r2UploadId) {
         const listed = await this.r2.listAllParts(
           snap.r2TempKey,
           snap.r2UploadId,
@@ -997,7 +990,10 @@ export class DirectUploadService {
       snap.r2UploadId &&
       phase === 'COMPLETE_REQUESTED'
     ) {
-      const listed = await this.r2.listAllParts(snap.r2TempKey, snap.r2UploadId);
+      const listed = await this.r2.listAllParts(
+        snap.r2TempKey,
+        snap.r2UploadId,
+      );
 
       // الصف 2 (D2 + E1): HeadObject = 404 وَ ListParts = FOUND
       if (listed.kind === 'FOUND') {
@@ -1123,7 +1119,9 @@ export class DirectUploadService {
           elapsedSec: Math.floor(elapsedSec),
         }),
       );
-      throw new ConflictException(this.buildReconciliationConflictPayload(snap));
+      throw new ConflictException(
+        this.buildReconciliationConflictPayload(snap),
+      );
     }
 
     await this.updateRecoveryProbeResult(
@@ -1187,7 +1185,11 @@ export class DirectUploadService {
         status: session.status,
       });
     }
-    if (!session.r2TempKey || !session.totalSizeBytes || !session.expectedSha256) {
+    if (
+      !session.r2TempKey ||
+      !session.totalSizeBytes ||
+      !session.expectedSha256
+    ) {
       throw new ConflictException('SESSION_MISSING_R2_METADATA');
     }
 
@@ -1263,6 +1265,14 @@ export class DirectUploadService {
         4096,
       );
       const sniff = sniffMediaType(headBytes);
+      if (sniff && isUnsupportedImageMime(sniff.contentType)) {
+        throw new UnprocessableEntityException({
+          error: 'UNSUPPORTED_IMAGE_FORMAT',
+          detected: sniff.contentType,
+          message:
+            'صيغة HEIC/HEIF غير مدعومة حالياً؛ يرجى تحويل الصورة إلى JPEG أو PNG أو WebP',
+        });
+      }
       if (!isSniffCompatibleWithKind(sniff, session.kind)) {
         throw new UnprocessableEntityException({
           error: 'UNSUPPORTED_MEDIA_CONTENT',
@@ -1291,6 +1301,7 @@ export class DirectUploadService {
             data: {
               originalStatus: 'ORIGINAL_FAILED',
               isOriginalPlayable: false,
+              variantsJson: null,
               processingStatus: ProcessingStatus.ERROR,
             },
           });
@@ -1313,24 +1324,26 @@ export class DirectUploadService {
         };
       }
 
+      const isVideoReconcile = session.kind === MediaKind.VIDEO;
+      const isLightReconcile = isLightMediaKind(session.kind);
       const playable = isOriginalMimePlayable(
         normalized.contentType,
         session.kind,
       );
-      const variantsJsonPayload = playable
-        ? JSON.stringify({
-            original: {
-              status: 'VERIFIED',
-              storage_key: session.r2TempKey,
-              size_bytes: expectedSize,
-              sha256: streamRes.sha256Hex,
-              etag: head.info.etag,
-              content_type: normalized.contentType,
-            },
-          })
-        : null;
+      const variantsJsonPayload =
+        !isVideoReconcile && !isLightReconcile && playable
+          ? JSON.stringify({
+              original: {
+                status: 'VERIFIED',
+                storage_key: session.r2TempKey,
+                size_bytes: expectedSize,
+                sha256: streamRes.sha256Hex,
+                etag: head.info.etag,
+                content_type: normalized.contentType,
+              },
+            })
+          : null;
 
-      const isVideoReconcile = session.kind === MediaKind.VIDEO;
       await this.prisma.$transaction(async (tx) => {
         await tx.mediaUploadSession.update({
           where: { id: session.id },
@@ -1343,9 +1356,12 @@ export class DirectUploadService {
             reconciledAt: now,
             lastRecoveryProbeAt: now,
             lastRecoveryResult: 'ADOPTED_AFTER_RECONCILE',
+            ...(isLightReconcile
+              ? { processingStatus: ProcessingStatus.PROCESSING }
+              : {}),
           },
         });
-        await tx.mediaAsset.update({
+        const updatedAsset = await tx.mediaAsset.update({
           where: { id: session.mediaAssetId },
           data: {
             storageProvider: 'R2',
@@ -1355,18 +1371,30 @@ export class DirectUploadService {
             originalSizeBytes: BigInt(expectedSize),
             originalContentType: normalized.contentType,
             originalStatus: 'ORIGINAL_STORED',
-            isOriginalPlayable: playable,
-            variantsStatus: isVideoReconcile ? 'PENDING' : 'NOT_REQUIRED',
+            isOriginalPlayable:
+              isVideoReconcile || isLightReconcile ? false : playable,
+            variantsStatus: isVideoReconcile
+              ? 'PENDING'
+              : isLightReconcile
+                ? 'QUEUED'
+                : 'NOT_REQUIRED',
             processingStatus: isVideoReconcile
               ? ProcessingStatus.PENDING
-              : playable
-                ? ProcessingStatus.DONE
-                : ProcessingStatus.PROCESSING,
+              : isLightReconcile
+                ? ProcessingStatus.PROCESSING
+                : playable
+                  ? ProcessingStatus.DONE
+                  : ProcessingStatus.PROCESSING,
             sha256: streamRes.sha256Hex,
             etag: head.info.etag,
-            ...(variantsJsonPayload ? { variantsJson: variantsJsonPayload } : {}),
+            ...(isLightReconcile
+              ? { variantsJson: null }
+              : variantsJsonPayload
+                ? { variantsJson: variantsJsonPayload }
+                : {}),
             rowVersion: { increment: 1 },
           },
+          select: { processingProfileVersion: true },
         });
         if (isVideoReconcile) {
           await tx.mediaProcessingJob.upsert({
@@ -1386,6 +1414,36 @@ export class DirectUploadService {
                 originalStorageKey: session.r2TempKey!,
                 contentType: normalized.contentType,
               }),
+            },
+            update: {},
+          });
+        } else if (isLightReconcile) {
+          const ownerPrefix =
+            session.r2TempKey!.split('/')[0] ||
+            (session.ownerType === 'PLATFORM' ? 'platform' : 'unknown-school');
+          const spec = buildLightMediaJobSpec({
+            kind: session.kind,
+            assetId: session.mediaAssetId,
+            assetUuid: session.mediaAsset.uuid,
+            ownerPrefix,
+            sourceProvider: 'R2',
+            originalStorageKey: session.r2TempKey!,
+            originalContentType: normalized.contentType,
+            originalSha256: streamRes.sha256Hex,
+            originalSizeBytes: expectedSize,
+            profileVersion: updatedAsset?.processingProfileVersion ?? 1,
+          });
+          await tx.mediaProcessingJob.upsert({
+            where: { idempotencyKey: spec.idempotencyKey },
+            create: {
+              mediaAssetId: session.mediaAssetId,
+              jobType: spec.jobType,
+              status: 'PENDING',
+              priority: spec.priority,
+              workerType: spec.workerType,
+              profileVersion: spec.profileVersion,
+              idempotencyKey: spec.idempotencyKey,
+              payloadJson: spec.payloadJson,
             },
             update: {},
           });
@@ -1560,7 +1618,9 @@ export class DirectUploadService {
   }
 
   /** استرداد دوري للجلسات العالقة في COMPLETING بعد انتهاء completing_lease_until */
-  async recoverStaleCompletingSessions(now: Date = new Date()): Promise<number> {
+  async recoverStaleCompletingSessions(
+    now: Date = new Date(),
+  ): Promise<number> {
     const d = this.config.directUpload;
     const stale = await this.prisma.mediaUploadSession.findMany({
       where: {
@@ -1794,6 +1854,22 @@ export class DirectUploadService {
     // قراءة أول 4 KiB لفحص Magic Bytes
     const headBytes = await this.r2.readObjectHeadBytes(key, 4096);
     const sniff = sniffMediaType(headBytes);
+    // بوابة HEIC #2 (DIRECT_R2 /complete): رفض فوري إذا زُوّر Content-Type لملف HEIC/HEIF
+    if (sniff && isUnsupportedImageMime(sniff.contentType)) {
+      await this.failIntegrityAndCleanup({
+        snap,
+        token,
+        reason: 'UNSUPPORTED_IMAGE_FORMAT_HEIC',
+        errorCode: 'UNSUPPORTED_IMAGE_FORMAT',
+        now,
+      });
+      throw new UnprocessableEntityException({
+        error: 'UNSUPPORTED_IMAGE_FORMAT',
+        detected: sniff.contentType,
+        message:
+          'صيغة HEIC/HEIF غير مدعومة حالياً؛ يرجى تحويل الصورة إلى JPEG أو PNG أو WebP',
+      });
+    }
     if (!isSniffCompatibleWithKind(sniff, snap.kind)) {
       await this.failIntegrityAndCleanup({
         snap,
@@ -1922,18 +1998,20 @@ export class DirectUploadService {
 
     // معاملة DB قصيرة #2 مسيّجة بـ CAS + completing_token
     assertAllowedPhaseTransition(currentPhase, 'OBJECT_VERIFIED');
-    const variantsJsonPayload = playable
-      ? JSON.stringify({
-          original: {
-            status: 'VERIFIED',
-            storage_key: key,
-            size_bytes: expectedSize,
-            sha256: verifiedShaHex,
-            etag: head.info.etag,
-            content_type: normalized.contentType,
-          },
-        })
-      : null;
+    const isLightMedia = isLightMediaKind(snap.kind);
+    const variantsJsonPayload =
+      !isLightMedia && playable
+        ? JSON.stringify({
+            original: {
+              status: 'VERIFIED',
+              storage_key: key,
+              size_bytes: expectedSize,
+              sha256: verifiedShaHex,
+              etag: head.info.etag,
+              content_type: normalized.contentType,
+            },
+          })
+        : null;
 
     await this.prisma.$transaction(async (tx) => {
       const res = await tx.mediaUploadSession.updateMany({
@@ -1947,13 +2025,16 @@ export class DirectUploadService {
           status: MediaUploadStatus.COMPLETED,
           completionPhase: 'OBJECT_VERIFIED',
           completedAt: now,
+          ...(isLightMedia
+            ? { processingStatus: ProcessingStatus.PROCESSING }
+            : {}),
         },
       });
       if (res.count !== 1) {
         throw new ConflictException('CONCURRENT_SESSION_STATE_CHANGED');
       }
 
-      await tx.mediaAsset.update({
+      const updatedAsset = await tx.mediaAsset.update({
         where: { id: snap.assetId },
         data: {
           storageProvider: 'R2',
@@ -1963,26 +2044,69 @@ export class DirectUploadService {
           originalSizeBytes: BigInt(expectedSize),
           originalContentType: normalized.contentType,
           originalStatus: 'ORIGINAL_STORED',
-          isOriginalPlayable: playable,
-          variantsStatus: 'NOT_REQUIRED',
-          processingStatus: playable
-            ? ProcessingStatus.DONE
-            : ProcessingStatus.PROCESSING,
+          isOriginalPlayable: isLightMedia ? false : playable,
+          variantsStatus: isLightMedia ? 'QUEUED' : 'NOT_REQUIRED',
+          processingStatus: isLightMedia
+            ? ProcessingStatus.PROCESSING
+            : playable
+              ? ProcessingStatus.DONE
+              : ProcessingStatus.PROCESSING,
           sha256: verifiedShaHex,
           etag: head.info.etag,
-          ...(variantsJsonPayload ? { variantsJson: variantsJsonPayload } : {}),
+          ...(isLightMedia
+            ? { variantsJson: null }
+            : variantsJsonPayload
+              ? { variantsJson: variantsJsonPayload }
+              : {}),
           rowVersion: { increment: 1 },
         },
+        select: { processingProfileVersion: true },
       });
+
+      if (isLightMedia) {
+        const ownerPrefix =
+          key.split('/')[0] ||
+          (snap.ownerType === 'PLATFORM' ? 'platform' : 'unknown-school');
+        const spec = buildLightMediaJobSpec({
+          kind: snap.kind,
+          assetId: snap.assetId,
+          assetUuid: snap.assetUuid,
+          ownerPrefix,
+          sourceProvider: 'R2',
+          originalStorageKey: key,
+          originalContentType: normalized.contentType,
+          originalSha256: verifiedShaHex,
+          originalSizeBytes: expectedSize,
+          profileVersion: updatedAsset?.processingProfileVersion ?? 1,
+        });
+        await tx.mediaProcessingJob.upsert({
+          where: { idempotencyKey: spec.idempotencyKey },
+          create: {
+            mediaAssetId: snap.assetId,
+            jobType: spec.jobType,
+            status: 'PENDING',
+            priority: spec.priority,
+            workerType: spec.workerType,
+            profileVersion: spec.profileVersion,
+            idempotencyKey: spec.idempotencyKey,
+            payloadJson: spec.payloadJson,
+          },
+          update: {},
+        });
+      }
     });
 
     return {
       asset_uuid: snap.assetUuid,
       media_asset_uuid: snap.assetUuid,
       original_status: 'ORIGINAL_STORED',
-      original_playable: playable,
-      variants_status: 'NOT_REQUIRED',
-      processing_status: playable ? 'DONE' : 'PROCESSING',
+      original_playable: isLightMedia ? false : playable,
+      variants_status: isLightMedia ? 'QUEUED' : 'NOT_REQUIRED',
+      processing_status: isLightMedia
+        ? 'PROCESSING'
+        : playable
+          ? 'DONE'
+          : 'PROCESSING',
       status_url: this.buildStatusUrl(snap.ownerType, snap.assetUuid),
       already_completed: false,
     };
@@ -2003,7 +2127,9 @@ export class DirectUploadService {
         `COMPLETE_${code}`,
         attemptNow,
       );
-      throw new ConflictException(this.buildReconciliationConflictPayload(snap));
+      throw new ConflictException(
+        this.buildReconciliationConflictPayload(snap),
+      );
     }
 
     // حتى مع Timeout / NoSuchUpload / 5xx: نفحص HeadObject أولاً
@@ -2156,6 +2282,7 @@ export class DirectUploadService {
           data: {
             originalStatus: 'ORIGINAL_FAILED',
             isOriginalPlayable: false,
+            variantsJson: null,
             processingStatus: ProcessingStatus.ERROR,
           },
         });
@@ -2234,6 +2361,7 @@ export class DirectUploadService {
           data: {
             originalStatus: 'ORIGINAL_FAILED',
             isOriginalPlayable: false,
+            variantsJson: null,
             processingStatus: ProcessingStatus.ERROR,
           },
         });
@@ -2275,6 +2403,7 @@ export class DirectUploadService {
           data: {
             originalStatus: 'ORIGINAL_FAILED',
             isOriginalPlayable: false,
+            variantsJson: null,
             processingStatus: ProcessingStatus.ERROR,
           },
         });
@@ -2534,7 +2663,9 @@ export class DirectUploadService {
       ownerType: row.owner_type,
       kind: row.kind,
       contentType: row.content_type,
-      totalSizeBytes: row.total_size_bytes ? Number(row.total_size_bytes) : null,
+      totalSizeBytes: row.total_size_bytes
+        ? Number(row.total_size_bytes)
+        : null,
       chunkSizeBytes: row.chunk_size_bytes,
       status: row.status,
       uploadTransport: row.upload_transport,

@@ -19,10 +19,13 @@ import { MoveSourceProcessor } from './worker/move-source.processor';
 import { MediaWorkerService } from './worker/media-worker.service';
 import { DeleteObjectsProcessor } from './worker/delete-objects.processor';
 import { VerifyOriginalProcessor } from './worker/verify-original.processor';
+import { ProcessImageProcessor } from './worker/process-image.processor';
+import { ProcessAudioProcessor } from './worker/process-audio.processor';
 import { MediaR2MigrationService } from './media-r2-migration.service';
 import { B5BackupProtectionService } from './b5-backup-protection.service';
 import { DirectUploadService } from './direct-upload.service';
 import { MediaBackfillService } from './media-backfill.service';
+import { MediaFromUrlImportService } from './media-from-url-import.service';
 import { ResourceGuardService } from './worker/resource-guard.service';
 import { TranscodeSlotLockService } from './worker/transcode-slot-lock.service';
 
@@ -64,11 +67,14 @@ import { TranscodeSlotLockService } from './worker/transcode-slot-lock.service';
     MoveSourceProcessor,
     DeleteObjectsProcessor,
     VerifyOriginalProcessor,
+    ProcessImageProcessor,
+    ProcessAudioProcessor,
     MediaWorkerService,
     MediaR2MigrationService,
     B5BackupProtectionService,
     DirectUploadService,
     MediaBackfillService,
+    MediaFromUrlImportService,
     ResourceGuardService,
     TranscodeSlotLockService,
   ],
@@ -90,11 +96,14 @@ import { TranscodeSlotLockService } from './worker/transcode-slot-lock.service';
     MoveSourceProcessor,
     DeleteObjectsProcessor,
     VerifyOriginalProcessor,
+    ProcessImageProcessor,
+    ProcessAudioProcessor,
     MediaWorkerService,
     MediaR2MigrationService,
     B5BackupProtectionService,
     DirectUploadService,
     MediaBackfillService,
+    MediaFromUrlImportService,
     ResourceGuardService,
     TranscodeSlotLockService,
   ],

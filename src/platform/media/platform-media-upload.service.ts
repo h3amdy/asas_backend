@@ -35,14 +35,21 @@ import { DirectUploadService } from '../../shared/media/direct-upload.service';
 import { MediaAccessPolicyService } from '../../shared/media/media-access-policy.service';
 import { computeFileDigest } from '../../shared/media/file-digest.util';
 import {
-  MediaProcessingService,
-  PLATFORM_OWNER_ID,
-} from '../../shared/media/media-processing.service';
+  isOriginalMimePlayable,
+  isUnsupportedImageMime,
+} from '../../shared/media/media-magic-bytes';
+import { MediaProcessingService } from '../../shared/media/media-processing.service';
 import { R2StorageProvider } from '../../shared/media/r2-storage.provider';
 import { StorageService } from '../../shared/media/storage.service';
 import { UploadValidationHelper } from '../../shared/media/upload-validation.helper';
 import { VideoMediaConfig } from '../../shared/media/video-media.config';
 import { VideoUploadService } from '../../shared/media/video-upload.service';
+import {
+  commitVpsChunkedLightMediaInTx,
+  compensateVpsChunkedR2OnTxFailure,
+  isLightMediaKind,
+  prepareVpsChunkedLightMediaForComplete,
+} from '../../shared/media/worker/light-media.util';
 
 const DEFAULT_CHUNK_SIZE = 1048576; // 1MB
 const SESSION_EXPIRY_HOURS = 24;
@@ -320,6 +327,8 @@ export class PlatformMediaUploadService {
             response: { media_asset_uuid: string; processing_status: string };
           }
         | { kind: 'invalid_content'; detected: string | null }
+        | { kind: 'unsupported_heic'; detected: string }
+        | { kind: 'unsupported_queue_disabled'; detected: string }
         | {
             kind: 'completed';
             originalStorageKey: string;
@@ -328,7 +337,24 @@ export class PlatformMediaUploadService {
             assetUuid: string;
             kindValue: MediaKind;
             contentType: string;
+            queuedInTx: boolean;
           };
+
+      const preUploadedLightMedia =
+        await prepareVpsChunkedLightMediaForComplete({
+          session: {
+            ...initialSnapshot,
+            contentType: session.contentType,
+            assetUuid: session.mediaAsset.uuid,
+          },
+          ownerType: 'PLATFORM',
+          ownerPrefix: 'platform',
+          config: this.config,
+          storage: this.storage,
+          validation: this.validation,
+          r2Storage: this.r2Storage,
+          logger: this.logger,
+        });
 
       let movedToFinalKey: string | null = null;
 
@@ -410,6 +436,7 @@ export class PlatformMediaUploadService {
         }
 
         // SEC-MEDIA-04 + SEC-MED-04: التحقق من المحتوى الحقيقي تحت القفل بدون تعامل متداخل
+        let effectiveContentType = session.contentType;
         if (typeof this.validation.sniffUploadedContentForKind === 'function') {
           const sniff = await this.validation.sniffUploadedContentForKind(
             this.storage,
@@ -425,9 +452,19 @@ export class PlatformMediaUploadService {
             });
             await tx.mediaAsset.update({
               where: { id: locked.mediaAssetId },
-              data: { processingStatus: ProcessingStatus.ERROR },
+              data: {
+                isOriginalPlayable: false,
+                variantsJson: null,
+                processingStatus: ProcessingStatus.ERROR,
+              },
             });
+            if (sniff.detected && isUnsupportedImageMime(sniff.detected)) {
+              return { kind: 'unsupported_heic', detected: sniff.detected };
+            }
             return { kind: 'invalid_content', detected: sniff.detected };
+          }
+          if (sniff.contentType) {
+            effectiveContentType = sniff.contentType;
           }
         } else {
           await this.validation.assertUploadedContentMatchesKind(
@@ -442,12 +479,54 @@ export class PlatformMediaUploadService {
           );
         }
 
+        const queueEnabled = Boolean(
+          typeof this.config?.isQueuedProcessingEnabled === 'function' &&
+            this.config.isQueuedProcessingEnabled(locked.kind),
+        );
+        if (
+          !queueEnabled &&
+          locked.kind === MediaKind.AUDIO &&
+          !isOriginalMimePlayable(effectiveContentType, MediaKind.AUDIO)
+        ) {
+          await tx.mediaUploadSession.update({
+            where: { id: locked.id },
+            data: {
+              status: MediaUploadStatus.FAILED,
+              processingStatus: ProcessingStatus.ERROR,
+            },
+          });
+          await tx.mediaAsset.update({
+            where: { id: locked.mediaAssetId },
+            data: {
+              isOriginalPlayable: false,
+              variantsJson: null,
+              processingStatus: ProcessingStatus.ERROR,
+            },
+          });
+          return {
+            kind: 'unsupported_queue_disabled',
+            detected: effectiveContentType,
+          };
+        }
+
         if (locked.expiresAt < new Date()) {
           throw new GoneException('SESSION_EXPIRED');
         }
 
-        await this.storage.moveToFinal(locked.uuid, originalStorageKey);
-        movedToFinalKey = originalStorageKey;
+        const useAtomicLightQueue = Boolean(
+          queueEnabled &&
+            isLightMediaKind(locked.kind) &&
+            preUploadedLightMedia &&
+            preUploadedLightMedia.originalStorageKey === originalStorageKey,
+        );
+
+        if (
+          !useAtomicLightQueue ||
+          preUploadedLightMedia!.storageProvider !== 'R2'
+        ) {
+          await this.storage.moveToFinal(locked.uuid, originalStorageKey);
+          movedToFinalKey = originalStorageKey;
+        }
 
         try {
           const completedAt = new Date();
@@ -456,7 +535,10 @@ export class PlatformMediaUploadService {
               where: {
                 id: locked.id,
                 status: {
-                  in: [MediaUploadStatus.INITIATED, MediaUploadStatus.UPLOADING],
+                  in: [
+                    MediaUploadStatus.INITIATED,
+                    MediaUploadStatus.UPLOADING,
+                  ],
                 },
               },
               data: {
@@ -479,16 +561,38 @@ export class PlatformMediaUploadService {
             });
           }
 
-          await tx.mediaAsset.update({
-            where: { id: locked.mediaAssetId },
-            data: {
-              storageKey: originalStorageKey,
-              updatedAt: completedAt,
-            },
-          });
+          if (useAtomicLightQueue) {
+            await commitVpsChunkedLightMediaInTx({
+              tx,
+              assetId: locked.mediaAssetId,
+              assetUuid: session.mediaAsset.uuid,
+              ownerPrefix: 'platform',
+              storageProvider: preUploadedLightMedia!.storageProvider,
+              uploadedEtag: preUploadedLightMedia!.uploadedEtag,
+              originalStorageKey,
+              kind: locked.kind,
+              contentType: effectiveContentType,
+              digest: preUploadedLightMedia!.digest,
+              completedAt,
+            });
+          } else {
+            await tx.mediaAsset.update({
+              where: { id: locked.mediaAssetId },
+              data: {
+                storageKey: originalStorageKey,
+                updatedAt: completedAt,
+              },
+            });
+          }
         } catch (dbErr) {
-          if (typeof this.storage.restoreFromFinal === 'function') {
-            await this.storage.restoreFromFinal(locked.uuid, originalStorageKey);
+          if (
+            movedToFinalKey &&
+            typeof this.storage.restoreFromFinal === 'function'
+          ) {
+            await this.storage.restoreFromFinal(
+              locked.uuid,
+              originalStorageKey,
+            );
           }
           movedToFinalKey = null;
           throw dbErr;
@@ -501,7 +605,8 @@ export class PlatformMediaUploadService {
           assetId: locked.mediaAssetId,
           assetUuid: session.mediaAsset.uuid,
           kindValue: locked.kind,
-          contentType: session.contentType,
+          contentType: effectiveContentType,
+          queuedInTx: useAtomicLightQueue,
         };
       };
 
@@ -533,10 +638,59 @@ export class PlatformMediaUploadService {
             await this.storage.restoreFromFinal(session.uuid, movedToFinalKey);
           }
         }
+        if (preUploadedLightMedia?.storageProvider === 'R2' && this.r2Storage) {
+          await compensateVpsChunkedR2OnTxFailure({
+            prisma: this.prisma,
+            r2Storage: this.r2Storage,
+            originalStorageKey: preUploadedLightMedia.originalStorageKey,
+            sessionId: session.id,
+            assetId: session.mediaAssetId,
+          });
+        }
         throw err;
       }
 
+      if (outcome.kind === 'unsupported_heic') {
+        if (preUploadedLightMedia?.storageProvider === 'R2' && this.r2Storage) {
+          await compensateVpsChunkedR2OnTxFailure({
+            prisma: this.prisma,
+            r2Storage: this.r2Storage,
+            originalStorageKey: preUploadedLightMedia.originalStorageKey,
+            sessionId: session.id,
+            assetId: session.mediaAssetId,
+          });
+        }
+        await this.storage.deleteTempFile(session.uuid).catch(() => undefined);
+        throw new UnprocessableEntityException({
+          error: 'UNSUPPORTED_IMAGE_FORMAT',
+          kind: session.kind,
+          detected: outcome.detected,
+          message:
+            'صيغة HEIC/HEIF غير مدعومة حالياً؛ يرجى تحويل الصورة إلى JPEG أو PNG أو WebP',
+        });
+      }
+
+      if (outcome.kind === 'unsupported_queue_disabled') {
+        await this.storage.deleteTempFile(session.uuid).catch(() => undefined);
+        throw new UnprocessableEntityException({
+          error: 'UNSUPPORTED_MEDIA_FORMAT_QUEUE_DISABLED',
+          kind: session.kind,
+          detected: outcome.detected,
+          message:
+            'صيغة الصوت غير مدعومة حالياً عند تعطيل طابور المعالجة؛ يرجى استخدام MP3 أو AAC أو M4A أو WAV',
+        });
+      }
+
       if (outcome.kind === 'invalid_content') {
+        if (preUploadedLightMedia?.storageProvider === 'R2' && this.r2Storage) {
+          await compensateVpsChunkedR2OnTxFailure({
+            prisma: this.prisma,
+            r2Storage: this.r2Storage,
+            originalStorageKey: preUploadedLightMedia.originalStorageKey,
+            sessionId: session.id,
+            assetId: session.mediaAssetId,
+          });
+        }
         await this.storage.deleteTempFile(session.uuid).catch(() => undefined);
         throw new UnprocessableEntityException({
           error: 'UNSUPPORTED_MEDIA_CONTENT',
@@ -550,6 +704,18 @@ export class PlatformMediaUploadService {
         return outcome.response;
       }
 
+      if (outcome.queuedInTx) {
+        if (preUploadedLightMedia?.storageProvider === 'R2') {
+          await this.storage
+            .deleteTempFile(session.uuid)
+            .catch(() => undefined);
+        }
+        return {
+          media_asset_uuid: outcome.assetUuid,
+          processing_status: 'PROCESSING',
+        };
+      }
+
       const originalStorageKey = outcome.originalStorageKey;
 
       // DOCUMENT (PDF) — لا يحتاج processing، يكتمل فوراً
@@ -560,7 +726,17 @@ export class PlatformMediaUploadService {
         const etag = `"${digest.sha256Hex.substring(0, 32)}"`;
 
         // بناء variants ككائن أولاً لإمكانية إثرائه بحالة التحقق بعد R2
-        const variantData: Record<string, any> = {
+        const variantData: {
+          original: {
+            storage_key: string;
+            etag: string;
+            size_bytes: number;
+            sha256: string;
+            content_type: string;
+            status?: string;
+            verified_at?: string;
+          };
+        } = {
           original: {
             storage_key: originalStorageKey,
             etag: etag,
@@ -641,7 +817,7 @@ export class PlatformMediaUploadService {
         };
       }
 
-      // Trigger processing pipeline (async) — IMAGE/AUDIO فقط
+      // المسار الاحتياطي المحصَّن عند تعطيل طابور المعالجة الخفيفة — IMAGE/AUDIO فقط
       this.processing
         .processAsset(
           outcome.assetId,

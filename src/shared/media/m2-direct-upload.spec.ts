@@ -90,6 +90,7 @@ describe('M2 DirectUpload — Config, DTOs, ListParts, E1 & Cleanup Guards', () 
           MEDIA_DIRECT_UPLOAD_KINDS: 'IMAGE,AUDIO,DOCUMENT',
           MEDIA_DIRECT_UPLOAD_OWNERS: 'PLATFORM,SCHOOL',
           MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS: 'school-allowed',
+          MEDIA_QUEUE_KINDS: 'IMAGE,AUDIO',
           R2_ACCOUNT_ID: '0123456789abcdef0123456789abcdef',
           R2_ACCESS_KEY_ID: 'test-access-key',
           R2_SECRET_ACCESS_KEY: 'test-secret-key',

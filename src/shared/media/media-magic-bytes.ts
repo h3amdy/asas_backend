@@ -161,6 +161,69 @@ export function isSniffCompatibleWithKind(
   return false;
 }
 
+/** صيغ الصور غير المدعومة مؤقتاً في مرحلة التنفيذ الحالية (D1=B) */
+export const UNSUPPORTED_IMAGE_MIME_TYPES = new Set<string>([
+  'image/heic',
+  'image/heif',
+  'image/heic-sequence',
+  'image/heif-sequence',
+]);
+
+export function isUnsupportedImageMime(
+  contentType: string | null | undefined,
+): boolean {
+  if (!contentType) return false;
+  return UNSUPPORTED_IMAGE_MIME_TYPES.has(contentType.trim().toLowerCase());
+}
+
+/** صيغ الـ MIME المتوافقة مباشرة عبر Android + iOS + Web (§3.3.أ) */
+export const DIRECTLY_PLAYABLE_MEDIA_MIMES = new Set<string>([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'audio/mpeg',
+  'audio/aac',
+  'audio/mp4',
+  'audio/wav',
+  'application/pdf',
+]);
+
+export function isOriginalMimePlayable(
+  normalizedContentType: string,
+  kind: string,
+): boolean {
+  if (String(kind).toUpperCase() === 'VIDEO') return false;
+  return DIRECTLY_PLAYABLE_MEDIA_MIMES.has(
+    normalizedContentType.trim().toLowerCase(),
+  );
+}
+
+/**
+ * M3-AB: يتحقق من تطابق الـ MIME/الحاوية مع الترميز الفعلي المستخرج من ffprobe
+ * لضمان عدم تمرير حاوية M4A/MP4 تحمل بداخلها opus/flac/alac/ac3 كصوت متوافق مباشرة.
+ */
+export function isProbedAudioPlayable(
+  normalizedMime: string,
+  probedAudioCodec: string,
+): boolean {
+  const mime = normalizedMime.trim().toLowerCase().split(';')[0];
+  const codec = probedAudioCodec.trim().toLowerCase();
+  switch (mime) {
+    case 'audio/mpeg':
+      return codec === 'mp3' || codec === 'mp3float';
+    case 'audio/aac':
+      return codec === 'aac';
+    case 'audio/mp4':
+      return codec === 'aac';
+    case 'audio/wav':
+    case 'audio/x-wav':
+      return codec.startsWith('pcm_');
+    default:
+      return false;
+  }
+}
+
 /**
  * يُرجع نوع المحتوى والامتداد المناسبين للتخزين بحسب النوع المطلوب.
  * صوت داخل حاوية فيديو (mp4/webm) يُخزَّن كصوت.

@@ -14,7 +14,9 @@ import { Injectable, Logger } from '@nestjs/common';
 import { MediaKind, ProcessingStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import {
+  isOriginalMimePlayable,
   isSniffCompatibleWithKind,
+  isUnsupportedImageMime,
   normalizeSniffForKind,
   sniffMediaType,
 } from '../media-magic-bytes';
@@ -25,10 +27,8 @@ import {
   MediaJobQueueService,
 } from '../queue/media-job-queue.service';
 import { R2StorageProvider } from '../r2-storage.provider';
-import {
-  isOriginalMimePlayable,
-  VERIFY_ORIGINAL_JOB,
-} from '../direct-upload.service';
+import { VERIFY_ORIGINAL_JOB } from '../direct-upload.service';
+import { buildLightMediaJobSpec, isLightMediaKind } from './light-media.util';
 
 interface VerifyOriginalPayload {
   sessionId: number;
@@ -110,10 +110,24 @@ export class VerifyOriginalProcessor {
       // 2. فحص 4 KiB Magic Bytes
       const assetMeta = await this.prisma.mediaAsset.findUniqueOrThrow({
         where: { id: job.media_asset_id },
-        select: { kind: true, uuid: true },
+        select: {
+          kind: true,
+          uuid: true,
+          processingProfileVersion: true,
+        },
       });
       const headBytes = await this.r2.readObjectHeadBytes(payload.r2Key, 4096);
       const sniff = sniffMediaType(headBytes);
+      // بوابة HEIC #3 (DIRECT_R2 Multipart): رفض فوري عبر Magic Bytes + تنظيف R2
+      if (sniff && isUnsupportedImageMime(sniff.contentType)) {
+        await this.failAndEnqueueCleanup(
+          ctx,
+          job.media_asset_id,
+          payload,
+          'UNSUPPORTED_IMAGE_FORMAT_HEIC',
+        );
+        return;
+      }
       if (!isSniffCompatibleWithKind(sniff, assetMeta.kind)) {
         await this.failAndEnqueueCleanup(
           ctx,
@@ -147,49 +161,66 @@ export class VerifyOriginalProcessor {
       }
 
       // 4. تثبيت ORIGINAL_STORED + OBJECT_VERIFIED تحت السياج الأربعي
-      //    وعند VIDEO: جدولة TRANSCODE_VIDEO (أولوية 40) عبر المسار الثقيل
+      //    - VIDEO → TRANSCODE_VIDEO (أولوية 40) عبر HeavyLane
+      //    - IMAGE/AUDIO → PROCESS_IMAGE/PROCESS_AUDIO (Drain-Not-Orphan دائماً) عبر LightMediaLane
+      //    - DOCUMENT → NOT_REQUIRED + original VERIFIED
       const isVideoAsset = assetMeta.kind === MediaKind.VIDEO;
+      const isLightMedia = isLightMediaKind(assetMeta.kind);
       const now = new Date();
-      const variantsJsonPayload = playable
-        ? JSON.stringify({
-            original: {
-              status: 'VERIFIED',
-              storage_key: payload.r2Key,
-              size_bytes: payload.expectedSizeBytes,
-              sha256: streamed.sha256Hex,
-              etag: head.info.etag,
-              content_type: normalized.contentType,
-            },
-          })
-        : null;
+      const variantsJsonPayload =
+        !isVideoAsset && !isLightMedia && playable
+          ? JSON.stringify({
+              original: {
+                status: 'VERIFIED',
+                storage_key: payload.r2Key,
+                size_bytes: payload.expectedSizeBytes,
+                sha256: streamed.sha256Hex,
+                etag: head.info.etag,
+                content_type: normalized.contentType,
+              },
+            })
+          : null;
 
       await this.queue.runFencedMutation(ctx, async (tx) => {
         await tx.mediaAsset.update({
           where: { id: job.media_asset_id },
           data: {
             originalStatus: 'ORIGINAL_STORED',
-            isOriginalPlayable: playable,
+            isOriginalPlayable: isVideoAsset || isLightMedia ? false : playable,
             originalStorageKey: payload.r2Key,
             originalSha256: streamed.sha256Hex,
             originalSizeBytes: BigInt(payload.expectedSizeBytes),
             originalContentType: normalized.contentType,
-            variantsStatus: isVideoAsset ? 'PENDING' : 'NOT_REQUIRED',
+            variantsStatus: isVideoAsset
+              ? 'PENDING'
+              : isLightMedia
+                ? 'QUEUED'
+                : 'NOT_REQUIRED',
             processingStatus: isVideoAsset
               ? ProcessingStatus.PENDING
-              : playable
-                ? ProcessingStatus.DONE
-                : ProcessingStatus.PROCESSING,
+              : isLightMedia
+                ? ProcessingStatus.PROCESSING
+                : playable
+                  ? ProcessingStatus.DONE
+                  : ProcessingStatus.PROCESSING,
             sha256: streamed.sha256Hex,
             etag: head.info.etag,
-            ...(variantsJsonPayload
-              ? { variantsJson: variantsJsonPayload }
-              : {}),
+            ...(isLightMedia
+              ? { variantsJson: null }
+              : variantsJsonPayload
+                ? { variantsJson: variantsJsonPayload }
+                : {}),
             rowVersion: { increment: 1 },
           },
         });
         await tx.mediaUploadSession.updateMany({
           where: { id: payload.sessionId },
-          data: { completionPhase: 'OBJECT_VERIFIED' },
+          data: {
+            completionPhase: 'OBJECT_VERIFIED',
+            ...(isLightMedia
+              ? { processingStatus: ProcessingStatus.PROCESSING }
+              : {}),
+          },
         });
         await tx.mediaProcessingJob.update({
           where: { id: ctx.jobId },
@@ -224,6 +255,34 @@ export class VerifyOriginalProcessor {
             },
             update: {},
           });
+        } else if (isLightMedia) {
+          const ownerPrefix = payload.r2Key.split('/')[0] || 'platform';
+          const spec = buildLightMediaJobSpec({
+            kind: assetMeta.kind,
+            assetId: job.media_asset_id,
+            assetUuid: assetMeta.uuid,
+            ownerPrefix,
+            sourceProvider: 'R2',
+            originalStorageKey: payload.r2Key,
+            originalContentType: normalized.contentType,
+            originalSha256: streamed.sha256Hex,
+            originalSizeBytes: payload.expectedSizeBytes,
+            profileVersion: assetMeta.processingProfileVersion ?? 1,
+          });
+          await tx.mediaProcessingJob.upsert({
+            where: { idempotencyKey: spec.idempotencyKey },
+            create: {
+              mediaAssetId: job.media_asset_id,
+              jobType: spec.jobType,
+              status: 'PENDING',
+              priority: spec.priority,
+              workerType: spec.workerType,
+              profileVersion: spec.profileVersion,
+              idempotencyKey: spec.idempotencyKey,
+              payloadJson: spec.payloadJson,
+            },
+            update: {},
+          });
         }
       });
     } catch (err) {
@@ -253,6 +312,7 @@ export class VerifyOriginalProcessor {
         data: {
           originalStatus: 'ORIGINAL_FAILED',
           isOriginalPlayable: false,
+          variantsJson: null,
           processingStatus: ProcessingStatus.ERROR,
         },
       });
@@ -328,6 +388,7 @@ export class VerifyOriginalProcessor {
         data: {
           originalStatus: 'ORIGINAL_FAILED',
           isOriginalPlayable: false,
+          variantsJson: null,
           processingStatus: ProcessingStatus.ERROR,
         },
       });

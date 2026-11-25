@@ -15,6 +15,7 @@ import { execFile } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import sharp from 'sharp';
 import { StorageProviderName } from './object-storage.interface';
 
 /** الحد الأقصى الافتراضي لحجم الفيديو الأصلي: 150MB عشري (D-P2-007) */
@@ -65,6 +66,31 @@ export const DEFAULT_COMPLETE_UNKNOWN_WINDOW_SEC = 86_400; // 24 hours
 export const DEFAULT_COMPLETE_QUIET_PERIOD_SEC = 900; // 15 min (E1)
 export const DEFAULT_COMPLETE_MAX_ATTEMPTS = 3; // E1 cap
 export const DEFAULT_DIRECT_SYNC_VERIFY_MAX_BYTES = 20 * 1024 * 1024; // >= 20 MiB -> VERIFY_ORIGINAL worker
+
+// ── إعدادات طابور المعالجة الخفيفة وعزل المهام (M3-AB-1 — v1.3 §10, §11) ──
+export const MEDIA_QUEUE_ALLOWED_KINDS = ['IMAGE', 'AUDIO'] as const;
+export type MediaQueueKind = (typeof MEDIA_QUEUE_ALLOWED_KINDS)[number];
+
+export const ALL_WORKER_JOB_TYPES = [
+  'VERIFY_ORIGINAL',
+  'MOVE_SOURCE',
+  'DELETE_OBJECTS',
+  'TRANSCODE_VIDEO',
+  'PROCESS_IMAGE',
+  'PROCESS_AUDIO',
+] as const;
+export type WorkerJobType = (typeof ALL_WORKER_JOB_TYPES)[number];
+
+export const AUDIO_EXTRA_DECODERS = [
+  'vorbis',
+  'opus',
+  'flac',
+  'amrnb',
+  'amrwb',
+] as const;
+
+export const DEFAULT_WORKER_LIGHT_MEDIA_CONCURRENCY = 1;
+export const MAX_WORKER_LIGHT_MEDIA_CONCURRENCY = 2;
 
 export interface DirectUploadSettings {
   kinds: MediaDirectUploadKind[];
@@ -401,6 +427,11 @@ export interface ParsedVideoMediaEnv {
   rollout: ParsedMediaR2Rollout;
   /** M2: إعدادات الرفع المباشر إلى R2 لغير الفيديو */
   directUpload: DirectUploadSettings;
+  /** M3-AB-1: الأنواع المفعّلة لطابور المعالجة الخفيفة (MEDIA_QUEUE_KINDS) */
+  queueKinds: MediaQueueKind[];
+  /** M3-AB-1: تصفية أنواع المهام المدعومة في العامل (WORKER_SUPPORTED_JOB_TYPES — null = الكل) */
+  workerSupportedJobTypes: WorkerJobType[] | null;
+  queueProblems: string[];
   /** B4/M2: هل R2 مطلوب؟ (الفيديو مفعّل أو MEDIA_R2_KINDS أو MEDIA_DIRECT_UPLOAD_KINDS غير فارغ) */
   r2Required: boolean;
   /** null عند التعطيل أو عند نقص أي متغير */
@@ -643,7 +674,9 @@ export function parseDirectUploadConfig(env: Env): DirectUploadSettings {
 
   const kinds: MediaDirectUploadKind[] = [];
   for (const value of splitList(env.MEDIA_DIRECT_UPLOAD_KINDS)) {
-    if (!(MEDIA_DIRECT_UPLOAD_ALLOWED_KINDS as readonly string[]).includes(value)) {
+    if (
+      !(MEDIA_DIRECT_UPLOAD_ALLOWED_KINDS as readonly string[]).includes(value)
+    ) {
       problems.push(
         `MEDIA_DIRECT_UPLOAD_KINDS: قيمة غير معروفة "${value}" (المسموح: ${MEDIA_DIRECT_UPLOAD_ALLOWED_KINDS.join(', ')}).`,
       );
@@ -783,6 +816,65 @@ export function parseDirectUploadConfig(env: Env): DirectUploadSettings {
 }
 
 /**
+ * M3-AB-1: تحليل MEDIA_QUEUE_KINDS (الافتراضي "" = المسار الاحتياطي الآمن).
+ */
+export function parseQueuedMediaKinds(env: Env): {
+  kinds: MediaQueueKind[];
+  problems: string[];
+} {
+  const kinds: MediaQueueKind[] = [];
+  const problems: string[] = [];
+  const tokens = (env.MEDIA_QUEUE_KINDS ?? '')
+    .split(',')
+    .map((v) => v.trim().toUpperCase())
+    .filter((v) => v.length > 0);
+
+  for (const token of tokens) {
+    if (!(MEDIA_QUEUE_ALLOWED_KINDS as readonly string[]).includes(token)) {
+      problems.push(
+        `MEDIA_QUEUE_KINDS: قيمة غير معروفة "${token}" (المسموح: ${MEDIA_QUEUE_ALLOWED_KINDS.join(', ')}).`,
+      );
+      continue;
+    }
+    if (!kinds.includes(token as MediaQueueKind)) {
+      kinds.push(token as MediaQueueKind);
+    }
+  }
+  return { kinds, problems };
+}
+
+/**
+ * M3-AB-1: تحليل WORKER_SUPPORTED_JOB_TYPES (الافتراضي "" = null أي قبول جميع المهام المدعومة).
+ */
+export function parseWorkerSupportedJobTypes(env: Env): {
+  jobTypes: WorkerJobType[] | null;
+  problems: string[];
+} {
+  const raw = (env.WORKER_SUPPORTED_JOB_TYPES ?? '').trim();
+  if (raw === '') {
+    return { jobTypes: null, problems: [] };
+  }
+  const tokens = raw
+    .split(',')
+    .map((v) => v.trim().toUpperCase())
+    .filter((v) => v.length > 0);
+  const jobTypes: WorkerJobType[] = [];
+  const problems: string[] = [];
+  for (const token of tokens) {
+    if (!(ALL_WORKER_JOB_TYPES as readonly string[]).includes(token)) {
+      problems.push(
+        `WORKER_SUPPORTED_JOB_TYPES: قيمة غير معروفة "${token}" (المسموح: ${ALL_WORKER_JOB_TYPES.join(', ')}).`,
+      );
+      continue;
+    }
+    if (!jobTypes.includes(token as WorkerJobType)) {
+      jobTypes.push(token as WorkerJobType);
+    }
+  }
+  return { jobTypes, problems };
+}
+
+/**
  * دالة نقية (بدون آثار جانبية) لتحليل متغيرات البيئة — قابلة للاختبار مباشرة.
  * لا تفحص ffprobe (ذلك في onModuleInit لأنه يتطلب تشغيل عملية).
  */
@@ -826,9 +918,13 @@ export function parseVideoMediaEnv(env: Env): ParsedVideoMediaEnv {
   // B4/M2: R2 مطلوب إذا كان الفيديو مفعّلاً أو MEDIA_R2_KINDS أو MEDIA_DIRECT_UPLOAD_KINDS غير فارغ
   const rollout = parseMediaR2Rollout(env);
   const directUpload = parseDirectUploadConfig(env);
+  const queueParsed = parseQueuedMediaKinds(env);
+  const workerJobParsed = parseWorkerSupportedJobTypes(env);
+  const queueProblems = [...queueParsed.problems, ...workerJobParsed.problems];
   const directEnabled = directUpload.kinds.length > 0;
   const r2Required = uploadEnabled || rollout.kinds.length > 0 || directEnabled;
   warnings.push(...rollout.notes, ...directUpload.notes);
+  errors.push(...queueProblems);
 
   if (uploadEnabled) {
     errors.push(...numericProblems);
@@ -866,6 +962,9 @@ export function parseVideoMediaEnv(env: Env): ParsedVideoMediaEnv {
     settings: { uploadEnabled, maxSizeBytes, chunkSizeBytes, ffprobeBin },
     rollout,
     directUpload,
+    queueKinds: queueParsed.kinds,
+    workerSupportedJobTypes: workerJobParsed.jobTypes,
+    queueProblems,
     r2Required,
     r2,
     missingR2Vars: [...missingR2Vars],
@@ -888,6 +987,12 @@ export class VideoMediaConfig implements OnModuleInit {
   async onModuleInit(): Promise<void> {
     for (const warning of this.parsed.warnings) {
       this.logger.warn(warning);
+    }
+
+    if (this.parsed.queueProblems.length > 0) {
+      const error = new VideoMediaConfigError(this.parsed.queueProblems);
+      this.logger.error(error.message);
+      throw error;
     }
 
     if (!this.parsed.settings.uploadEnabled) {
@@ -1002,6 +1107,42 @@ export class VideoMediaConfig implements OnModuleInit {
       }
     }
     return true;
+  }
+
+  /** M3-AB-1: الأنواع المفعّلة لطابور المعالجة الخفيفة (IMAGE, AUDIO) */
+  get queuedMediaKinds(): readonly MediaQueueKind[] {
+    return this.parsed.queueKinds;
+  }
+
+  isQueuedProcessingEnabled(kind: string): boolean {
+    const k = String(kind).trim().toUpperCase();
+    return this.parsed.queueKinds.includes(k as MediaQueueKind);
+  }
+
+  /** M3-AB-1: قائمة أنواع المهام المدعومة للعامل (null = كل المهام) */
+  get workerSupportedJobTypes(): readonly WorkerJobType[] | null {
+    return this.parsed.workerSupportedJobTypes
+      ? [...this.parsed.workerSupportedJobTypes]
+      : null;
+  }
+
+  isWorkerJobTypeEnabled(jobType: string): boolean {
+    const allowed = this.parsed.workerSupportedJobTypes;
+    if (!allowed) return true;
+    return allowed.includes(
+      String(jobType).trim().toUpperCase() as WorkerJobType,
+    );
+  }
+
+  get workerLightMediaConcurrency(): number {
+    return readBoundedInt(
+      this.envRef,
+      'WORKER_LIGHT_MEDIA_CONCURRENCY',
+      DEFAULT_WORKER_LIGHT_MEDIA_CONCURRENCY,
+      1,
+      MAX_WORKER_LIGHT_MEDIA_CONCURRENCY,
+      [],
+    );
   }
 
   get workerLightConcurrency(): number {
@@ -1304,20 +1445,44 @@ export class VideoMediaConfig implements OnModuleInit {
     storageProviderOverride?: StorageProviderName;
     localStoragePath?: string;
   }): Promise<void> {
-    const problems: string[] = [];
+    const problems: string[] = [...this.parsed.queueProblems];
+    const imageQueueOn = this.isQueuedProcessingEnabled('IMAGE');
+    const audioQueueOn = this.isQueuedProcessingEnabled('AUDIO');
+
+    if (problems.length > 0) {
+      throw new VideoMediaConfigError(problems);
+    }
 
     if (!this.parsed.settings.uploadEnabled) {
-      if (this.parsed.directUpload.kinds.length === 0) {
+      const lightQueueOn = imageQueueOn || audioQueueOn;
+      if (this.parsed.directUpload.kinds.length === 0 && !lightQueueOn) {
         problems.push(
           'VIDEO_UPLOAD_ENABLED=false — لا يُسمح بتشغيل عامل معالجة الفيديو عندما تكون الميزة معطلة.',
         );
         throw new VideoMediaConfigError(problems);
       }
-      // وضع عامل الرفع المباشر الخفيف (VERIFY_ORIGINAL): يتطلب R2 فقط ولا يشترط FFmpeg
-      if (this.parsed.missingR2Vars.length > 0) {
+      if (
+        this.parsed.directUpload.kinds.length > 0 &&
+        this.parsed.missingR2Vars.length > 0
+      ) {
         problems.push(
           `تفعيل الرفع المباشر يتطلب متغيرات R2 كاملة، الناقص: ${this.parsed.missingR2Vars.join(', ')}`,
         );
+      }
+      if (audioQueueOn) {
+        const ffprobeProblem = await this.checkFfprobe(this.ffprobeBin);
+        if (ffprobeProblem) problems.push(ffprobeProblem);
+        const ffmpegProblems = await this.checkFfmpegCapabilities(
+          this.ffmpegBin,
+          { requireAudioDecoders: true },
+        );
+        problems.push(...ffmpegProblems);
+      }
+      if (imageQueueOn) {
+        const sharpProblems = await this.checkSharpCapabilities();
+        problems.push(...sharpProblems);
+      }
+      if (problems.length > 0) {
         throw new VideoMediaConfigError(problems);
       }
       return;
@@ -1357,8 +1522,16 @@ export class VideoMediaConfig implements OnModuleInit {
     // إعدادات ضبط FFmpeg: أي قيمة غير صالحة تُفشل إقلاع العامل (لا تشغيل بإعداد غير مقصود)
     parseFfmpegTuning(this.envRef, problems);
 
-    const ffmpegProblems = await this.checkFfmpegCapabilities(this.ffmpegBin);
+    const ffmpegProblems = await this.checkFfmpegCapabilities(
+      this.ffmpegBin,
+      audioQueueOn ? { requireAudioDecoders: true } : undefined,
+    );
     problems.push(...ffmpegProblems);
+
+    if (imageQueueOn) {
+      const sharpProblems = await this.checkSharpCapabilities();
+      problems.push(...sharpProblems);
+    }
 
     if (problems.length > 0) {
       throw new VideoMediaConfigError(problems);
@@ -1394,7 +1567,10 @@ export class VideoMediaConfig implements OnModuleInit {
    * يتحقق من توفر المشفرات والمفككات والحاويات والفلاتر المطلوبة فعلياً في ffmpeg،
    * بالإضافة إلى اختبار ترميز دخاني مصغر (protected لتسهيل الاختبار).
    */
-  protected async checkFfmpegCapabilities(bin: string): Promise<string[]> {
+  protected async checkFfmpegCapabilities(
+    bin: string,
+    options?: { requireAudioDecoders?: boolean },
+  ): Promise<string[]> {
     const problems: string[] = [];
 
     const runCmd = (args: string[]): Promise<{ ok: boolean; stdout: string }> =>
@@ -1441,7 +1617,9 @@ export class VideoMediaConfig implements OnModuleInit {
       }
     }
 
-    const requiredDecoders = ['h264', 'aac'];
+    const requiredDecoders = options?.requireAudioDecoders
+      ? ['h264', 'aac', ...AUDIO_EXTRA_DECODERS]
+      : ['h264', 'aac'];
     for (const dec of requiredDecoders) {
       const re = new RegExp(`\\b${dec}\\b`);
       if (!decodersRes.ok || !re.test(decodersRes.stdout)) {
@@ -1557,5 +1735,28 @@ export class VideoMediaConfig implements OnModuleInit {
     }
 
     return problems;
+  }
+
+  /**
+   * M3-AB-1: يتحقق من جاهزية sharp ودعم WebP وTIFF وAVIF (heif.input) عند تفعيل طابور الصور.
+   */
+  protected checkSharpCapabilities(): Promise<string[]> {
+    const problems: string[] = [];
+    try {
+      const fmt = sharp?.format;
+      if (!fmt?.webp?.input?.file || !fmt?.webp?.output?.file) {
+        problems.push('مكتبة sharp لا تدعم قراءة/كتابة WebP.');
+      }
+      if (!fmt?.tiff?.input?.file) {
+        problems.push('مكتبة sharp لا تدعم فك TIFF.');
+      }
+      if (!fmt?.heif?.input?.file) {
+        problems.push('مكتبة sharp لا تدعم فك AVIF/HEIF.');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      problems.push(`تعذّر تحميل مكتبة sharp عند إقلاع العامل: ${msg}`);
+    }
+    return Promise.resolve(problems);
   }
 }

@@ -13,7 +13,9 @@ import {
 } from '@nestjs/common';
 import { ChildProcess } from 'child_process';
 import * as crypto from 'crypto';
+import * as fsp from 'fs/promises';
 import * as os from 'os';
+import * as path from 'path';
 import { StorageProviderName } from '../object-storage.interface';
 import { ObjectStorageRegistry } from '../object-storage.registry';
 import { VideoMediaConfig } from '../video-media.config';
@@ -26,7 +28,14 @@ import {
   DELETE_OBJECTS_JOB,
   DeleteObjectsProcessor,
 } from './delete-objects.processor';
+import {
+  LIGHT_MEDIA_LANE_JOB_TYPES,
+  PROCESS_AUDIO_JOB,
+  PROCESS_IMAGE_JOB,
+} from './light-media.util';
 import { MoveSourceProcessor } from './move-source.processor';
+import { ProcessAudioProcessor } from './process-audio.processor';
+import { ProcessImageProcessor } from './process-image.processor';
 import { ResourceGuardService } from './resource-guard.service';
 import {
   killAndVerifyProcessExited,
@@ -36,7 +45,12 @@ import {
 } from './transcode-slot-lock.service';
 import { VideoTranscodeProcessor } from './video-transcode.processor';
 import { VerifyOriginalProcessor } from './verify-original.processor';
-import { DirectUploadService, VERIFY_ORIGINAL_JOB } from '../direct-upload.service';
+import {
+  DirectUploadService,
+  VERIFY_ORIGINAL_JOB,
+} from '../direct-upload.service';
+
+export { LIGHT_MEDIA_LANE_JOB_TYPES, PROCESS_AUDIO_JOB, PROCESS_IMAGE_JOB };
 
 export const FAST_LANE_JOB_TYPES: readonly string[] = [
   VERIFY_ORIGINAL_JOB,
@@ -52,9 +66,11 @@ export class MediaWorkerService implements OnApplicationShutdown {
 
   private running = false;
   private fastPollTimers: Array<NodeJS.Timeout | null> = [];
+  private lightMediaPollTimers: Array<NodeJS.Timeout | null> = [];
   private heavyPollTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private readonly activeFastPromises = new Set<Promise<unknown>>();
+  private readonly activeLightMediaPromises = new Set<Promise<unknown>>();
   private activeHeavyPromise: Promise<unknown> | null = null;
   private shutdownAbort = new AbortController();
 
@@ -74,14 +90,19 @@ export class MediaWorkerService implements OnApplicationShutdown {
     private readonly resourceGuard?: ResourceGuardService,
     @Optional()
     private readonly slotLock?: TranscodeSlotLockService,
+    @Optional()
+    private readonly processImageProcessor?: ProcessImageProcessor,
+    @Optional()
+    private readonly processAudioProcessor?: ProcessAudioProcessor,
   ) {
     const shortId = crypto.randomUUID().slice(0, 8);
     this.workerId = `video-worker-${os.hostname()}-${process.pid}-${shortId}`;
   }
 
   /**
-   * بدء مسارَي العامل المستقلين داخل العملية:
+   * بدء مسارات العامل المستقلة داخل العملية:
    * - Fast Lane (lightConcurrency = 2): VERIFY_ORIGINAL / MOVE_SOURCE / DELETE_OBJECTS بلا ResourceGuard
+   * - Light Media Lane (lightMediaConcurrency = 1): PROCESS_IMAGE / PROCESS_AUDIO مع عزل ذاكرة وفحص قرص
    * - Heavy Lane (Global Slot = 1): TRANSCODE_VIDEO محمي بـ ResourceGuard + Session Lock + flock
    */
   async start(): Promise<void> {
@@ -93,8 +114,17 @@ export class MediaWorkerService implements OnApplicationShutdown {
 
     const tuning = this.config.ffmpegTuning;
     const lightConcurrency = this.config.workerLightConcurrency;
+    const lightMediaConcurrency = this.config.workerLightMediaConcurrency;
+    const enabledLightTypes = this.resolveEnabledLightMediaJobTypes();
+    const fastLaneEnabled =
+      this.filterSupportedJobTypes(FAST_LANE_JOB_TYPES).length > 0;
+    const heavyLaneEnabled =
+      this.filterSupportedJobTypes(HEAVY_LANE_JOB_TYPES).length > 0;
+
     this.logger.log(
-      `بدء عامل الوسائط ذي المسارين (${this.workerId}) — fastLane=${lightConcurrency}, heavyGlobalSlot=${this.config.transcodeGlobalConcurrency}, ` +
+      `بدء عامل الوسائط ثلاثي المسارات (${this.workerId}) — fastLane=${fastLaneEnabled ? lightConcurrency : 0}, ` +
+        `lightMediaLane=${enabledLightTypes.length > 0 ? lightMediaConcurrency : 0}, ` +
+        `heavyGlobalSlot=${heavyLaneEnabled ? this.config.transcodeGlobalConcurrency : 0}, ` +
         `poll=${this.config.workerPollMs}ms, lease=${this.config.workerLeaseSec}s, ` +
         `ffmpeg(preset=${tuning.preset}, encThreads=${tuning.encoderThreads}, filterThreads=${tuning.filterThreads}, decThreads=${tuning.decodeThreads === 0 ? 'auto' : tuning.decodeThreads})`,
     );
@@ -111,16 +141,32 @@ export class MediaWorkerService implements OnApplicationShutdown {
     }, this.config.workerSweepMs);
     this.sweepTimer.unref?.();
 
-    this.fastPollTimers = Array.from({ length: lightConcurrency }, () => null);
-    for (let i = 0; i < lightConcurrency; i++) {
-      this.scheduleNextFastPoll(i, 0);
+    if (fastLaneEnabled) {
+      this.fastPollTimers = Array.from(
+        { length: lightConcurrency },
+        () => null,
+      );
+      for (let i = 0; i < lightConcurrency; i++) {
+        this.scheduleNextFastPoll(i, 0);
+      }
     }
-    this.scheduleNextHeavyPoll(0);
+    if (enabledLightTypes.length > 0) {
+      this.lightMediaPollTimers = Array.from(
+        { length: lightMediaConcurrency },
+        () => null,
+      );
+      for (let i = 0; i < lightMediaConcurrency; i++) {
+        this.scheduleNextLightMediaPoll(i, 0);
+      }
+    }
+    if (heavyLaneEnabled) {
+      this.scheduleNextHeavyPoll(0);
+    }
   }
 
   /**
    * إيقاف رشيق للعامل (SIGTERM / SIGINT):
-   * يرسل إشارة Abort لكلا المسارين وينتظر تحرير الأقفال بأمان.
+   * يرسل إشارة Abort لجميع المسارات وينتظر تحرير الأقفال بأمان.
    */
   async stop(): Promise<void> {
     if (!this.running) return;
@@ -130,6 +176,11 @@ export class MediaWorkerService implements OnApplicationShutdown {
       const t = this.fastPollTimers[i];
       if (t) clearTimeout(t);
       this.fastPollTimers[i] = null;
+    }
+    for (let i = 0; i < this.lightMediaPollTimers.length; i++) {
+      const t = this.lightMediaPollTimers[i];
+      if (t) clearTimeout(t);
+      this.lightMediaPollTimers[i] = null;
     }
     if (this.heavyPollTimer) {
       clearTimeout(this.heavyPollTimer);
@@ -144,6 +195,7 @@ export class MediaWorkerService implements OnApplicationShutdown {
 
     const allInFlight = [
       ...Array.from(this.activeFastPromises),
+      ...Array.from(this.activeLightMediaPromises),
       ...(this.activeHeavyPromise ? [this.activeHeavyPromise] : []),
     ];
     if (allInFlight.length > 0) {
@@ -153,7 +205,7 @@ export class MediaWorkerService implements OnApplicationShutdown {
       ]);
     }
 
-    this.logger.log(`توقف عامل معالجة الفيديو (${this.workerId}) بأمان.`);
+    this.logger.log(`توقف عامل معالجة الوسائط (${this.workerId}) بأمان.`);
   }
 
   async onApplicationShutdown(signal?: string): Promise<void> {
@@ -168,15 +220,62 @@ export class MediaWorkerService implements OnApplicationShutdown {
     workerIdOverride?: string,
     abortSignal?: AbortSignal,
   ): Promise<{ claimed: boolean; jobId?: number; jobType?: string }> {
+    const allowedJobTypes = this.filterSupportedJobTypes(FAST_LANE_JOB_TYPES);
+    if (allowedJobTypes.length === 0) {
+      return { claimed: false };
+    }
     const effectiveWorkerId = workerIdOverride ?? `${this.workerId}-fast`;
     const job = await this.queue.claimNextJob(
       effectiveWorkerId,
       this.config.workerLeaseSec,
-      { allowedJobTypes: [...FAST_LANE_JOB_TYPES] },
+      { allowedJobTypes },
     );
     if (!job) {
       return { claimed: false };
     }
+    await this.dispatchClaimedJob(
+      job,
+      effectiveWorkerId,
+      abortSignal ?? this.shutdownAbort.signal,
+    );
+    return {
+      claimed: true,
+      jobId: job.id,
+      jobType: job.job_type,
+    };
+  }
+
+  /**
+   * دورة واحدة لمسار الوسائط الخفيفة المستقل (PROCESS_IMAGE / PROCESS_AUDIO):
+   * يفحص WORKER_SUPPORTED_JOB_TYPES وتوفر مساحة القرص قبل السحب.
+   */
+  async processLightMediaLaneOnce(
+    workerIdOverride?: string,
+    abortSignal?: AbortSignal,
+  ): Promise<{
+    claimed: boolean;
+    jobId?: number;
+    jobType?: string;
+    deferred?: 'DISK_PRESSURE';
+  }> {
+    const allowedJobTypes = this.resolveEnabledLightMediaJobTypes();
+    if (allowedJobTypes.length === 0) {
+      return { claimed: false };
+    }
+    if (!(await this.hasSufficientDiskForLightMedia())) {
+      return { claimed: false, deferred: 'DISK_PRESSURE' };
+    }
+
+    const effectiveWorkerId = workerIdOverride ?? `${this.workerId}-light`;
+    const job = await this.queue.claimNextJob(
+      effectiveWorkerId,
+      this.config.workerLeaseSec,
+      { allowedJobTypes },
+    );
+    if (!job) {
+      return { claimed: false };
+    }
+
     await this.dispatchClaimedJob(
       job,
       effectiveWorkerId,
@@ -200,6 +299,11 @@ export class MediaWorkerService implements OnApplicationShutdown {
     jobType?: string;
     deferred?: 'RESOURCE_GUARD' | 'SLOT_LOCK_BUSY';
   }> {
+    const allowedJobTypes = this.filterSupportedJobTypes(HEAVY_LANE_JOB_TYPES);
+    if (allowedJobTypes.length === 0) {
+      return { claimed: false };
+    }
+
     if (this.resourceGuard) {
       const admission = await this.resourceGuard.canAdmitTranscode();
       if (!admission.admitted) {
@@ -230,10 +334,10 @@ export class MediaWorkerService implements OnApplicationShutdown {
       const job = await this.queue.claimNextJob(
         effectiveWorkerId,
         this.config.workerLeaseSec,
-        { allowedJobTypes: [...HEAVY_LANE_JOB_TYPES] },
+        { allowedJobTypes },
       );
       if (!job) {
-        await lockHandle?.releaseAfterProcessExit(async () => undefined);
+        await lockHandle?.releaseAfterProcessExit(() => Promise.resolve());
         return { claimed: false };
       }
 
@@ -249,11 +353,16 @@ export class MediaWorkerService implements OnApplicationShutdown {
           workerId: effectiveWorkerId,
           fencingToken: BigInt(job.fencing_token),
         };
-        await this.transcodeProcessor.processClaimedJob(job, ctx, combinedAbort, {
-          onActiveChildChanged: (child) => {
-            activeChild = child;
+        await this.transcodeProcessor.processClaimedJob(
+          job,
+          ctx,
+          combinedAbort,
+          {
+            onActiveChildChanged: (child) => {
+              activeChild = child;
+            },
           },
-        });
+        );
       } finally {
         if (lockHandle) {
           await lockHandle.releaseAfterProcessExit(async () => {
@@ -291,9 +400,11 @@ export class MediaWorkerService implements OnApplicationShutdown {
     abortSignal?: AbortSignal,
   ): Promise<{ claimed: boolean; jobId?: number; jobType?: string }> {
     const effectiveWorkerId = workerIdOverride ?? this.workerId;
+    const supported = this.config.workerSupportedJobTypes;
     const job = await this.queue.claimNextJob(
       effectiveWorkerId,
       this.config.workerLeaseSec,
+      supported ? { allowedJobTypes: [...supported] } : undefined,
     );
     if (!job) {
       return { claimed: false };
@@ -361,6 +472,28 @@ export class MediaWorkerService implements OnApplicationShutdown {
           effectiveAbort,
         );
         break;
+      case PROCESS_IMAGE_JOB:
+        if (!this.processImageProcessor) {
+          await this.queue.releaseOnGracefulShutdown(ctx);
+          break;
+        }
+        await this.processImageProcessor.processClaimedJob(
+          job,
+          ctx,
+          effectiveAbort,
+        );
+        break;
+      case PROCESS_AUDIO_JOB:
+        if (!this.processAudioProcessor) {
+          await this.queue.releaseOnGracefulShutdown(ctx);
+          break;
+        }
+        await this.processAudioProcessor.processClaimedJob(
+          job,
+          ctx,
+          effectiveAbort,
+        );
+        break;
       default:
         await this.queue.failOrRetryJob(
           ctx,
@@ -395,6 +528,11 @@ export class MediaWorkerService implements OnApplicationShutdown {
     const orphanDirsRes = await this.transcodeProcessor
       .sweepOrphanAttemptDirs()
       .catch(() => ({ removedAttempts: 0, removedParents: 0 }));
+    const lightOrphanDirsRes = this.processImageProcessor
+      ? await this.processImageProcessor
+          .sweepOrphanAttemptDirs()
+          .catch(() => ({ removedAttempts: 0, removedParents: 0 }))
+      : { removedAttempts: 0, removedParents: 0 };
 
     return {
       recoveredToRetrying: leaseRes.recoveredToRetrying,
@@ -403,8 +541,41 @@ export class MediaWorkerService implements OnApplicationShutdown {
       generationsClosed: sweepRes.generationsClosed,
       generationsVerifiedAbsent: sweepRes.generationsVerifiedAbsent,
       recoveredDirectCompleting,
-      orphanAttemptDirsRemoved: orphanDirsRes.removedAttempts,
+      orphanAttemptDirsRemoved:
+        orphanDirsRes.removedAttempts + lightOrphanDirsRes.removedAttempts,
     };
+  }
+
+  private filterSupportedJobTypes(types: readonly string[]): string[] {
+    return types.filter((t) => this.config.isWorkerJobTypeEnabled(t));
+  }
+
+  private resolveEnabledLightMediaJobTypes(): string[] {
+    const enabled: string[] = [];
+    if (
+      this.processImageProcessor &&
+      this.config.isWorkerJobTypeEnabled(PROCESS_IMAGE_JOB)
+    ) {
+      enabled.push(PROCESS_IMAGE_JOB);
+    }
+    if (
+      this.processAudioProcessor &&
+      this.config.isWorkerJobTypeEnabled(PROCESS_AUDIO_JOB)
+    ) {
+      enabled.push(PROCESS_AUDIO_JOB);
+    }
+    return enabled;
+  }
+
+  protected async hasSufficientDiskForLightMedia(): Promise<boolean> {
+    const baseDir = path.resolve(process.env.MEDIA_STORAGE_PATH || './storage');
+    let stat = await fsp.statfs(baseDir).catch(() => null);
+    if (!stat) {
+      stat = await fsp.statfs(os.tmpdir()).catch(() => null);
+    }
+    if (!stat) return true;
+    const freeBytes = Number(stat.bavail) * Number(stat.bsize);
+    return freeBytes >= this.config.workerMinFreeBytes;
   }
 
   private scheduleNextFastPoll(laneIndex: number, delayMs: number): void {
@@ -431,7 +602,42 @@ export class MediaWorkerService implements OnApplicationShutdown {
     }
 
     if (!this.running) return;
-    this.scheduleNextFastPoll(laneIndex, claimed ? 50 : this.config.workerPollMs);
+    this.scheduleNextFastPoll(
+      laneIndex,
+      claimed ? 50 : this.config.workerPollMs,
+    );
+  }
+
+  private scheduleNextLightMediaPoll(laneIndex: number, delayMs: number): void {
+    if (!this.running) return;
+    this.lightMediaPollTimers[laneIndex] = setTimeout(() => {
+      void this.lightMediaPollTick(laneIndex);
+    }, delayMs);
+  }
+
+  private async lightMediaPollTick(laneIndex: number): Promise<void> {
+    if (!this.running) return;
+    let claimed = false;
+    const p = this.processLightMediaLaneOnce(
+      `${this.workerId}-light-${laneIndex}`,
+    );
+    this.activeLightMediaPromises.add(p);
+    try {
+      const res = await p;
+      claimed = res.claimed;
+    } catch (err: unknown) {
+      this.logger.error(
+        `خطأ غير متوقع في دورة Light Media Lane #${laneIndex}: ${String(err)}`,
+      );
+    } finally {
+      this.activeLightMediaPromises.delete(p);
+    }
+
+    if (!this.running) return;
+    this.scheduleNextLightMediaPoll(
+      laneIndex,
+      claimed ? 50 : this.config.workerPollMs,
+    );
   }
 
   private scheduleNextHeavyPoll(delayMs: number): void {
@@ -450,9 +656,7 @@ export class MediaWorkerService implements OnApplicationShutdown {
       const res = await p;
       claimed = res.claimed;
     } catch (err: unknown) {
-      this.logger.error(
-        `خطأ غير متوقع في دورة Heavy Lane: ${String(err)}`,
-      );
+      this.logger.error(`خطأ غير متوقع في دورة Heavy Lane: ${String(err)}`);
     } finally {
       this.activeHeavyPromise = null;
     }

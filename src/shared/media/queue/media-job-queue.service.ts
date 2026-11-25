@@ -829,6 +829,7 @@ export class MediaJobQueueService {
               id: true,
               uuid: true,
               storageProvider: true,
+              originalStorageKey: true,
               variantsJson: true,
               isDeleted: true,
             },
@@ -841,11 +842,14 @@ export class MediaJobQueueService {
       const registry = state.generations_registry;
       if (!registry || Object.keys(registry).length === 0) continue;
 
-      // قراءة أحدث المراجع المعتمدة من MediaAsset.variantsJson
+      // قراءة أحدث المراجع المعتمدة من MediaAsset.variantsJson مع حماية originalStorageKey
       const isAssetDeleted = options?.assetDeleted === true;
       const adoptedKeys = isAssetDeleted
         ? new Set<string>()
-        : extractAdoptedStorageKeys(jobRecord.mediaAsset.variantsJson);
+        : extractAdoptedStorageKeys(
+            jobRecord.mediaAsset.variantsJson,
+            jobRecord.mediaAsset.originalStorageKey,
+          );
 
       const providerName: StorageProviderName =
         jobRecord.mediaAsset.storageProvider === 'R2' ? 'R2' : 'LOCAL';

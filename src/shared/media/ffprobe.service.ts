@@ -18,6 +18,21 @@ import { execFile } from 'child_process';
 import { inspectMp4Faststart } from './mp4-faststart.util';
 import { VideoMediaConfig } from './video-media.config';
 
+export interface AudioProbeInfo {
+  audioCodec: string;
+  durationSec: number;
+  channels: number;
+  bitRate: number | null;
+  sampleRate: number | null;
+  formatName: string;
+}
+
+export interface AudioProbeResult {
+  valid: boolean;
+  errors: string[];
+  info: AudioProbeInfo | null;
+}
+
 /** نتيجة فحص ffprobe */
 export interface FfprobeResult {
   valid: boolean;
@@ -301,8 +316,7 @@ export class FfprobeService {
         ? vs.profile.trim().toLowerCase()
         : null;
     const rawLevel = Number(vs?.level);
-    const level =
-      Number.isFinite(rawLevel) && rawLevel > 0 ? rawLevel : null;
+    const level = Number.isFinite(rawLevel) && rawLevel > 0 ? rawLevel : null;
     const rawStreamBitRate = Number(vs?.bit_rate ?? format?.bit_rate);
     const bitRate =
       Number.isFinite(rawStreamBitRate) && rawStreamBitRate > 0
@@ -486,6 +500,103 @@ export class FfprobeService {
     const fromStream = parseFloat(String(stream?.duration ?? ''));
     return Number.isFinite(fromStream) && fromStream > 0 ? fromStream : 0;
   }
+
+  /**
+   * M3-AB-1: فحص إثبات صلاحية الملف الصوتي عبر ffprobe (وجود مسار صوتي حقيقي ومدة موجبة).
+   * يرفض الملفات التالفة أو ملفات MP4 الصامتة حتى لو حملت امتداد .mp3 / .m4a.
+   */
+  async probeAudio(filePath: string): Promise<AudioProbeResult> {
+    let rawJson: string;
+    try {
+      rawJson = await this.execFfprobe(filePath);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        valid: false,
+        errors: [`AUDIO_FFPROBE_FAILED: ${msg}`],
+        info: null,
+      };
+    }
+
+    return this.analyzeAudioProbeJson(rawJson);
+  }
+
+  analyzeAudioProbeJson(rawJson: string): AudioProbeResult {
+    let rawOutput: FfprobeOutput;
+    try {
+      rawOutput = JSON.parse(rawJson) as FfprobeOutput;
+    } catch {
+      return {
+        valid: false,
+        errors: ['AUDIO_FFPROBE_INVALID_JSON: تعذّر تحليل مخرج ffprobe'],
+        info: null,
+      };
+    }
+
+    if (!rawOutput || typeof rawOutput !== 'object') {
+      return {
+        valid: false,
+        errors: ['AUDIO_FFPROBE_EMPTY_OUTPUT: مخرج ffprobe فارغ'],
+        info: null,
+      };
+    }
+
+    const streams = Array.isArray(rawOutput.streams) ? rawOutput.streams : [];
+    const audioStream = streams.find(
+      (s) =>
+        s.codec_type === 'audio' &&
+        typeof s.codec_name === 'string' &&
+        s.codec_name.trim().length > 0,
+    );
+    if (!audioStream) {
+      return {
+        valid: false,
+        errors: ['AUDIO_STREAM_MISSING: لا يحتوي الملف على مسار صوتي فعلي'],
+        info: null,
+      };
+    }
+
+    const durationSec = this.resolveDuration(rawOutput.format, audioStream);
+    if (!Number.isFinite(durationSec) || durationSec <= 0) {
+      return {
+        valid: false,
+        errors: ['AUDIO_DURATION_INVALID: مدة الملف الصوتي غير صالحة أو صفرية'],
+        info: null,
+      };
+    }
+
+    const rawChannels = Number(audioStream.channels);
+    const channels =
+      Number.isFinite(rawChannels) && rawChannels >= 1
+        ? Math.floor(rawChannels)
+        : 1;
+    const streamBitRate = Number(audioStream.bit_rate);
+    const formatBitRate = Number(rawOutput.format?.bit_rate);
+    const bitRate =
+      Number.isFinite(streamBitRate) && streamBitRate > 0
+        ? Math.floor(streamBitRate)
+        : Number.isFinite(formatBitRate) && formatBitRate > 0
+          ? Math.floor(formatBitRate)
+          : null;
+    const rawSampleRate = Number(audioStream.sample_rate);
+    const sampleRate =
+      Number.isFinite(rawSampleRate) && rawSampleRate > 0
+        ? Math.floor(rawSampleRate)
+        : null;
+
+    return {
+      valid: true,
+      errors: [],
+      info: {
+        audioCodec: audioStream.codec_name!.trim().toLowerCase(),
+        durationSec,
+        channels,
+        bitRate,
+        sampleRate,
+        formatName: String(rawOutput.format?.format_name ?? ''),
+      },
+    };
+  }
 }
 
 // ── أنواع مخرجات ffprobe ──
@@ -509,6 +620,8 @@ export interface FfprobeStream {
   profile?: string;
   level?: number | string;
   bit_rate?: string | number;
+  channels?: number | string;
+  sample_rate?: string | number;
   width?: number;
   height?: number;
   duration?: string | number;

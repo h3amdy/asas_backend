@@ -116,9 +116,10 @@ describe('SEC-MEDIA-04 — أنواع إضافية تعمل اليوم ولا ي
     expect(() =>
       helper.validateContentType('image/png', MediaKind.IMAGE),
     ).not.toThrow();
+    // D1=B: رفض HEIC صراحة بـ 422 في بوابة إنشاء الجلسة
     expect(() =>
       helper.validateContentType('image/heic', MediaKind.IMAGE),
-    ).not.toThrow();
+    ).toThrow();
   });
 });
 

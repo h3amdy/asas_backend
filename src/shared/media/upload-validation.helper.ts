@@ -29,6 +29,8 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   isSniffCompatibleWithKind,
+  isUnsupportedImageMime,
+  normalizeSniffForKind,
   sniffFileMediaType,
 } from './media-magic-bytes';
 import { StorageService } from './storage.service';
@@ -84,11 +86,15 @@ const CONTENT_TYPE_EXT_MAP: Readonly<Record<string, string>> = {
   'image/png': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/tiff': 'tiff',
+  'image/avif': 'avif',
   // صوت
   'audio/mpeg': 'mp3',
   'audio/aac': 'aac',
   'audio/ogg': 'ogg',
   'audio/opus': 'opus',
+  'audio/flac': 'flac',
+  'audio/amr': 'amr',
   'audio/wav': 'wav',
   'audio/mp4': 'm4a',
   // مستندات
@@ -195,6 +201,17 @@ export class UploadValidationHelper {
     let valid = false;
 
     if (kind === MediaKind.IMAGE) {
+      // D1=B: رفض صيغ HEIC/HEIF صراحةً بـ 422 قبل إصدار أي رابط رفع
+      if (isUnsupportedImageMime(ct)) {
+        throw new UnprocessableEntityException({
+          error: 'UNSUPPORTED_IMAGE_FORMAT',
+          code: 'UNSUPPORTED_IMAGE_FORMAT',
+          kind,
+          content_type: contentType,
+          message:
+            'صيغة HEIC/HEIF غير مدعومة حالياً؛ يرجى تحويل الصورة إلى JPEG أو PNG أو WebP',
+        });
+      }
       // SEC-MEDIA-04: SVG نص XML قد يحمل سكربتات ← ممنوع
       valid = ct.startsWith('image/') && !BLOCKED_IMAGE_MIME_TYPES.has(ct);
     } else if (kind === MediaKind.AUDIO) {
@@ -222,7 +239,10 @@ export class UploadValidationHelper {
   async sniffUploadedContentForKind(
     storage: StorageService,
     session: { uuid: string; kind: MediaKind },
-  ): Promise<{ ok: true } | { ok: false; detected: string | null }> {
+  ): Promise<
+    | { ok: true; contentType?: string; ext?: string }
+    | { ok: false; detected: string | null }
+  > {
     const tempPath = storage.getTempPath(session.uuid);
     let sniff: Awaited<ReturnType<typeof sniffFileMediaType>> = null;
     try {
@@ -231,8 +251,16 @@ export class UploadValidationHelper {
       sniff = null;
     }
 
-    if (isSniffCompatibleWithKind(sniff, session.kind)) {
-      return { ok: true };
+    if (sniff && isUnsupportedImageMime(sniff.contentType)) {
+      return { ok: false, detected: sniff.contentType };
+    }
+    if (sniff && isSniffCompatibleWithKind(sniff, session.kind)) {
+      const normalized = normalizeSniffForKind(sniff, session.kind);
+      return {
+        ok: true,
+        contentType: normalized.contentType,
+        ext: normalized.ext,
+      };
     }
     return { ok: false, detected: sniff?.contentType ?? null };
   }
@@ -254,7 +282,10 @@ export class UploadValidationHelper {
       kind: MediaKind;
     },
   ): Promise<void> {
-    const sniffResult = await this.sniffUploadedContentForKind(storage, session);
+    const sniffResult = await this.sniffUploadedContentForKind(
+      storage,
+      session,
+    );
     if (sniffResult.ok) return;
 
     await storage.deleteTempFile(session.uuid).catch(() => undefined);
