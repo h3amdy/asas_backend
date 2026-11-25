@@ -1067,6 +1067,12 @@ export class VideoMediaConfig implements OnModuleInit {
     return raw === 'LOCAL' ? 'LOCAL' : 'R2';
   }
 
+  /** M3-C (13-VIDEO §6): علم تراجع المسار الذكي للفيديو (USE_AS_IS / REMUX) — الافتراضي true */
+  get videoFastpathEnabled(): boolean {
+    const raw = (this.envRef.VIDEO_FASTPATH_ENABLED ?? '').trim().toLowerCase();
+    return raw !== 'false' && raw !== '0' && raw !== 'no' && raw !== 'off';
+  }
+
   /** B4: الأنواع غير الفيديو المفعّلة لـ R2 (MEDIA_R2_KINDS) */
   get mediaR2Kinds(): ReadonlySet<MediaR2RolloutKind> {
     return new Set(this.parsed.rollout.kinds);

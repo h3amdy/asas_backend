@@ -16,9 +16,17 @@ export type SmartVideoRoute = 'USE_AS_IS' | 'REMUX' | 'TRANSCODE';
 
 export interface SmartVideoPlan {
   route: SmartVideoRoute;
+  tierRoutes: Record<string, SmartVideoRoute>;
+  isOriginalPlayable: boolean;
   reason: string;
   ladder: number[];
   specs: QualityVariantSpec[];
+}
+
+export interface SmartVideoDecisionOptions {
+  fastpathEnabled?: boolean;
+  contentType?: string | null;
+  ext?: string | null;
 }
 
 const ALLOWED_WEB_H264_PROFILES = new Set([
@@ -34,6 +42,47 @@ const TIER_MAX_BITRATE_BPS: Readonly<Record<360 | 480 | 720, number>> = {
   480: 1_750_000,
   720: 3_000_000,
 };
+
+function isMp4FormatName(formatName: string | null | undefined): boolean {
+  if (!formatName) return false;
+  return formatName
+    .split(',')
+    .map((t) => t.trim().toLowerCase())
+    .includes('mp4');
+}
+
+function isQuickTimeSource(
+  options?: Pick<SmartVideoDecisionOptions, 'contentType' | 'ext'>,
+): boolean {
+  const ct = (options?.contentType ?? '').trim().toLowerCase().split(';')[0];
+  if (ct === 'video/quicktime') return true;
+  const normalizedExt = (options?.ext ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\./, '');
+  return normalizedExt === 'mov';
+}
+
+/**
+ * M3-C (§3.3.أ + 13-VIDEO): يحدد ما إذا كان ملف الفيديو الأصلي متوافقاً مباشرة عبر
+ * Android + iOS + Web (H.264 + AAC/صامت + yuv420p + profile/level آمن + faststart + rotation=0 + حاوية mp4 غير mov).
+ */
+export function isVideoOriginalPlayable(
+  info: VideoInfo,
+  options?: Pick<SmartVideoDecisionOptions, 'contentType' | 'ext'>,
+): boolean {
+  if (info.rotation !== 0) return false;
+  if (info.videoCodec.toLowerCase() !== 'h264') return false;
+  if (!info.isSilent && (info.audioCodec ?? '').toLowerCase() !== 'aac') {
+    return false;
+  }
+  if ((info.pixFmt ?? '').toLowerCase() !== 'yuv420p') return false;
+  const profileStr = (info.profile ?? '').toLowerCase();
+  if (profileStr && !ALLOWED_WEB_H264_PROFILES.has(profileStr)) return false;
+  if (info.level != null && info.level > 41) return false;
+  if (info.hasFaststart !== true) return false;
+  return isMp4FormatName(info.formatName) && !isQuickTimeSource(options);
+}
 
 function toEven(n: number): number {
   return Math.max(2, 2 * Math.round(n / 2));
@@ -92,15 +141,34 @@ function buildSmartSpecs(
 export function decideSmartVideoPlan(
   info: VideoInfo,
   sourceSizeBytes: number,
+  options?: SmartVideoDecisionOptions,
 ): SmartVideoPlan {
   const shortSide = Math.min(info.width, info.height);
   const ladder = computeSmartLadder(shortSide);
   const specs = buildSmartSpecs(info, ladder);
+  const originalPlayable = isVideoOriginalPlayable(info, options);
+  const allTranscodeRoutes: Record<string, SmartVideoRoute> =
+    Object.fromEntries(
+      specs.map((s) => [s.quality, 'TRANSCODE' as SmartVideoRoute]),
+    );
+
+  if (options?.fastpathEnabled === false) {
+    return {
+      route: 'TRANSCODE',
+      tierRoutes: allTranscodeRoutes,
+      isOriginalPlayable: originalPlayable,
+      reason: 'FASTPATH_DISABLED_BY_CONFIG',
+      ladder,
+      specs,
+    };
+  }
 
   // 1. بوابة الدوران الصارمة (Decision #3): أي دوران !== 0 يُلغى فيه المسار السريع
   if (info.rotation !== 0) {
     return {
       route: 'TRANSCODE',
+      tierRoutes: allTranscodeRoutes,
+      isOriginalPlayable: false,
       reason: `ROTATION_NON_ZERO (${info.rotation}deg)`,
       ladder,
       specs,
@@ -115,19 +183,42 @@ export function decideSmartVideoPlan(
   const profileStr = (info.profile ?? '').toLowerCase();
   const profileOk = !profileStr || ALLOWED_WEB_H264_PROFILES.has(profileStr);
   const levelOk = info.level == null || info.level <= 41;
+  const containerOk =
+    isMp4FormatName(info.formatName) || isQuickTimeSource(options);
 
-  if (!codecOk || !audioOk || !pixFmtOk || !profileOk || !levelOk) {
+  if (
+    !codecOk ||
+    !audioOk ||
+    !pixFmtOk ||
+    !profileOk ||
+    !levelOk ||
+    !containerOk
+  ) {
     return {
       route: 'TRANSCODE',
-      reason: `CODEC_OR_PIXEL_FORMAT_INCOMPATIBLE (codec=${info.videoCodec}, audio=${info.audioCodec}, pixFmt=${info.pixFmt}, profile=${info.profile}, level=${info.level})`,
+      tierRoutes: allTranscodeRoutes,
+      isOriginalPlayable: false,
+      reason: `CODEC_OR_PIXEL_FORMAT_INCOMPATIBLE (codec=${info.videoCodec}, audio=${info.audioCodec}, pixFmt=${info.pixFmt}, profile=${info.profile}, level=${info.level}, format=${info.formatName})`,
       ladder,
       specs,
     };
   }
 
-  // 3. لا يُطبَّق USE_AS_IS أو REMUX إلا عندما يغطي الأصل درجة مفردة من السلم (أو ضمن تسامح 10% للحد)
-  const topTier = ladder[ladder.length - 1];
-  const singleTierOnly = specs.length === 1;
+  // 3. لا يُطبَّق Per-Tier Fast-Path لمن يتجاوز 780p (13-VIDEO §5.2 > 780 ← TRANSCODE للكل مع الحفاظ على isOriginalPlayable)
+  if (shortSide > 780) {
+    return {
+      route: 'TRANSCODE',
+      tierRoutes: allTranscodeRoutes,
+      isOriginalPlayable: originalPlayable,
+      reason: `SOURCE_ABOVE_780P_TRANSCODE_ALL (shortSide=${shortSide})`,
+      ladder,
+      specs,
+    };
+  }
+
+  // 4. Per-Tier Fast-Path (§5.2): ≤400 [360] | 401–540 [360:TRANSCODE, 480:Fast-Path] | 541–780 [360/480:TRANSCODE, 720:Fast-Path]
+  const topSpec = specs[specs.length - 1];
+  const topTier = topSpec.tierHeight;
   const effectiveBitrate =
     info.bitRate && info.bitRate > 0
       ? info.bitRate
@@ -136,36 +227,41 @@ export function decideSmartVideoPlan(
         : 0;
   const maxAllowedBitrate = TIER_MAX_BITRATE_BPS[topTier];
 
-  if (!singleTierOnly) {
-    return {
-      route: 'TRANSCODE',
-      reason: `MULTI_TIER_LADDER_REQUIRED (${ladder.join(',')})`,
-      ladder,
-      specs,
-    };
-  }
-
   if (effectiveBitrate <= 0 || effectiveBitrate > maxAllowedBitrate) {
     return {
       route: 'TRANSCODE',
+      tierRoutes: allTranscodeRoutes,
+      isOriginalPlayable: originalPlayable,
       reason: `BITRATE_EXCEEDS_TIER_CAP (${effectiveBitrate} > ${maxAllowedBitrate})`,
       ladder,
       specs,
     };
   }
 
-  if (info.hasFaststart === true) {
-    return {
-      route: 'USE_AS_IS',
-      reason: 'COMPLIANT_H264_YUV420P_FASTSTART_ROTATION_0',
-      ladder,
-      specs,
-    };
+  const topRoute: SmartVideoRoute = originalPlayable ? 'USE_AS_IS' : 'REMUX';
+  const tierRoutes: Record<string, SmartVideoRoute> = {};
+  for (let i = 0; i < specs.length; i++) {
+    tierRoutes[specs[i].quality] =
+      i === specs.length - 1 ? topRoute : 'TRANSCODE';
   }
 
+  const route: SmartVideoRoute = specs.length === 1 ? topRoute : 'TRANSCODE';
+  const singleReason =
+    topRoute === 'USE_AS_IS'
+      ? 'COMPLIANT_H264_YUV420P_FASTSTART_ROTATION_0'
+      : isQuickTimeSource(options)
+        ? 'COMPLIANT_H264_MOV_CONTAINER_REMUX'
+        : 'COMPLIANT_H264_MISSING_FASTSTART_ROTATION_0';
+  const reason =
+    specs.length === 1
+      ? singleReason
+      : `PER_TIER_FASTPATH_${topRoute} (top=${topSpec.quality}, ladder=${ladder.join(',')})`;
+
   return {
-    route: 'REMUX',
-    reason: 'COMPLIANT_H264_MISSING_FASTSTART_ROTATION_0',
+    route,
+    tierRoutes,
+    isOriginalPlayable: originalPlayable,
+    reason,
     ladder,
     specs,
   };

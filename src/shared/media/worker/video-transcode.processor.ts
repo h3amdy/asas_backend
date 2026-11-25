@@ -43,7 +43,11 @@ import {
   MediaJobQueueService,
   parseJobStepState,
 } from '../queue/media-job-queue.service';
-import { decideSmartVideoPlan } from './smart-video-decision';
+import {
+  decideSmartVideoPlan,
+  isVideoOriginalPlayable,
+  SmartVideoRoute,
+} from './smart-video-decision';
 import { killAndVerifyProcessExited } from './transcode-slot-lock.service';
 
 export interface VariantRecord {
@@ -429,7 +433,10 @@ export class VideoTranscodeProcessor {
         .rm(attemptDir, { recursive: true, force: true })
         .catch(() => undefined);
       if (doneCommitted) {
-        if (!isDirectR2Source && sourcePath.startsWith(`${stagingDir}${path.sep}`)) {
+        if (
+          !isDirectR2Source &&
+          sourcePath.startsWith(`${stagingDir}${path.sep}`)
+        ) {
           await fsp.unlink(sourcePath).catch(() => undefined);
         }
         // R6: rmdir غير تكراري — ينجح فقط إذا فرغ المجلد الأب ولا يمس أي محاولة أخرى
@@ -448,6 +455,8 @@ export class VideoTranscodeProcessor {
       originalStorageKey: string | null;
       originalSha256: string | null;
       originalSizeBytes: bigint | number | null;
+      originalContentType?: string | null;
+      contentType?: string | null;
       etag: string | null;
     };
     ownerPrefix: string;
@@ -533,7 +542,11 @@ export class VideoTranscodeProcessor {
     let videoInfo: VideoInfo;
     let variantSpecs: QualityVariantSpec[];
     let qualityLadder: number[];
-    let smartRoute: 'USE_AS_IS' | 'REMUX' | 'TRANSCODE' = 'TRANSCODE';
+    let smartRoute: SmartVideoRoute = 'TRANSCODE';
+    let tierRoutes: Record<string, SmartVideoRoute> = {};
+    let originalPlayable = false;
+    const sourceContentType =
+      payload.contentType ?? asset.originalContentType ?? asset.contentType;
 
     if (sourceExists) {
       const probeResult = await this.ffprobe.probe(sourcePath);
@@ -545,13 +558,23 @@ export class VideoTranscodeProcessor {
       videoInfo = probeResult.info;
       const sourceStat = await fsp.stat(sourcePath);
       if (isDirectR2Source && downloadSourceKey) {
-        const plan = decideSmartVideoPlan(videoInfo, sourceStat.size);
+        const plan = decideSmartVideoPlan(videoInfo, sourceStat.size, {
+          fastpathEnabled: this.config.videoFastpathEnabled,
+          contentType: sourceContentType,
+          ext,
+        });
         smartRoute = plan.route;
+        tierRoutes = plan.tierRoutes;
         variantSpecs = plan.specs;
         qualityLadder = plan.ladder;
+        originalPlayable = plan.isOriginalPlayable;
       } else {
         variantSpecs = this.ffprobe.buildQualityVariantSpecs(videoInfo);
         qualityLadder = variantSpecs.map((s) => s.tierHeight);
+        originalPlayable = isVideoOriginalPlayable(videoInfo, {
+          contentType: sourceContentType,
+          ext,
+        });
       }
     } else if (
       payload.probe &&
@@ -562,6 +585,10 @@ export class VideoTranscodeProcessor {
       variantSpecs = payload.variantSpecs;
       qualityLadder =
         payload.qualityLadder ?? variantSpecs.map((s) => s.tierHeight);
+      originalPlayable = isVideoOriginalPlayable(videoInfo, {
+        contentType: sourceContentType,
+        ext,
+      });
     } else {
       throw new DeterministicTranscodeError(
         `SOURCE_STAGING_FILE_MISSING: ${sourcePath}`,
@@ -579,7 +606,7 @@ export class VideoTranscodeProcessor {
     const f = ctx.fencingToken.toString();
     const plannedQualities = variantSpecs.map((s) => s.quality);
 
-    // تسجيل خطة الجودات في step_state_json
+    // تسجيل خطة الجودات في step_state_json وتثبيت variantsStatus + isOriginalPlayable (M3-C)
     await this.queue.runFencedMutation(ctx, async (tx, jobRow) => {
       const st = parseJobStepState(jobRow.step_state_json);
       const nextSt: JobStepState = {
@@ -591,6 +618,13 @@ export class VideoTranscodeProcessor {
         ],
         source: isDirectR2Source ? 'READY' : (st.source ?? 'LOCAL_STAGING'),
       };
+      await tx.mediaAsset.update({
+        where: { id: asset.id },
+        data: {
+          variantsStatus: 'PROCESSING',
+          ...(isDirectR2Source ? { isOriginalPlayable: originalPlayable } : {}),
+        },
+      });
       await tx.mediaProcessingJob.update({
         where: { id: ctx.jobId },
         data: { stepStateJson: JSON.stringify(nextSt) },
@@ -689,9 +723,10 @@ export class VideoTranscodeProcessor {
       }
 
       const variantKey = `media/${ownerPrefix}/${asset.uuid}/f${f}/${spec.quality}.mp4`;
+      const tierRoute: SmartVideoRoute = tierRoutes[spec.quality] ?? smartRoute;
 
       if (
-        smartRoute === 'USE_AS_IS' &&
+        tierRoute === 'USE_AS_IS' &&
         isDirectR2Source &&
         downloadSourceKey &&
         HEX_SHA256_RE.test(expectedSourceSha) &&
@@ -700,7 +735,9 @@ export class VideoTranscodeProcessor {
         const expectedCopyDigest: LocalFileDigest = {
           sizeBytes: expectedSourceSize,
           sha256Hex: expectedSourceSha,
-          sha256Base64: Buffer.from(expectedSourceSha, 'hex').toString('base64'),
+          sha256Base64: Buffer.from(expectedSourceSha, 'hex').toString(
+            'base64',
+          ),
         };
         const copied = await trackOp(
           this.copyAndVerifyUseAsIs({
@@ -714,51 +751,54 @@ export class VideoTranscodeProcessor {
           }),
         );
 
-        manifest = await this.queue.runFencedMutation(ctx, async (tx, jobRow) => {
-          const freshAsset = await tx.mediaAsset.findUniqueOrThrow({
-            where: { id: asset.id },
-            select: { variantsJson: true },
-          });
-          const curManifest = parseVariantsManifest(
-            freshAsset.variantsJson,
-            qualityLadder,
-          );
-          curManifest.quality_ladder = qualityLadder;
-          curManifest.preferred_variant = qualityLadder.includes(480)
-            ? '480p'
-            : (`${qualityLadder[0] ?? 360}p` as VideoQualityTier);
-          curManifest.variants[spec.quality] = {
-            storage_key: variantKey,
-            height: spec.targetHeight,
-            width: spec.targetWidth,
-            size_bytes: copied.digest.sizeBytes,
-            sha256: copied.digest.sha256Hex,
-            etag: copied.etag,
-            status: 'VERIFIED',
-            verified_at: new Date().toISOString(),
-          };
-          const st = parseJobStepState(jobRow.step_state_json);
-          await tx.mediaAsset.update({
-            where: { id: asset.id },
-            data: {
-              variantsJson: JSON.stringify(curManifest),
-              rowVersion: { increment: 1 },
-            },
-          });
-          await tx.mediaProcessingJob.update({
-            where: { id: ctx.jobId },
-            data: {
-              stepStateJson: JSON.stringify({
-                ...st,
-                variants_verified: {
-                  ...(st.variants_verified ?? {}),
-                  [spec.quality]: true,
-                },
-              }),
-            },
-          });
-          return curManifest;
-        });
+        manifest = await this.queue.runFencedMutation(
+          ctx,
+          async (tx, jobRow) => {
+            const freshAsset = await tx.mediaAsset.findUniqueOrThrow({
+              where: { id: asset.id },
+              select: { variantsJson: true },
+            });
+            const curManifest = parseVariantsManifest(
+              freshAsset.variantsJson,
+              qualityLadder,
+            );
+            curManifest.quality_ladder = qualityLadder;
+            curManifest.preferred_variant = qualityLadder.includes(480)
+              ? '480p'
+              : (`${qualityLadder[0] ?? 360}p` as VideoQualityTier);
+            curManifest.variants[spec.quality] = {
+              storage_key: variantKey,
+              height: spec.targetHeight,
+              width: spec.targetWidth,
+              size_bytes: copied.digest.sizeBytes,
+              sha256: copied.digest.sha256Hex,
+              etag: copied.etag,
+              status: 'VERIFIED',
+              verified_at: new Date().toISOString(),
+            };
+            const st = parseJobStepState(jobRow.step_state_json);
+            await tx.mediaAsset.update({
+              where: { id: asset.id },
+              data: {
+                variantsJson: JSON.stringify(curManifest),
+                rowVersion: { increment: 1 },
+              },
+            });
+            await tx.mediaProcessingJob.update({
+              where: { id: ctx.jobId },
+              data: {
+                stepStateJson: JSON.stringify({
+                  ...st,
+                  variants_verified: {
+                    ...(st.variants_verified ?? {}),
+                    [spec.quality]: true,
+                  },
+                }),
+              },
+            });
+            return curManifest;
+          },
+        );
         continue;
       }
 
@@ -777,7 +817,7 @@ export class VideoTranscodeProcessor {
       );
 
       const variantLocalPath =
-        smartRoute === 'REMUX'
+        tierRoute === 'REMUX'
           ? await trackOp(
               this.remuxFaststartVariant({
                 sourcePath,
@@ -881,45 +921,48 @@ export class VideoTranscodeProcessor {
             `DIRECT_R2_ORIGINAL_SOURCE_UNVERIFIED: ${downloadSourceKey}`,
           );
         }
-        manifest = await this.queue.runFencedMutation(ctx, async (tx, jobRow) => {
-          const freshAsset = await tx.mediaAsset.findUniqueOrThrow({
-            where: { id: asset.id },
-            select: { variantsJson: true },
-          });
-          const curManifest = parseVariantsManifest(
-            freshAsset.variantsJson,
-            qualityLadder,
-          );
-          curManifest.quality_ladder = qualityLadder;
-          curManifest.preferred_variant = qualityLadder.includes(480)
-            ? '480p'
-            : (`${qualityLadder[0] ?? 360}p` as VideoQualityTier);
-          curManifest.source = {
-            storage_key: downloadSourceKey,
-            ext,
-            location: 'READY',
-            size_bytes: expectedSourceSize,
-            sha256: expectedSourceSha,
-            etag: head.info.etag ?? undefined,
-            status: 'VERIFIED',
-            verified_at: new Date().toISOString(),
-          };
-          const st = parseJobStepState(jobRow.step_state_json);
-          await tx.mediaAsset.update({
-            where: { id: asset.id },
-            data: {
-              variantsJson: JSON.stringify(curManifest),
-              rowVersion: { increment: 1 },
-            },
-          });
-          await tx.mediaProcessingJob.update({
-            where: { id: ctx.jobId },
-            data: {
-              stepStateJson: JSON.stringify({ ...st, source: 'READY' }),
-            },
-          });
-          return curManifest;
-        });
+        manifest = await this.queue.runFencedMutation(
+          ctx,
+          async (tx, jobRow) => {
+            const freshAsset = await tx.mediaAsset.findUniqueOrThrow({
+              where: { id: asset.id },
+              select: { variantsJson: true },
+            });
+            const curManifest = parseVariantsManifest(
+              freshAsset.variantsJson,
+              qualityLadder,
+            );
+            curManifest.quality_ladder = qualityLadder;
+            curManifest.preferred_variant = qualityLadder.includes(480)
+              ? '480p'
+              : (`${qualityLadder[0] ?? 360}p` as VideoQualityTier);
+            curManifest.source = {
+              storage_key: downloadSourceKey,
+              ext,
+              location: 'READY',
+              size_bytes: expectedSourceSize,
+              sha256: expectedSourceSha,
+              etag: head.info.etag ?? undefined,
+              status: 'VERIFIED',
+              verified_at: new Date().toISOString(),
+            };
+            const st = parseJobStepState(jobRow.step_state_json);
+            await tx.mediaAsset.update({
+              where: { id: asset.id },
+              data: {
+                variantsJson: JSON.stringify(curManifest),
+                rowVersion: { increment: 1 },
+              },
+            });
+            await tx.mediaProcessingJob.update({
+              where: { id: ctx.jobId },
+              data: {
+                stepStateJson: JSON.stringify({ ...st, source: 'READY' }),
+              },
+            });
+            return curManifest;
+          },
+        );
       } else {
         if (!sourceExists) {
           throw new DeterministicTranscodeError(
@@ -927,7 +970,8 @@ export class VideoTranscodeProcessor {
           );
         }
         const readyKey = `video-sources/ready/${ownerPrefix}/${asset.uuid}/f${f}/original.${ext}`;
-        const sourceContentType = ext === 'mov' ? 'video/quicktime' : 'video/mp4';
+        const sourceContentType =
+          ext === 'mov' ? 'video/quicktime' : 'video/mp4';
         const uploadedSource = await trackOp(
           this.uploadAndVerifyStepFile({
             ctx,
@@ -940,49 +984,52 @@ export class VideoTranscodeProcessor {
           }),
         );
 
-        manifest = await this.queue.runFencedMutation(ctx, async (tx, jobRow) => {
-          const freshAsset = await tx.mediaAsset.findUniqueOrThrow({
-            where: { id: asset.id },
-            select: { variantsJson: true },
-          });
-          const curManifest = parseVariantsManifest(
-            freshAsset.variantsJson,
-            qualityLadder,
-          );
-          curManifest.quality_ladder = qualityLadder;
-          curManifest.preferred_variant = qualityLadder.includes(480)
-            ? '480p'
-            : '360p';
-          curManifest.source = {
-            storage_key: readyKey,
-            ext,
-            location: 'READY',
-            size_bytes: uploadedSource.digest.sizeBytes,
-            sha256: uploadedSource.digest.sha256Hex,
-            etag: uploadedSource.etag,
-            status: 'VERIFIED',
-            verified_at: new Date().toISOString(),
-          };
+        manifest = await this.queue.runFencedMutation(
+          ctx,
+          async (tx, jobRow) => {
+            const freshAsset = await tx.mediaAsset.findUniqueOrThrow({
+              where: { id: asset.id },
+              select: { variantsJson: true },
+            });
+            const curManifest = parseVariantsManifest(
+              freshAsset.variantsJson,
+              qualityLadder,
+            );
+            curManifest.quality_ladder = qualityLadder;
+            curManifest.preferred_variant = qualityLadder.includes(480)
+              ? '480p'
+              : '360p';
+            curManifest.source = {
+              storage_key: readyKey,
+              ext,
+              location: 'READY',
+              size_bytes: uploadedSource.digest.sizeBytes,
+              sha256: uploadedSource.digest.sha256Hex,
+              etag: uploadedSource.etag,
+              status: 'VERIFIED',
+              verified_at: new Date().toISOString(),
+            };
 
-          const st = parseJobStepState(jobRow.step_state_json);
-          const nextSt: JobStepState = {
-            ...st,
-            source: 'READY',
-          };
+            const st = parseJobStepState(jobRow.step_state_json);
+            const nextSt: JobStepState = {
+              ...st,
+              source: 'READY',
+            };
 
-          await tx.mediaAsset.update({
-            where: { id: asset.id },
-            data: {
-              variantsJson: JSON.stringify(curManifest),
-              rowVersion: { increment: 1 },
-            },
-          });
-          await tx.mediaProcessingJob.update({
-            where: { id: ctx.jobId },
-            data: { stepStateJson: JSON.stringify(nextSt) },
-          });
-          return curManifest;
-        });
+            await tx.mediaAsset.update({
+              where: { id: asset.id },
+              data: {
+                variantsJson: JSON.stringify(curManifest),
+                rowVersion: { increment: 1 },
+              },
+            });
+            await tx.mediaProcessingJob.update({
+              where: { id: ctx.jobId },
+              data: { stepStateJson: JSON.stringify(nextSt) },
+            });
+            return curManifest;
+          },
+        );
       }
     }
 
@@ -1025,6 +1072,7 @@ export class VideoTranscodeProcessor {
         data: {
           processingStatus: ProcessingStatus.DONE,
           variantsStatus: 'VARIANTS_READY',
+          ...(isDirectR2Source ? { isOriginalPlayable: originalPlayable } : {}),
           preferredVariant: manifest.preferred_variant,
           storageKey: preferredVariantRecord.storage_key,
           sizeBytes: BigInt(preferredVariantRecord.size_bytes),
@@ -1160,14 +1208,23 @@ export class VideoTranscodeProcessor {
       },
     };
     if (typeof provider.downloadToFile === 'function') {
-      await provider.downloadToFile(key, destPath, expectedDigest, transferOpts);
+      await provider.downloadToFile(
+        key,
+        destPath,
+        expectedDigest,
+        transferOpts,
+      );
       tracker.lastProgressAt = Date.now();
       return;
     }
     const stream = await provider.getObjectStream(key);
     const partPath = `${destPath}.part-${Date.now()}`;
     const writable = fs.createWriteStream(partPath, { flags: 'wx' });
-    const chunksPromise = hashReadable(stream, transferOpts.onProgress, abortSignal);
+    const chunksPromise = hashReadable(
+      stream,
+      transferOpts.onProgress,
+      abortSignal,
+    );
     await new Promise<void>((resolve, reject) => {
       stream.pipe(writable);
       writable.on('finish', resolve);
@@ -1627,7 +1684,12 @@ export class VideoTranscodeProcessor {
         ];
       } else if (hasNice) {
         cmdBin = '/usr/bin/nice';
-        cmdArgs = ['-n', String(this.config.ffmpegNice), this.config.ffmpegBin, ...args];
+        cmdArgs = [
+          '-n',
+          String(this.config.ffmpegNice),
+          this.config.ffmpegBin,
+          ...args,
+        ];
       }
     }
 
@@ -1710,7 +1772,9 @@ export class VideoTranscodeProcessor {
 
       const onAbort = (): void => {
         disarmTether();
-        void killAndVerifyProcessExited(child.pid, child).catch(() => undefined);
+        void killAndVerifyProcessExited(child.pid, child).catch(
+          () => undefined,
+        );
       };
       abortSignal.addEventListener('abort', onAbort, { once: true });
 
@@ -1901,6 +1965,7 @@ export class VideoTranscodeProcessor {
             where: { id: assetId },
             data: {
               processingStatus: ProcessingStatus.ERROR,
+              variantsStatus: 'FAILED',
               variantsJson: JSON.stringify(curManifest),
               rowVersion: { increment: 1 },
             },
@@ -1925,7 +1990,11 @@ export class VideoTranscodeProcessor {
       });
 
       // R6: لا حذف تكراري للمجلد الأب؛ في VPS_CHUNKED يحذف source.{ext} فقط ثم rmdir غير تكراري
-      if (!isDirectR2Source && result.status === 'FAILED' && holdVerifiedOnStorage) {
+      if (
+        !isDirectR2Source &&
+        result.status === 'FAILED' &&
+        holdVerifiedOnStorage
+      ) {
         await fsp.unlink(sourcePath).catch(() => undefined);
         await fsp.rmdir(stagingDir).catch(() => undefined);
       }
@@ -2175,7 +2244,10 @@ export class VideoTranscodeProcessor {
       }
 
       for (const childEntry of childEntries) {
-        if (!childEntry.isDirectory() || !/^attempt-f\d+$/.test(childEntry.name)) {
+        if (
+          !childEntry.isDirectory() ||
+          !/^attempt-f\d+$/.test(childEntry.name)
+        ) {
           continue;
         }
         const attemptPath = path.join(assetDir, childEntry.name);
@@ -2183,7 +2255,9 @@ export class VideoTranscodeProcessor {
         if (!st || st.mtimeMs > cutoffMs) {
           continue;
         }
-        await fsp.rm(attemptPath, { recursive: true, force: true }).catch(() => undefined);
+        await fsp
+          .rm(attemptPath, { recursive: true, force: true })
+          .catch(() => undefined);
         removedAttempts += 1;
       }
 

@@ -18,8 +18,12 @@ import {
 } from '../queue/media-job-queue.service';
 import { StorageService } from '../storage.service';
 import { VideoMediaConfig } from '../video-media.config';
-import { decideSmartVideoPlan } from './smart-video-decision';
 import {
+  decideSmartVideoPlan,
+  isVideoOriginalPlayable,
+} from './smart-video-decision';
+import {
+  DeterministicTranscodeError,
   VideoTranscodeProcessor,
   VideoVariantsManifest,
 } from './video-transcode.processor';
@@ -92,6 +96,88 @@ describe('M3-2 — Smart Video Decision, USE_AS_IS Post-Copy SHA-256, R1 & R6 Cl
         ).route,
       ).toBe('TRANSCODE');
     });
+
+    it('M3-C Per-Tier Fast-Path (13-VIDEO §5.2): 480x864 يرمّز 360p وينسخ/يُريمكس 480p، و720p ينسخ 720p، و1080p يثبت isOriginalPlayable=true', () => {
+      // (أ) فيديو 480×864 (مشابه لـ a6fb343d): [360, 480] → 360p TRANSCODE + 480p USE_AS_IS
+      const plan480 = decideSmartVideoPlan(
+        makeInfo({ width: 480, height: 864, bitRate: 1_400_000 }),
+        18_000_000,
+      );
+      expect(plan480.ladder).toEqual([360, 480]);
+      expect(plan480.route).toBe('TRANSCODE');
+      expect(plan480.tierRoutes).toEqual({
+        '360p': 'TRANSCODE',
+        '480p': 'USE_AS_IS',
+      });
+      expect(plan480.isOriginalPlayable).toBe(true);
+
+      // (ب) عند غياب faststart على 480×864: 360p TRANSCODE + 480p REMUX + isOriginalPlayable=false
+      const plan480Remux = decideSmartVideoPlan(
+        makeInfo({
+          width: 480,
+          height: 864,
+          bitRate: 1_400_000,
+          hasFaststart: false,
+        }),
+        18_000_000,
+      );
+      expect(plan480Remux.tierRoutes).toEqual({
+        '360p': 'TRANSCODE',
+        '480p': 'REMUX',
+      });
+      expect(plan480Remux.isOriginalPlayable).toBe(false);
+
+      // (ج) فيديو 1280×720 متوافق: [360, 480, 720] → الدرجات الدنيا TRANSCODE و720p USE_AS_IS
+      const plan720 = decideSmartVideoPlan(
+        makeInfo({ width: 1280, height: 720, bitRate: 1_200_000 }),
+        10_000_000,
+      );
+      expect(plan720.ladder).toEqual([360, 480, 720]);
+      expect(plan720.tierRoutes).toEqual({
+        '360p': 'TRANSCODE',
+        '480p': 'TRANSCODE',
+        '720p': 'USE_AS_IS',
+      });
+      expect(plan720.isOriginalPlayable).toBe(true);
+
+      // (د) فيديو 1920×1080 متوافق (>780p): ترميز كل الدرجات لكن isOriginalPlayable=true للمرحلة M4
+      const plan1080 = decideSmartVideoPlan(
+        makeInfo({ width: 1920, height: 1080, bitRate: 2_500_000 }),
+        30_000_000,
+      );
+      expect(plan1080.tierRoutes).toEqual({
+        '360p': 'TRANSCODE',
+        '480p': 'TRANSCODE',
+        '720p': 'TRANSCODE',
+      });
+      expect(plan1080.isOriginalPlayable).toBe(true);
+
+      // (هـ) حاوية QuickTime (.mov) لا تُعتمد USE_AS_IS ولا playable مباشرة بل تدخل REMUX
+      const movPlan = decideSmartVideoPlan(
+        makeInfo({ formatName: 'mov,mp4,m4a,3gp,3g2,mj2' }),
+        4_000_000,
+        { contentType: 'video/quicktime', ext: 'mov' },
+      );
+      expect(isVideoOriginalPlayable(makeInfo(), { ext: 'mov' })).toBe(false);
+      expect(movPlan.isOriginalPlayable).toBe(false);
+      expect(movPlan.route).toBe('REMUX');
+
+      // (و) علم التراجع VIDEO_FASTPATH_ENABLED=false يجبر TRANSCODE للكل مع بقاء دقة isOriginalPlayable
+      const disabledPlan = decideSmartVideoPlan(makeInfo(), 4_000_000, {
+        fastpathEnabled: false,
+      });
+      expect(disabledPlan.route).toBe('TRANSCODE');
+      expect(disabledPlan.tierRoutes).toEqual({ '360p': 'TRANSCODE' });
+      expect(disabledPlan.isOriginalPlayable).toBe(true);
+
+      const saved = process.env.VIDEO_FASTPATH_ENABLED;
+      delete process.env.VIDEO_FASTPATH_ENABLED;
+      expect(new VideoMediaConfig().videoFastpathEnabled).toBe(true);
+      process.env.VIDEO_FASTPATH_ENABLED = 'false';
+      expect(new VideoMediaConfig().videoFastpathEnabled).toBe(false);
+      if (saved === undefined) delete process.env.VIDEO_FASTPATH_ENABLED;
+      else process.env.VIDEO_FASTPATH_ENABLED = saved;
+    });
   });
 
   describe('2. R1 (no ready/ or hold/), Adjustment C (USE_AS_IS SHA-256) & R6 (Zombie-Safe Cleanup)', () => {
@@ -119,6 +205,8 @@ describe('M3-2 — Smart Video Decision, USE_AS_IS Post-Copy SHA-256, R1 & R6 Cl
 
       let assetVariantsJson: string | null = null;
       let assetStatus: ProcessingStatus = ProcessingStatus.PENDING;
+      let assetVariantsStatus = 'PENDING';
+      let assetOriginalPlayable = false;
 
       const prisma = {
         mediaAsset: {
@@ -153,6 +241,8 @@ describe('M3-2 — Smart Video Decision, USE_AS_IS Post-Copy SHA-256, R1 & R6 Cl
               data: {
                 variantsJson?: string;
                 processingStatus?: ProcessingStatus;
+                variantsStatus?: string;
+                isOriginalPlayable?: boolean;
               };
             }) => {
               if (typeof data.variantsJson === 'string') {
@@ -160,6 +250,12 @@ describe('M3-2 — Smart Video Decision, USE_AS_IS Post-Copy SHA-256, R1 & R6 Cl
               }
               if (data.processingStatus) {
                 assetStatus = data.processingStatus;
+              }
+              if (typeof data.variantsStatus === 'string') {
+                assetVariantsStatus = data.variantsStatus;
+              }
+              if (typeof data.isOriginalPlayable === 'boolean') {
+                assetOriginalPlayable = data.isOriginalPlayable;
               }
               return Promise.resolve({});
             },
@@ -367,6 +463,8 @@ describe('M3-2 — Smart Video Decision, USE_AS_IS Post-Copy SHA-256, R1 & R6 Cl
         verifyCopyCalls,
         getVariantsJson: () => assetVariantsJson,
         getStatus: () => assetStatus,
+        getVariantsStatus: () => assetVariantsStatus,
+        getOriginalPlayable: () => assetOriginalPlayable,
       };
     }
 
@@ -583,6 +681,148 @@ describe('M3-2 — Smart Video Decision, USE_AS_IS Post-Copy SHA-256, R1 & R6 Cl
       expect(res.removedAttempts).toBe(1);
       await expect(fsp.access(oldDir)).rejects.toThrow();
       await expect(fsp.access(freshDir)).resolves.toBeUndefined();
+    });
+
+    it('M3-C Per-Tier Execution: 480x864 DIRECT_R2 يرمّز 360p فقط وينسخ 480p بـ copyObject مع تحديث variantsStatus و isOriginalPlayable', async () => {
+      const root = path.join(tmpDir, 'per-tier-480');
+      const assetUuid = crypto.randomUUID();
+      const h = setupHarness({
+        tmpRoot: root,
+        assetUuid,
+        sourceContent: Buffer.from('synthetic-480x864-h264-faststart'),
+        verifyCopyOk: true,
+      });
+      (h.ffprobe.probe as jest.Mock).mockResolvedValue({
+        valid: true,
+        errors: [],
+        info: makeInfo({ width: 480, height: 864, bitRate: 1_200_000 }),
+      });
+
+      const encodedTiers: string[] = [];
+      jest
+        .spyOn(
+          h.processor as unknown as {
+            encodeQualityVariant: (params: {
+              attemptDir: string;
+              spec: { quality: string };
+            }) => Promise<string>;
+          },
+          'encodeQualityVariant',
+        )
+        .mockImplementation(async (params) => {
+          encodedTiers.push(params.spec.quality);
+          const out = path.join(
+            params.attemptDir,
+            `${params.spec.quality}.mp4`,
+          );
+          await fsp.mkdir(path.dirname(out), { recursive: true });
+          await fsp.writeFile(out, Buffer.from('encoded-360p'));
+          return out;
+        });
+
+      const job: ClaimedJobRow = {
+        id: 4,
+        uuid: 'j4',
+        media_asset_id: 101,
+        job_type: 'TRANSCODE_VIDEO',
+        status: 'PROCESSING',
+        idempotency_key: `TRANSCODE_VIDEO:${assetUuid}`,
+        payload_json: JSON.stringify({
+          assetUuid,
+          sourceOrigin: 'R2_ORIGINAL',
+          originalStorageKey: h.originalKey,
+        }),
+        step_state_json: null,
+        attempt_count: 0,
+        max_attempts: 4,
+        next_retry_at: new Date(),
+        fencing_token: 4n,
+        locked_by: 'w4',
+        lease_until: new Date(Date.now() + 60_000),
+        heartbeat_at: new Date(),
+        last_error: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        finished_at: null,
+      };
+      await h.processor.processClaimedJob(job, {
+        jobId: 4,
+        workerId: 'w4',
+        fencingToken: 4n,
+      });
+
+      expect(encodedTiers).toEqual(['360p']);
+      expect(h.copyCalls).toHaveLength(1);
+      expect(h.copyCalls[0].dst).toBe(
+        `media/platform/${assetUuid}/f4/480p.mp4`,
+      );
+      expect(h.verifyCopyCalls).toEqual([
+        `media/platform/${assetUuid}/f4/480p.mp4`,
+      ]);
+      expect(h.getStatus()).toBe(ProcessingStatus.DONE);
+      expect(h.getVariantsStatus()).toBe('VARIANTS_READY');
+      expect(h.getOriginalPlayable()).toBe(true);
+    });
+
+    it('M3-C Failure State: الفشل النهائي يضبط variantsStatus=FAILED مع إبقاء isOriginalPlayable=true للملف المتوافق', async () => {
+      const root = path.join(tmpDir, 'fail-variants-status');
+      const assetUuid = crypto.randomUUID();
+      const h = setupHarness({
+        tmpRoot: root,
+        assetUuid,
+        sourceContent: Buffer.from('synthetic-1080p-compliant'),
+      });
+      (h.ffprobe.probe as jest.Mock).mockResolvedValue({
+        valid: true,
+        errors: [],
+        info: makeInfo({ width: 1920, height: 1080, bitRate: 2_500_000 }),
+      });
+
+      jest
+        .spyOn(
+          h.processor as unknown as {
+            encodeQualityVariant: () => Promise<string>;
+          },
+          'encodeQualityVariant',
+        )
+        .mockRejectedValue(
+          new DeterministicTranscodeError('SYNTHETIC_ENCODE_FATAL'),
+        );
+
+      const job: ClaimedJobRow = {
+        id: 5,
+        uuid: 'j5',
+        media_asset_id: 101,
+        job_type: 'TRANSCODE_VIDEO',
+        status: 'PROCESSING',
+        idempotency_key: `TRANSCODE_VIDEO:${assetUuid}`,
+        payload_json: JSON.stringify({
+          assetUuid,
+          sourceOrigin: 'R2_ORIGINAL',
+          originalStorageKey: h.originalKey,
+        }),
+        step_state_json: null,
+        attempt_count: 0,
+        max_attempts: 4,
+        next_retry_at: new Date(),
+        fencing_token: 5n,
+        locked_by: 'w5',
+        lease_until: new Date(Date.now() + 60_000),
+        heartbeat_at: new Date(),
+        last_error: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        finished_at: null,
+      };
+      await h.processor.processClaimedJob(job, {
+        jobId: 5,
+        workerId: 'w5',
+        fencingToken: 5n,
+      });
+
+      expect(h.getStatus()).toBe(ProcessingStatus.ERROR);
+      expect(h.getVariantsStatus()).toBe('FAILED');
+      expect(h.getOriginalPlayable()).toBe(true);
     });
   });
 });
