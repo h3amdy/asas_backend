@@ -18,7 +18,7 @@ import {
   ListObjectsV2Command,
   S3Client,
 } from '@aws-sdk/client-s3';
-import { ValidationPipe } from '@nestjs/common';
+import { Logger, ValidationPipe } from '@nestjs/common';
 import {
   AppType,
   MediaKind,
@@ -71,6 +71,7 @@ import { MediaJobQueueService } from '../queue/media-job-queue.service';
 import { R2StorageProvider } from '../r2-storage.provider';
 import { StorageService } from '../storage.service';
 import { UploadValidationHelper } from '../upload-validation.helper';
+import { generateMediaDownloadUrlResponse } from '../video-delivery.helper';
 import {
   assertSafeR2SandboxEnvironment,
   R2Credentials,
@@ -420,6 +421,7 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
       VIDEO_UPLOAD_ENABLED: 'true',
       MEDIA_R2_KINDS: 'IMAGE,AUDIO,DOCUMENT',
       MEDIA_R2_OWNERS: 'PLATFORM,SCHOOL',
+      MEDIA_QUEUE_KINDS: 'IMAGE,AUDIO',
       MEDIA_DIRECT_UPLOAD_KINDS: 'IMAGE,AUDIO,DOCUMENT',
       MEDIA_DIRECT_UPLOAD_OWNERS: 'PLATFORM,SCHOOL',
       MEDIA_DIRECT_UPLOAD_SCHOOL_UUIDS: '',
@@ -526,6 +528,8 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
       validation,
       accessPolicy,
       directUpload,
+      config,
+      r2Provider,
     );
     platformUploadService = new PlatformMediaUploadService(
       prisma,
@@ -708,23 +712,61 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
     expect(headValid.kind).toBe('FOUND');
 
     const tComplete0 = Date.now();
-    const completeValid: any = await schoolUploadService.completeSession(
+    const completeValid = (await schoolUploadService.completeSession(
       initValid.upload_session_uuid,
       schoolId,
       schoolUuid,
       schoolUserId,
       { original_sha256: jpg.sha256Hex },
-    );
+    )) as {
+      original_status?: string;
+      original_playable?: boolean;
+      variants_status?: string;
+      processing_status?: string;
+    };
     const completeMs = Date.now() - tComplete0;
     expect(completeValid.original_status).toBe('ORIGINAL_STORED');
-    expect(completeValid.original_playable).toBe(true);
-    expect(completeValid.processing_status).toBe('DONE');
+    expect(completeValid.original_playable).toBe(false);
+    expect(completeValid.variants_status).toBe('QUEUED');
+    expect(completeValid.processing_status).toBe('PROCESSING');
 
     const assetValid = await prisma.mediaAsset.findUniqueOrThrow({
       where: { uuid: initValid.media_asset_uuid },
     });
     expect(assetValid.originalSha256).toBe(jpg.sha256Hex);
     expect(assetValid.originalStatus).toBe('ORIGINAL_STORED');
+
+    // تحقق M4 حي على دالة التوقيع والتنزيل المبكر عبر R2 Sandbox فقط
+    // (لا يدّعي اختبار دورة عامل ProcessImageProcessor الكاملة):
+    // (أ) قبل انتهاء PROCESS_IMAGE يكون التنزيل محجوباً بـ 409 NOT_READY
+    await expect(
+      generateMediaDownloadUrlResponse({
+        asset: assetValid,
+        r2Storage: r2Provider,
+        videoConfig: config,
+        logger: new Logger('S1SandboxDownloadTest'),
+        actorLabel: 'staging-student',
+      }),
+    ).rejects.toThrow();
+
+    // (ب) محاكاة isOriginalPlayable=true في الذاكرة مع QUEUED للتحقق من
+    // الإتاحة المبكرة وتطابق بصمة الكائن المُنزَّل من R2 Sandbox (بدون تشغيل العامل)
+    const s1DownloadUrl = await generateMediaDownloadUrlResponse({
+      asset: { ...assetValid, isOriginalPlayable: true },
+      r2Storage: r2Provider,
+      videoConfig: config,
+      logger: new Logger('S1SandboxDownloadTest'),
+      actorLabel: 'staging-student',
+    });
+    expect(s1DownloadUrl.is_original_fallback).toBe(true);
+    expect(s1DownloadUrl.variant).toBe('original');
+    const fetchedOrig = await fetch(s1DownloadUrl.url);
+    expect(fetchedOrig.status).toBe(200);
+    const downloadedBuf = Buffer.from(await fetchedOrig.arrayBuffer());
+    expect(downloadedBuf.length).toBe(jpg.buffer.length);
+    expect(createHash('sha256').update(downloadedBuf).digest('hex')).toBe(
+      jpg.sha256Hex,
+    );
 
     // 2) رفع بايتات مزوّرة على رابط موقّع ببصمة أصلية (R2 ChecksumSHA256 enforcement)
     const tamperedBytes = Buffer.from(jpg.buffer);
@@ -830,7 +872,7 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
     expect(up2.status).toBe(200);
 
     const tComp = Date.now();
-    const completed: any = await schoolUploadService.completeSession(
+    const completed = (await schoolUploadService.completeSession(
       init.upload_session_uuid,
       schoolId,
       schoolUuid,
@@ -842,11 +884,17 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
         ],
         original_sha256: mp3.sha256Hex,
       },
-    );
+    )) as {
+      original_status?: string;
+      original_playable?: boolean;
+      variants_status?: string;
+      processing_status?: string;
+    };
     const compMs = Date.now() - tComp;
     expect(completed.original_status).toBe('ORIGINAL_STORED');
-    expect(completed.original_playable).toBe(true);
-    expect(completed.processing_status).toBe('DONE');
+    expect(completed.original_playable).toBe(false);
+    expect(completed.variants_status).toBe('QUEUED');
+    expect(completed.processing_status).toBe('PROCESSING');
 
     // Probe بعد الاكتمال لا يتعطل (B3)
     const probeDone: any = await schoolUploadService.probeSession(
@@ -952,7 +1000,7 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
       apiStayBelowDio30sTimeout: completeApiMs < 30_000,
       initElapsedMs: Date.now() - tInit,
     };
-  });
+  }, 600_000);
 
   it('S6: Backfill المصنّف (--dry-run + --verify-video-sha256 + Zero-Diff) + pg_dump/B5 + restore DB + VIDEO على VPS_CHUNKED', async () => {
     // 1) إبقاء VIDEO على VPS_CHUNKED حتى مع uploadModePreference = DIRECT_R2
@@ -1193,7 +1241,17 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
     };
   });
 
-  it('S7 + S8 + S9 + S10 (أ–ب): رفض ListParts المزورة + تنظيف SINGLE_PUT/أيتام + Side-by-Side + RECONCILIATION_REQUIRED و HOLD_FOR_REVIEW', async () => {
+  // ملاحظة التغطية خارج هذا الملف:
+  // - S7 (حالات ListParts المزوّرة الخمس):
+  //   src/shared/media/m2-direct-upload.spec.ts
+  //   (describe: "3. فحوصات ListParts الستة (S7) والانتقالات الصريحة (D3)")
+  // - S8-ب (فشل DB بعد رفع R2 ومعالجة media_r2_orphan_cleanup):
+  //   src/shared/media/m2-direct-upload.spec.ts
+  //   و src/shared/media/m3-ab-4-from-url.postgres.integration.spec.ts
+  // - S10 (فرع PROBE_AND_ADOPT):
+  //   src/shared/media/m3-4-rollback-and-sessions.postgres.integration.spec.ts
+  //   و src/shared/media/worker/m3-worker-lanes-and-b5.postgres.integration.spec.ts
+  it('S8-أ + S9 + S10 (أ–ب): تنظيف SINGLE_PUT المنتهي + Side-by-Side + RECONCILIATION_REQUIRED و HOLD_FOR_REVIEW', async () => {
     // S8: تنظيف SINGLE_PUT منتهٍ في R2 + معالجة media_r2_orphan_cleanup
     const stalePayload = buildDeterministicPayload(
       Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
@@ -1757,9 +1815,15 @@ describe('M2 Live Cloudflare R2 Sandbox + Isolated PostgreSQL (S1–S11 أ–ط 
     for (let i = 0; i < 60; i++) {
       const a = await prisma.mediaAsset.findUnique({
         where: { uuid: oldInit.media_asset_uuid },
-        select: { processingStatus: true },
+        select: { processingStatus: true, variantsStatus: true },
       });
-      if (a && a.processingStatus !== ProcessingStatus.PROCESSING) break;
+      if (
+        a &&
+        (a.processingStatus !== ProcessingStatus.PROCESSING ||
+          a.variantsStatus === 'QUEUED')
+      ) {
+        break;
+      }
       await new Promise((r) => setTimeout(r, 250));
     }
     const oldWallMs = Date.now() - tOld0;
