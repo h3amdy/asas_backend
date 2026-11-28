@@ -501,11 +501,10 @@ describe('M2 DirectUpload — Config, DTOs, ListParts, E1 & Cleanup Guards', () 
       expect(r2Mock.deleteObject).not.toHaveBeenCalled();
     });
 
-    it('لا يعتبر HeadObject.ChecksumSHA256 بديلاً عن البث الفعلي لـ SHA-256 قبل ORIGINAL_STORED', async () => {
+    it('يرفض فوراً SHA256_MISMATCH عندما يختلف checksumSha256Base64 في HeadObject دون استدعاء streamComputeSha256', async () => {
       const payload = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]); // JPEG magic
-      const wrongSha = 'e'.repeat(64);
+      const wrongShaB64 = Buffer.from('f'.repeat(64), 'hex').toString('base64');
       const expectedSha = 'a'.repeat(64);
-      const expectedB64 = Buffer.from(expectedSha, 'hex').toString('base64');
 
       const config = new VideoMediaConfig();
       const prismaMock = {
@@ -525,14 +524,11 @@ describe('M2 DirectUpload — Config, DTOs, ListParts, E1 & Cleanup Guards', () 
             sizeBytes: payload.length,
             etag: '"etag1"',
             contentType: 'image/jpeg',
-            checksumSha256Base64: expectedB64, // حتى لو تطابق Header!
+            checksumSha256Base64: wrongShaB64,
           },
         }),
         readObjectHeadBytes: jest.fn().mockResolvedValue(payload),
-        streamComputeSha256: jest.fn().mockResolvedValue({
-          sha256Hex: wrongSha,
-          bytes: payload.length,
-        }),
+        streamComputeSha256: jest.fn(),
         deleteObject: jest.fn().mockResolvedValue(undefined),
         headObject: jest.fn().mockResolvedValue({ kind: 'NOT_FOUND' }),
       };
@@ -571,7 +567,165 @@ describe('M2 DirectUpload — Config, DTOs, ListParts, E1 & Cleanup Guards', () 
         }),
       ).rejects.toMatchObject({ response: { error: 'SHA256_MISMATCH' } });
 
-      expect(r2Mock.streamComputeSha256).toHaveBeenCalledTimes(1);
+      expect(r2Mock.streamComputeSha256).not.toHaveBeenCalled();
+    });
+
+    it('يتيح فيديو MP4 فوراً في /complete بدون تنزيل للـ VPS ويُنشئ TRANSCODE_VIDEO مباشرة', async () => {
+      const mp4Head = Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
+      ]);
+      const expectedSha = 'a'.repeat(64);
+      const jobUpsert = jest.fn().mockResolvedValue({});
+      const assetUpdate = jest.fn().mockResolvedValue({ processingProfileVersion: 1 });
+      const prismaMock = {
+        $transaction: jest.fn(async (cb: (tx: unknown) => Promise<unknown>) =>
+          cb({
+            mediaUploadSession: {
+              updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            },
+            mediaAsset: { update: assetUpdate },
+            mediaProcessingJob: { upsert: jobUpsert },
+          }),
+        ),
+      };
+      const r2Mock = {
+        headObjectDetailed: jest.fn().mockResolvedValue({
+          kind: 'FOUND',
+          info: {
+            key: 'school/au-vid/original.mp4',
+            sizeBytes: 25_000_000,
+            etag: '"vid-etag"',
+            contentType: 'video/mp4',
+          },
+        }),
+        readObjectHeadBytes: jest.fn().mockResolvedValue(mp4Head),
+        streamComputeSha256: jest.fn(),
+      };
+
+      const service = new DirectUploadService(
+        prismaMock as unknown as PrismaService,
+        new VideoMediaConfig(),
+        r2Mock as unknown as R2StorageProvider,
+        {} as unknown as StorageService,
+        new UploadValidationHelper(new VideoMediaConfig()),
+      );
+
+      const res = await (
+        service as unknown as DirectUploadServiceInternal
+      ).verifyAndAdoptCompletedObject({
+        snap: {
+          id: 10,
+          uuid: 'u-vid',
+          assetId: 20,
+          assetUuid: 'au-vid',
+          ownerType: 'SCHOOL',
+          kind: MediaKind.VIDEO,
+          uploadTransport: 'DIRECT_R2_MULTIPART',
+          totalSizeBytes: 25_000_000,
+          chunkSizeBytes: 8_388_608,
+          r2TempKey: 'school/au-vid/original.mp4',
+          r2UploadId: 'up-1',
+          expectedSha256: expectedSha,
+          completeAttemptCount: 0,
+        },
+        token: BigInt(1),
+        currentPhase: 'PRE_VERIFY',
+        expectedSha256: expectedSha,
+        now: new Date(),
+      });
+
+      expect(r2Mock.streamComputeSha256).not.toHaveBeenCalled();
+      expect(res.original_status).toBe('ORIGINAL_STORED');
+      expect(res.original_playable).toBe(true);
+      expect(assetUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            originalStatus: 'ORIGINAL_STORED',
+            isOriginalPlayable: true,
+          }),
+        }),
+      );
+      expect(jobUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({
+            jobType: 'TRANSCODE_VIDEO',
+          }),
+        }),
+      );
+    });
+
+    it('يتيح الصوت MP3 فوراً في /complete بدون تنزيل للـ VPS ويُنشئ PROCESS_AUDIO', async () => {
+      const mp3Head = Buffer.from([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, 0x00, 0x00]);
+      const expectedSha = 'b'.repeat(64);
+      const jobUpsert = jest.fn().mockResolvedValue({});
+      const assetUpdate = jest.fn().mockResolvedValue({ processingProfileVersion: 1 });
+      const prismaMock = {
+        $transaction: jest.fn(async (cb: (tx: unknown) => Promise<unknown>) =>
+          cb({
+            mediaUploadSession: {
+              updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+            },
+            mediaAsset: { update: assetUpdate },
+            mediaProcessingJob: { upsert: jobUpsert },
+          }),
+        ),
+      };
+      const r2Mock = {
+        headObjectDetailed: jest.fn().mockResolvedValue({
+          kind: 'FOUND',
+          info: {
+            key: 'school/au-aud/original.mp3',
+            sizeBytes: 10_400_000,
+            etag: '"aud-etag"',
+            contentType: 'audio/mpeg',
+          },
+        }),
+        readObjectHeadBytes: jest.fn().mockResolvedValue(mp3Head),
+        streamComputeSha256: jest.fn(),
+      };
+
+      const service = new DirectUploadService(
+        prismaMock as unknown as PrismaService,
+        new VideoMediaConfig(),
+        r2Mock as unknown as R2StorageProvider,
+        {} as unknown as StorageService,
+        new UploadValidationHelper(new VideoMediaConfig()),
+      );
+
+      const res = await (
+        service as unknown as DirectUploadServiceInternal
+      ).verifyAndAdoptCompletedObject({
+        snap: {
+          id: 11,
+          uuid: 'u-aud',
+          assetId: 21,
+          assetUuid: 'au-aud',
+          ownerType: 'SCHOOL',
+          kind: MediaKind.AUDIO,
+          uploadTransport: 'DIRECT_R2_SINGLE_PUT',
+          totalSizeBytes: 10_400_000,
+          chunkSizeBytes: 8_388_608,
+          r2TempKey: 'school/au-aud/original.mp3',
+          r2UploadId: null,
+          expectedSha256: expectedSha,
+          completeAttemptCount: 0,
+        },
+        token: BigInt(1),
+        currentPhase: 'PRE_VERIFY',
+        expectedSha256: expectedSha,
+        now: new Date(),
+      });
+
+      expect(r2Mock.streamComputeSha256).not.toHaveBeenCalled();
+      expect(res.original_status).toBe('ORIGINAL_STORED');
+      expect(res.original_playable).toBe(true);
+      expect(jobUpsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({
+            jobType: 'PROCESS_AUDIO',
+          }),
+        }),
+      );
     });
 
     it('يحظر MediaCleanupService الهدم على complete_request_started_at غير محسومة أو CLOSED_NOT_IN_R2 ويحترم قفل B5', async () => {

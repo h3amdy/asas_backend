@@ -176,7 +176,7 @@ describe('M4 — projectLegacyProcessingStatus (جدول الحالات التس
       }
     }
 
-    // 8. VIDEO + VARIANTS_READY -> DONE
+    // 8. VIDEO + VARIANTS_READY or NOT_REQUIRED+playable -> DONE
     expect(
       projectLegacyProcessingStatus({
         kind: MediaKind.VIDEO,
@@ -184,6 +184,15 @@ describe('M4 — projectLegacyProcessingStatus (جدول الحالات التس
         originalStatus: 'ORIGINAL_STORED',
         isOriginalPlayable: false,
         variantsStatus: 'VARIANTS_READY',
+      }),
+    ).toBe('DONE');
+    expect(
+      projectLegacyProcessingStatus({
+        kind: MediaKind.VIDEO,
+        processingStatus: ProcessingStatus.DONE,
+        originalStatus: 'ORIGINAL_STORED',
+        isOriginalPlayable: true,
+        variantsStatus: 'NOT_REQUIRED',
       }),
     ).toBe('DONE');
 
@@ -722,5 +731,85 @@ describe('M4 — VideoMediaConfig.allowVideoOriginalFallback & download-url Earl
         }),
       ).rejects.toThrow(BadRequestException);
     }
+  });
+
+  it('VIDEO أثناء PROCESSING: يتيح thumb فور توثيقها ويرمي 409 NOT_READY قبل توليدها حتى لو الأصل متاحاً', async () => {
+    const config = new VideoMediaConfig();
+
+    const processingNoThumbYet = makeAsset({
+      kind: MediaKind.VIDEO,
+      processingStatus: ProcessingStatus.PROCESSING,
+      originalStatus: 'ORIGINAL_STORED',
+      isOriginalPlayable: true,
+      variantsStatus: 'PENDING',
+      variantsJson: null,
+    });
+    const noThumbErr = await captureHttpError(
+      generateMediaDownloadUrlResponse({
+        asset: processingNoThumbYet,
+        requestedVariant: 'thumb',
+        r2Storage,
+        videoConfig: config,
+        logger,
+        actorLabel: 'student-1',
+      }),
+    );
+    expect(noThumbErr).toBeInstanceOf(ConflictException);
+
+    const processingWithVerifiedThumb = makeAsset({
+      kind: MediaKind.VIDEO,
+      processingStatus: ProcessingStatus.PROCESSING,
+      originalStatus: 'ORIGINAL_STORED',
+      isOriginalPlayable: true,
+      variantsStatus: 'PROCESSING',
+      variantsJson: JSON.stringify({
+        schema_version: 1,
+        quality_ladder: [360, 480],
+        preferred_variant: '480p',
+        thumb: {
+          status: 'VERIFIED',
+          storage_key: 'school/10/videos/v401/thumb.webp',
+          size_bytes: 4_500,
+          sha256: SHA_THUMB,
+        },
+        variants: {},
+      }),
+    });
+    const thumbRes = await generateMediaDownloadUrlResponse({
+      asset: processingWithVerifiedThumb,
+      requestedVariant: 'thumb',
+      r2Storage,
+      videoConfig: config,
+      logger,
+      actorLabel: 'student-1',
+    });
+    expect(thumbRes).toMatchObject({
+      variant: 'thumb',
+      sha256: SHA_THUMB,
+      content_type: 'image/webp',
+      is_original_fallback: false,
+    });
+
+    const notRequiredVideo = makeAsset({
+      kind: MediaKind.VIDEO,
+      processingStatus: ProcessingStatus.DONE,
+      originalStatus: 'ORIGINAL_STORED',
+      isOriginalPlayable: true,
+      variantsStatus: 'NOT_REQUIRED',
+      variantsJson: null,
+    });
+    const notReqRes = await generateMediaDownloadUrlResponse({
+      asset: notRequiredVideo,
+      r2Storage,
+      videoConfig: config,
+      logger,
+      actorLabel: 'student-1',
+    });
+    expect(notReqRes).toMatchObject({
+      variant: 'original',
+      sha256: SHA_ORIG,
+      content_type: 'video/mp4',
+      is_original_fallback: true,
+    });
   });
 });

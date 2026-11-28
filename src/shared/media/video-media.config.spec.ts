@@ -15,6 +15,7 @@ import {
   computeLiveRequiredFreeBytes,
   computePreStepRequiredFreeBytes,
   getVariantEncodingProfile,
+  parseBackgroundProcessingKinds,
   parseVideoMediaEnv,
   parseFfmpegTuning,
 } from './video-media.config';
@@ -516,6 +517,59 @@ describe('parseFfmpegTuning (VIDEO PERFORMANCE — chat339)', () => {
         if (prev[k] === undefined) delete process.env[k];
         else process.env[k] = prev[k];
       }
+    }
+  });
+});
+
+describe('URS-6: parseBackgroundProcessingKinds (MEDIA_BACKGROUND_PROCESSING_KINDS)', () => {
+  it('يفعّل VIDEO, IMAGE, AUDIO افتراضياً عند غياب المتغير أو فراغه', () => {
+    expect(parseBackgroundProcessingKinds({})).toEqual({
+      kinds: ['VIDEO', 'IMAGE', 'AUDIO'],
+      problems: [],
+    });
+    expect(
+      parseBackgroundProcessingKinds({ MEDIA_BACKGROUND_PROCESSING_KINDS: '' }),
+    ).toEqual({
+      kinds: ['VIDEO', 'IMAGE', 'AUDIO'],
+      problems: [],
+    });
+  });
+
+  it('يدعم NONE/OFF لتعطيل المعالجة الخلفية أو تحديد مجموعة فرعية مثل IMAGE,AUDIO', () => {
+    expect(
+      parseBackgroundProcessingKinds({
+        MEDIA_BACKGROUND_PROCESSING_KINDS: 'NONE',
+      }),
+    ).toEqual({ kinds: [], problems: [] });
+    expect(
+      parseBackgroundProcessingKinds({
+        MEDIA_BACKGROUND_PROCESSING_KINDS: 'off',
+      }),
+    ).toEqual({ kinds: [], problems: [] });
+    expect(
+      parseBackgroundProcessingKinds({
+        MEDIA_BACKGROUND_PROCESSING_KINDS: 'image, audio',
+      }),
+    ).toEqual({ kinds: ['IMAGE', 'AUDIO'], problems: [] });
+  });
+
+  it('يسجل مشكلة صريحة عند تمرير قيمة غير معروفة ويحترم VideoMediaConfig.isBackgroundProcessingEnabled', () => {
+    const res = parseBackgroundProcessingKinds({
+      MEDIA_BACKGROUND_PROCESSING_KINDS: 'VIDEO,PDF',
+    });
+    expect(res.kinds).toEqual(['VIDEO']);
+    expect(res.problems).toHaveLength(1);
+
+    const prev = process.env.MEDIA_BACKGROUND_PROCESSING_KINDS;
+    process.env.MEDIA_BACKGROUND_PROCESSING_KINDS = 'IMAGE';
+    try {
+      const cfg = new VideoMediaConfig();
+      expect(cfg.isBackgroundProcessingEnabled('IMAGE')).toBe(true);
+      expect(cfg.isBackgroundProcessingEnabled('VIDEO')).toBe(false);
+      expect(cfg.isBackgroundProcessingEnabled('AUDIO')).toBe(false);
+    } finally {
+      if (prev === undefined) delete process.env.MEDIA_BACKGROUND_PROCESSING_KINDS;
+      else process.env.MEDIA_BACKGROUND_PROCESSING_KINDS = prev;
     }
   });
 });

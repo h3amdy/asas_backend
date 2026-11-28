@@ -5,28 +5,37 @@ import {
 } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { ThrottlerModule } from '@nestjs/throttler';
+import type { Express } from 'express';
 import request from 'supertest';
-import { SchoolAuthController } from '../../school/auth/school-auth.controller';
-import { SchoolAuthService } from '../../school/auth/school-auth.service';
-import { SchoolJwtAuthGuard } from '../../school/auth/guards/school-jwt-auth.guard';
+import type { UserCodeGeneratorService } from '../user-code/user-code-generator.service';
+import type { PrismaService } from '../../prisma/prisma.service';
+import { ImportsService } from '../../owner/imports/imports.service';
 import { PlatformAuthController } from '../../platform/auth/platform-auth.controller';
 import { PlatformAuthService } from '../../platform/auth/platform-auth.service';
 import { PlatformJwtAuthGuard } from '../../platform/auth/guards/platform-jwt-auth.guard';
-import { StudentRegistrationController } from '../../public/student-registration/student-registration.controller';
-import { StudentRegistrationService } from '../../public/student-registration/student-registration.service';
-import { OtpBypassGuard } from '../../public/student-registration/guards/otp-bypass.guard';
-import { OtpService } from '../../shared/otp/otp.service';
+import { BookSemester } from '../../platform/books/dto/create-book.dto';
 import { PlatformBooksController } from '../../platform/books/platform-books.controller';
 import { PlatformBooksService } from '../../platform/books/platform-books.service';
-import { BookSemester } from '../../platform/books/dto/create-book.dto';
-import { ImportsService } from '../../owner/imports/imports.service';
-import { TeachersService } from '../../school/manager/teachers/teachers.service';
-import { ParentsService } from '../../school/manager/parents/parents.service';
+import type { PlatformSessionsService } from '../../platform/sessions/platform-sessions.service';
 import { PlatformUsersService } from '../../platform/users/platform-users.service';
+import { OtpBypassGuard } from '../../public/student-registration/guards/otp-bypass.guard';
+import { StudentRegistrationController } from '../../public/student-registration/student-registration.controller';
+import { StudentRegistrationService } from '../../public/student-registration/student-registration.service';
+import type { SubscriptionTrialService } from '../../school/common/subscription/subscription-trial.service';
+import { SchoolAuthController } from '../../school/auth/school-auth.controller';
+import { SchoolAuthService } from '../../school/auth/school-auth.service';
+import { SchoolJwtAuthGuard } from '../../school/auth/guards/school-jwt-auth.guard';
+import { generateReadablePassword } from '../../school/manager/common/password-generator.util';
+import { ParentsService } from '../../school/manager/parents/parents.service';
+import { TeachersService } from '../../school/manager/teachers/teachers.service';
+import { OtpService } from '../../shared/otp/otp.service';
+
+type SupertestServer = Parameters<typeof request>[0];
 
 describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)', () => {
   describe('SEC-AUTH-01 & SEC-OTP-03 — HTTP Rate Limiting (ThrottlerGuard)', () => {
     let app: INestApplication;
+    let httpServer: SupertestServer;
 
     const schoolAuthServiceMock = {
       login: jest.fn().mockResolvedValue({ ok: true }),
@@ -84,7 +93,8 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         .compile();
 
       app = moduleRef.createNestApplication();
-      app.getHttpAdapter().getInstance().set('trust proxy', true);
+      const expressApp = app.getHttpAdapter().getInstance() as Express;
+      expressApp.set('trust proxy', true);
       app.useGlobalPipes(
         new ValidationPipe({
           whitelist: true,
@@ -93,6 +103,7 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         }),
       );
       await app.init();
+      httpServer = app.getHttpServer() as SupertestServer;
     });
 
     afterAll(async () => {
@@ -108,14 +119,14 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
       };
 
       for (let i = 0; i < 10; i++) {
-        await request(app.getHttpServer())
+        await request(httpServer)
           .post('/school/auth/login')
           .set('X-Forwarded-For', '10.10.1.1')
           .send(loginPayload)
           .expect(201);
       }
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/school/auth/login')
         .set('X-Forwarded-For', '10.10.1.1')
         .send(loginPayload)
@@ -129,14 +140,14 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
       };
 
       for (let i = 0; i < 20; i++) {
-        await request(app.getHttpServer())
+        await request(httpServer)
           .post('/school/auth/refresh')
           .set('X-Forwarded-For', '10.10.1.2')
           .send(refreshPayload)
           .expect(201);
       }
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/school/auth/refresh')
         .set('X-Forwarded-For', '10.10.1.2')
         .send(refreshPayload)
@@ -150,14 +161,14 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
       };
 
       for (let i = 0; i < 10; i++) {
-        await request(app.getHttpServer())
+        await request(httpServer)
           .post('/auth/platform/login')
           .set('X-Forwarded-For', '10.10.2.1')
           .send(loginPayload)
           .expect(201);
       }
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/auth/platform/login')
         .set('X-Forwarded-For', '10.10.2.1')
         .send(loginPayload)
@@ -169,14 +180,14 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
       };
 
       for (let i = 0; i < 20; i++) {
-        await request(app.getHttpServer())
+        await request(httpServer)
           .post('/auth/platform/refresh')
           .set('X-Forwarded-For', '10.10.2.2')
           .send(refreshPayload)
           .expect(201);
       }
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/auth/platform/refresh')
         .set('X-Forwarded-For', '10.10.2.2')
         .send(refreshPayload)
@@ -185,28 +196,28 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
 
     it('SEC-OTP-03: throttles request-otp and verify-otp after 5 requests per minute', async () => {
       for (let i = 0; i < 5; i++) {
-        await request(app.getHttpServer())
+        await request(httpServer)
           .post('/public/student-registration/request-otp')
           .set('X-Forwarded-For', '10.10.3.1')
           .send({ phone: '770000001' })
           .expect(200);
       }
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/public/student-registration/request-otp')
         .set('X-Forwarded-For', '10.10.3.1')
         .send({ phone: '770000001' })
         .expect(429);
 
       for (let i = 0; i < 5; i++) {
-        await request(app.getHttpServer())
+        await request(httpServer)
           .post('/public/student-registration/verify-otp')
           .set('X-Forwarded-For', '10.10.3.2')
           .send({ registrationRequestId: 'req-1', code: '123456' })
           .expect(200);
       }
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/public/student-registration/verify-otp')
         .set('X-Forwarded-For', '10.10.3.2')
         .send({ registrationRequestId: 'req-1', code: '123456' })
@@ -216,6 +227,7 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
 
   describe('SEC-PLT-01 — PlatformAdminGuard on PlatformBooksController write routes', () => {
     let app: INestApplication;
+    let httpServer: SupertestServer;
 
     const booksServiceMock = {
       findAll: jest.fn().mockResolvedValue([]),
@@ -236,10 +248,16 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         .overrideGuard(PlatformJwtAuthGuard)
         .useValue({
           canActivate: (ctx: ExecutionContext) => {
-            const req = ctx.switchToHttp().getRequest();
+            const req = ctx.switchToHttp().getRequest<{
+              user?: { sub: string; role: string };
+              headers: Record<string, string | string[] | undefined>;
+            }>();
+            const roleHeader = req.headers['x-test-role'];
+            const role =
+              typeof roleHeader === 'string' ? roleHeader : 'PLATFORM_TEACHER';
             req.user = {
               sub: 'user-uuid-1',
-              role: req.headers['x-test-role'] || 'PLATFORM_TEACHER',
+              role,
             };
             return true;
           },
@@ -255,6 +273,7 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         }),
       );
       await app.init();
+      httpServer = app.getHttpServer() as SupertestServer;
     });
 
     afterAll(async () => {
@@ -266,17 +285,17 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
     });
 
     it('allows PLATFORM_TEACHER to read books but rejects POST/PATCH/DELETE with 403', async () => {
-      await request(app.getHttpServer())
+      await request(httpServer)
         .get('/platform/books')
         .set('x-test-role', 'PLATFORM_TEACHER')
         .expect(200);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .get('/platform/books/1')
         .set('x-test-role', 'PLATFORM_TEACHER')
         .expect(200);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/platform/books')
         .set('x-test-role', 'PLATFORM_TEACHER')
         .send({
@@ -287,18 +306,18 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         })
         .expect(403);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .patch('/platform/books/1')
         .set('x-test-role', 'PLATFORM_TEACHER')
         .send({ title: 'تعديل' })
         .expect(403);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .patch('/platform/books/1/toggle')
         .set('x-test-role', 'PLATFORM_TEACHER')
         .expect(403);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .delete('/platform/books/1')
         .set('x-test-role', 'PLATFORM_TEACHER')
         .expect(403);
@@ -310,7 +329,7 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
     });
 
     it('allows PLATFORM_ADMIN to execute POST/PATCH/DELETE on books', async () => {
-      await request(app.getHttpServer())
+      await request(httpServer)
         .post('/platform/books')
         .set('x-test-role', 'PLATFORM_ADMIN')
         .send({
@@ -321,18 +340,18 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         })
         .expect(201);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .patch('/platform/books/1')
         .set('x-test-role', 'PLATFORM_ADMIN')
         .send({ title: 'تعديل' })
         .expect(200);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .patch('/platform/books/1/toggle')
         .set('x-test-role', 'PLATFORM_ADMIN')
         .expect(200);
 
-      await request(app.getHttpServer())
+      await request(httpServer)
         .delete('/platform/books/1')
         .set('x-test-role', 'PLATFORM_ADMIN')
         .expect(200);
@@ -349,38 +368,97 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
       jest.restoreAllMocks();
     });
 
-    it('generates passwords in ImportsService, TeachersService, ParentsService, and PlatformUsersService without Math.random()', async () => {
+    it('generates passwords in ImportsService, generateReadablePassword, TeachersService, ParentsService, and PlatformUsersService without Math.random()', async () => {
       const mathRandomSpy = jest.spyOn(Math, 'random');
 
       const importsService = new ImportsService(
-        {} as any,
-        {} as any,
-        {} as any,
-      );
+        {} as unknown as PrismaService,
+        {} as unknown as SubscriptionTrialService,
+        {} as unknown as UserCodeGeneratorService,
+      ) as unknown as {
+        generateImportPassword: (
+          role: 'STUDENT' | 'PARENT' | 'TEACHER',
+        ) => string;
+      };
       for (let i = 0; i < 20; i++) {
-        const studentPwd = (importsService as any).generateImportPassword('STUDENT');
+        const studentPwd = importsService.generateImportPassword('STUDENT');
         expect(studentPwd).toMatch(/^[1-9]\d{7}$/);
 
-        const teacherPwd = (importsService as any).generateImportPassword('TEACHER');
+        const teacherPwd = importsService.generateImportPassword('TEACHER');
         expect(teacherPwd).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{12}$/);
 
-        const parentPwd = (importsService as any).generateImportPassword('PARENT');
+        const parentPwd = importsService.generateImportPassword('PARENT');
         expect(parentPwd).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{12}$/);
       }
 
-      const teachersService = new TeachersService({} as any, {} as any);
       for (let i = 0; i < 20; i++) {
-        const pwd = (teachersService as any).generatePassword();
+        const pwd = generateReadablePassword();
         expect(pwd).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/);
       }
 
-      const parentsService = new ParentsService({} as any, {} as any);
-      for (let i = 0; i < 20; i++) {
-        const pwd = (parentsService as any).generatePassword();
-        expect(pwd).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/);
-      }
+      const teacherTxMock = {
+        user: { update: jest.fn().mockResolvedValue({}) },
+        authSession: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      };
+      const teachersPrismaMock = {
+        user: {
+          findFirst: jest.fn().mockResolvedValue({ id: 11, code: 2200011 }),
+        },
+        school: {
+          findUnique: jest.fn().mockResolvedValue({ schoolCode: 1001 }),
+        },
+        $transaction: jest.fn(
+          async (cb: (tx: typeof teacherTxMock) => Promise<void>) =>
+            cb(teacherTxMock),
+        ),
+      };
+      const teachersService = new TeachersService(
+        teachersPrismaMock as unknown as PrismaService,
+        {} as unknown as UserCodeGeneratorService,
+      );
+      const teacherReset = await teachersService.resetPassword(
+        'teacher-uuid-1',
+        1,
+      );
+      expect(teacherReset.credentials.password).toMatch(
+        /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/,
+      );
 
-      const platformUsersPrisma: any = {
+      const parentTxMock = {
+        user: { update: jest.fn().mockResolvedValue({}) },
+        authSession: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
+      };
+      const parentsPrismaMock = {
+        user: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 12,
+            code: 2200012,
+            phone: '770000012',
+            schoolId: 1,
+          }),
+        },
+        school: {
+          findUnique: jest.fn().mockResolvedValue({ schoolCode: 1001 }),
+        },
+        $transaction: jest.fn(
+          async (cb: (tx: typeof parentTxMock) => Promise<void>) =>
+            cb(parentTxMock),
+        ),
+      };
+      const parentsService = new ParentsService(
+        parentsPrismaMock as unknown as PrismaService,
+        {} as unknown as UserCodeGeneratorService,
+      );
+      const parentReset = await parentsService.resetPassword(
+        'parent-uuid-1',
+        1,
+      );
+      expect(parentReset.password).toMatch(
+        /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/,
+      );
+
+      const platformUserUpdate = jest.fn().mockResolvedValue({});
+      const platformUsersPrismaMock = {
         platformUser: {
           findFirst: jest.fn().mockResolvedValue({
             id: 7,
@@ -388,25 +466,27 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
             name: 'معلم منصة',
             username: 'platform_teacher_1',
           }),
-          update: jest.fn().mockResolvedValue({}),
+          update: platformUserUpdate,
         },
       };
-      const sessionsMock: any = {
-        revokeAllUserSessions: jest.fn().mockResolvedValue({ success: true }),
+      const revokeAllUserSessions = jest
+        .fn()
+        .mockResolvedValue({ success: true });
+      const sessionsMock = {
+        revokeAllUserSessions,
       };
       const platformUsersService = new PlatformUsersService(
-        platformUsersPrisma,
-        sessionsMock,
+        platformUsersPrismaMock as unknown as PrismaService,
+        sessionsMock as unknown as PlatformSessionsService,
       );
-      const resetResult = await platformUsersService.resetPassword(
-        'platform-user-1',
-      );
+      const resetResult =
+        await platformUsersService.resetPassword('platform-user-1');
       expect(resetResult.uuid).toBe('platform-user-1');
-      expect(platformUsersPrisma.platformUser.update).toHaveBeenCalledWith({
+      expect(platformUserUpdate).toHaveBeenCalledWith({
         where: { id: 7 },
-        data: { passwordHash: expect.stringMatching(/^\$2[aby]\$/) },
+        data: { passwordHash: expect.stringMatching(/^\$2[aby]\$/) as string },
       });
-      expect(sessionsMock.revokeAllUserSessions).toHaveBeenCalledWith({
+      expect(revokeAllUserSessions).toHaveBeenCalledWith({
         platformUserId: 7,
         reason: 'PASSWORD_CHANGED',
       });

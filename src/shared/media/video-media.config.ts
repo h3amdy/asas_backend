@@ -20,6 +20,10 @@ import { StorageProviderName } from './object-storage.interface';
 
 /** الحد الأقصى الافتراضي لحجم الفيديو الأصلي: 150MB عشري (D-P2-007) */
 export const DEFAULT_VIDEO_MAX_SIZE_BYTES = 150_000_000;
+/** الحد الأقصى الافتراضي لمجموع أحجام الفيديوهات في درس المدرسة الواحد: 70 MiB */
+export const DEFAULT_SCHOOL_LESSON_MAX_VIDEO_BYTES = 70 * 1024 * 1024;
+/** أدنى سقف مسموح لحصة فيديو الدرس (1 MiB) */
+export const MIN_SCHOOL_LESSON_MAX_VIDEO_BYTES = 1 * 1024 * 1024;
 /** حجم الجزء الافتراضي في الرفع المجزأ: 1MiB (D-P1-002) */
 export const DEFAULT_VIDEO_CHUNK_SIZE_BYTES = 1_048_576;
 /** أدنى حجم جزء — يطابق @Min(65536) في InitUploadSessionDto */
@@ -70,6 +74,14 @@ export const DEFAULT_DIRECT_SYNC_VERIFY_MAX_BYTES = 20 * 1024 * 1024; // >= 20 M
 // ── إعدادات طابور المعالجة الخفيفة وعزل المهام (M3-AB-1 — v1.3 §10, §11) ──
 export const MEDIA_QUEUE_ALLOWED_KINDS = ['IMAGE', 'AUDIO'] as const;
 export type MediaQueueKind = (typeof MEDIA_QUEUE_ALLOWED_KINDS)[number];
+
+export const MEDIA_BACKGROUND_PROCESSING_ALLOWED_KINDS = [
+  'VIDEO',
+  'IMAGE',
+  'AUDIO',
+] as const;
+export type MediaBackgroundProcessingKind =
+  (typeof MEDIA_BACKGROUND_PROCESSING_ALLOWED_KINDS)[number];
 
 export const ALL_WORKER_JOB_TYPES = [
   'VERIFY_ORIGINAL',
@@ -429,6 +441,8 @@ export interface ParsedVideoMediaEnv {
   directUpload: DirectUploadSettings;
   /** M3-AB-1: الأنواع المفعّلة لطابور المعالجة الخفيفة (MEDIA_QUEUE_KINDS) */
   queueKinds: MediaQueueKind[];
+  /** URS-6: الأنواع المفعّلة للمعالجة الخلفية (MEDIA_BACKGROUND_PROCESSING_KINDS — الافتراضي الكل) */
+  backgroundProcessingKinds: MediaBackgroundProcessingKind[];
   /** M3-AB-1: تصفية أنواع المهام المدعومة في العامل (WORKER_SUPPORTED_JOB_TYPES — null = الكل) */
   workerSupportedJobTypes: WorkerJobType[] | null;
   queueProblems: string[];
@@ -844,6 +858,51 @@ export function parseQueuedMediaKinds(env: Env): {
 }
 
 /**
+ * URS-6: تحليل MEDIA_BACKGROUND_PROCESSING_KINDS
+ * - فارغ/غير مضبوط → تفعيل المعالجة الخلفية للكل (VIDEO, IMAGE, AUDIO).
+ * - NONE / OFF / FALSE → تعطيل جدولة المعالجة الخلفية بالكامل.
+ */
+export function parseBackgroundProcessingKinds(env: Env): {
+  kinds: MediaBackgroundProcessingKind[];
+  problems: string[];
+} {
+  const raw = (env.MEDIA_BACKGROUND_PROCESSING_KINDS ?? '').trim();
+  if (raw === '') {
+    return {
+      kinds: [...MEDIA_BACKGROUND_PROCESSING_ALLOWED_KINDS],
+      problems: [],
+    };
+  }
+  const upper = raw.toUpperCase();
+  if (upper === 'NONE' || upper === 'OFF' || upper === 'FALSE') {
+    return { kinds: [], problems: [] };
+  }
+  const kinds: MediaBackgroundProcessingKind[] = [];
+  const problems: string[] = [];
+  const tokens = upper
+    .split(',')
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+
+  for (const token of tokens) {
+    if (
+      !(MEDIA_BACKGROUND_PROCESSING_ALLOWED_KINDS as readonly string[]).includes(
+        token,
+      )
+    ) {
+      problems.push(
+        `MEDIA_BACKGROUND_PROCESSING_KINDS: قيمة غير معروفة "${token}" (المسموح: ${MEDIA_BACKGROUND_PROCESSING_ALLOWED_KINDS.join(', ')}, NONE).`,
+      );
+      continue;
+    }
+    if (!kinds.includes(token as MediaBackgroundProcessingKind)) {
+      kinds.push(token as MediaBackgroundProcessingKind);
+    }
+  }
+  return { kinds, problems };
+}
+
+/**
  * M3-AB-1: تحليل WORKER_SUPPORTED_JOB_TYPES (الافتراضي "" = null أي قبول جميع المهام المدعومة).
  */
 export function parseWorkerSupportedJobTypes(env: Env): {
@@ -919,8 +978,13 @@ export function parseVideoMediaEnv(env: Env): ParsedVideoMediaEnv {
   const rollout = parseMediaR2Rollout(env);
   const directUpload = parseDirectUploadConfig(env);
   const queueParsed = parseQueuedMediaKinds(env);
+  const bgParsed = parseBackgroundProcessingKinds(env);
   const workerJobParsed = parseWorkerSupportedJobTypes(env);
-  const queueProblems = [...queueParsed.problems, ...workerJobParsed.problems];
+  const queueProblems = [
+    ...queueParsed.problems,
+    ...bgParsed.problems,
+    ...workerJobParsed.problems,
+  ];
   const directEnabled = directUpload.kinds.length > 0;
   const r2Required = uploadEnabled || rollout.kinds.length > 0 || directEnabled;
   warnings.push(...rollout.notes, ...directUpload.notes);
@@ -963,6 +1027,7 @@ export function parseVideoMediaEnv(env: Env): ParsedVideoMediaEnv {
     rollout,
     directUpload,
     queueKinds: queueParsed.kinds,
+    backgroundProcessingKinds: bgParsed.kinds,
     workerSupportedJobTypes: workerJobParsed.jobTypes,
     queueProblems,
     r2Required,
@@ -1041,6 +1106,18 @@ export class VideoMediaConfig implements OnModuleInit {
 
   get maxSizeBytes(): number {
     return this.parsed.settings.maxSizeBytes;
+  }
+
+  /** السقف الأقصى لمجموع أحجام فيديوهات الدرس الواحد في تطبيق المدارس (بالبايت) */
+  get schoolLessonMaxVideoBytes(): number {
+    return readBoundedInt(
+      this.envRef,
+      'MEDIA_SCHOOL_LESSON_MAX_VIDEO_BYTES',
+      DEFAULT_SCHOOL_LESSON_MAX_VIDEO_BYTES,
+      MIN_SCHOOL_LESSON_MAX_VIDEO_BYTES,
+      MAX_VIDEO_MAX_SIZE_BYTES,
+      [],
+    );
   }
 
   get chunkSizeBytes(): number {
@@ -1131,6 +1208,18 @@ export class VideoMediaConfig implements OnModuleInit {
   isQueuedProcessingEnabled(kind: string): boolean {
     const k = String(kind).trim().toUpperCase();
     return this.parsed.queueKinds.includes(k as MediaQueueKind);
+  }
+
+  /** URS-6: الأنواع المفعّلة للمعالجة الخلفية */
+  get backgroundProcessingKinds(): readonly MediaBackgroundProcessingKind[] {
+    return this.parsed.backgroundProcessingKinds;
+  }
+
+  isBackgroundProcessingEnabled(kind: string): boolean {
+    const k = String(kind).trim().toUpperCase();
+    return this.parsed.backgroundProcessingKinds.includes(
+      k as MediaBackgroundProcessingKind,
+    );
   }
 
   /** M3-AB-1: قائمة أنواع المهام المدعومة للعامل (null = كل المهام) */

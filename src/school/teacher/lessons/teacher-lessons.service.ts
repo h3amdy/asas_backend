@@ -7,9 +7,11 @@ import {
     NotFoundException,
     Optional,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { MediaAccessPolicyService } from '../../../shared/media/media-access-policy.service';
 import { MediaLifecycleService } from '../../../shared/media/media-lifecycle.service';
+import { VideoMediaConfig } from '../../../shared/media/video-media.config';
 import { CreateLessonDto } from './dto/create-lesson.dto';
 import { UpdateLessonDto } from './dto/update-lesson.dto';
 import { UpdateStatusDto } from './dto/update-status.dto';
@@ -26,17 +28,142 @@ import { bumpContentRevision, touchRelatedLessons } from '../../common/helpers/l
 export class TeacherLessonsService {
     private readonly mediaLifecycle: MediaLifecycleService;
     private readonly mediaAccessPolicy: MediaAccessPolicyService;
+    private readonly videoConfig: VideoMediaConfig;
 
     constructor(
         private readonly prisma: PrismaService,
         @Optional() mediaLifecycle?: MediaLifecycleService,
         @Optional() mediaAccessPolicy?: MediaAccessPolicyService,
+        @Optional() videoConfig?: VideoMediaConfig,
     ) {
         this.mediaAccessPolicy =
             mediaAccessPolicy ?? new MediaAccessPolicyService(this.prisma);
         this.mediaLifecycle =
             mediaLifecycle ??
             new MediaLifecycleService(this.mediaAccessPolicy);
+        this.videoConfig = videoConfig ?? new VideoMediaConfig();
+    }
+
+    private getEffectiveAssetBytes(
+        asset?: {
+            originalSizeBytes?: bigint | number | null;
+            sizeBytes?: bigint | number | null;
+        } | null,
+    ): number {
+        const raw = asset?.originalSizeBytes ?? asset?.sizeBytes ?? 0;
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+        return Math.trunc(parsed);
+    }
+
+    private formatBytesAr(bytes: number): string {
+        if (bytes >= 1024 * 1024) {
+            const mb = (bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, '');
+            return `${mb} MB`;
+        }
+        return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+    }
+
+    private async computeLessonVideoUsage(
+        tx: Prisma.TransactionClient | PrismaService,
+        lessonTemplateId: number,
+        options?: { excludeItemId?: number },
+    ): Promise<{
+        usedVideoBytes: number;
+        videoCount: number;
+        assetIds: Set<number>;
+    }> {
+        const videoItems = await tx.lessonBlockItem.findMany({
+            where: {
+                itemType: 'VIDEO',
+                isDeleted: false,
+                mediaAssetId: { not: null },
+                ...(options?.excludeItemId !== undefined
+                    ? { id: { not: options.excludeItemId } }
+                    : {}),
+                block: {
+                    templateId: lessonTemplateId,
+                    isDeleted: false,
+                },
+            },
+            select: {
+                id: true,
+                mediaAssetId: true,
+                mediaAsset: {
+                    select: {
+                        sizeBytes: true,
+                        originalSizeBytes: true,
+                    },
+                },
+            },
+        });
+
+        const assetSizes = new Map<number, number>();
+        for (const row of videoItems) {
+            if (row.mediaAssetId == null) continue;
+            if (!assetSizes.has(row.mediaAssetId)) {
+                assetSizes.set(
+                    row.mediaAssetId,
+                    this.getEffectiveAssetBytes(row.mediaAsset),
+                );
+            }
+        }
+
+        let usedVideoBytes = 0;
+        for (const sz of assetSizes.values()) {
+            usedVideoBytes += sz;
+        }
+
+        return {
+            usedVideoBytes,
+            videoCount: videoItems.length,
+            assetIds: new Set(assetSizes.keys()),
+        };
+    }
+
+    private async assertLessonVideoQuota(
+        tx: Prisma.TransactionClient,
+        lessonTemplateId: number,
+        incomingAssetId: number,
+        options?: { excludeItemId?: number },
+    ): Promise<void> {
+        if (typeof (tx as any).$executeRaw === 'function') {
+            await tx.$executeRaw(
+                Prisma.sql`SELECT pg_advisory_xact_lock(CAST(71042 AS INTEGER), CAST(${lessonTemplateId} AS INTEGER))`,
+            );
+        }
+
+        const maxLessonVideoBytes = this.videoConfig.schoolLessonMaxVideoBytes;
+        const { usedVideoBytes, assetIds } =
+            await this.computeLessonVideoUsage(tx, lessonTemplateId, options);
+
+        // إعادة ربط أصل فيديو محسوب بالفعل داخل نفس الدرس لا يستهلك حصة إضافية
+        if (assetIds.has(incomingAssetId)) {
+            return;
+        }
+
+        const incomingAsset = await tx.mediaAsset.findUnique({
+            where: { id: incomingAssetId },
+            select: { sizeBytes: true, originalSizeBytes: true },
+        });
+        const incomingVideoBytes = this.getEffectiveAssetBytes(incomingAsset);
+
+        if (usedVideoBytes + incomingVideoBytes > maxLessonVideoBytes) {
+            const remainingVideoBytes = Math.max(
+                0,
+                maxLessonVideoBytes - usedVideoBytes,
+            );
+            throw new BadRequestException({
+                code: 'LESSON_VIDEO_QUOTA_EXCEEDED',
+                message: `تجاوز إجمالي فيديوهات الدرس الحد المسموح (${this.formatBytesAr(maxLessonVideoBytes)}): حجم الفيديو المختار ${this.formatBytesAr(incomingVideoBytes)}، بينما المتبقي للدرس ${this.formatBytesAr(remainingVideoBytes)}.`,
+                details: {
+                    maxLessonVideoBytes,
+                    usedVideoBytes,
+                    remainingVideoBytes,
+                    incomingVideoBytes,
+                },
+            });
+        }
     }
 
     private async assertValidCoverMediaAssetId(
@@ -613,11 +740,40 @@ export class TeacherLessonsService {
                     where: { isDeleted: false },
                     orderBy: { orderIndex: 'asc' },
                     include: {
-                        mediaAsset: { select: { uuid: true, kind: true } },
+                        mediaAsset: {
+                            select: {
+                                uuid: true,
+                                kind: true,
+                                sizeBytes: true,
+                                originalSizeBytes: true,
+                                durationSec: true,
+                            },
+                        },
                     },
                 },
             },
         });
+
+        const videoAssetSizes = new Map<string, number>();
+        let videoCount = 0;
+        for (const b of blocks) {
+            for (const item of b.items) {
+                if (item.itemType !== 'VIDEO' || !item.mediaAsset?.uuid) continue;
+                videoCount++;
+                if (!videoAssetSizes.has(item.mediaAsset.uuid)) {
+                    videoAssetSizes.set(
+                        item.mediaAsset.uuid,
+                        this.getEffectiveAssetBytes(item.mediaAsset),
+                    );
+                }
+            }
+        }
+
+        let usedVideoBytes = 0;
+        for (const sz of videoAssetSizes.values()) {
+            usedVideoBytes += sz;
+        }
+        const maxLessonVideoBytes = this.videoConfig.schoolLessonMaxVideoBytes;
 
         return {
             blocks: blocks.map((b) => ({
@@ -631,9 +787,22 @@ export class TeacherLessonsService {
                     textContent: item.textContent,
                     mediaAssetUuid: item.mediaAsset?.uuid ?? null,
                     mediaAssetKind: item.mediaAsset?.kind ?? null,
+                    mediaSizeBytes: item.mediaAsset
+                        ? this.getEffectiveAssetBytes(item.mediaAsset)
+                        : null,
+                    durationSec: item.mediaAsset?.durationSec ?? null,
                     caption: item.caption,
                 })),
             })),
+            videoQuota: {
+                maxLessonVideoBytes,
+                usedVideoBytes,
+                remainingVideoBytes: Math.max(
+                    0,
+                    maxLessonVideoBytes - usedVideoBytes,
+                ),
+                videoCount,
+            },
         };
     }
 
@@ -886,6 +1055,9 @@ export class TeacherLessonsService {
                         schoolId,
                     });
                 mediaAssetId = lockedAsset.id;
+                if (dto.itemType === 'VIDEO') {
+                    await this.assertLessonVideoQuota(tx, lesson.id, mediaAssetId);
+                }
             }
 
             const item = await tx.lessonBlockItem.create({
@@ -897,7 +1069,17 @@ export class TeacherLessonsService {
                     mediaAssetId,
                     caption: dto.caption ?? null,
                 },
-                include: { mediaAsset: { select: { uuid: true, kind: true } } },
+                include: {
+                    mediaAsset: {
+                        select: {
+                            uuid: true,
+                            kind: true,
+                            sizeBytes: true,
+                            originalSizeBytes: true,
+                            durationSec: true,
+                        },
+                    },
+                },
             });
 
             await bumpContentRevision(tx, lesson.id);
@@ -909,6 +1091,10 @@ export class TeacherLessonsService {
                 textContent: item.textContent,
                 mediaAssetUuid: item.mediaAsset?.uuid ?? null,
                 mediaAssetKind: item.mediaAsset?.kind ?? null,
+                mediaSizeBytes: item.mediaAsset
+                    ? this.getEffectiveAssetBytes(item.mediaAsset)
+                    : null,
+                durationSec: item.mediaAsset?.durationSec ?? null,
                 caption: item.caption,
             };
         });
@@ -960,6 +1146,14 @@ export class TeacherLessonsService {
                         previousAssetId: item.mediaAssetId,
                     });
                 resolvedMediaAssetId = lockedAsset.id;
+                if (item.itemType === 'VIDEO') {
+                    await this.assertLessonVideoQuota(
+                        tx,
+                        lesson.id,
+                        resolvedMediaAssetId,
+                        { excludeItemId: item.id },
+                    );
+                }
             }
 
             const updated = await tx.lessonBlockItem.update({
@@ -969,7 +1163,17 @@ export class TeacherLessonsService {
                     ...(resolvedMediaAssetId !== undefined && { mediaAssetId: resolvedMediaAssetId }),
                     ...(dto.caption !== undefined && { caption: dto.caption }),
                 },
-                include: { mediaAsset: { select: { uuid: true, kind: true } } },
+                include: {
+                    mediaAsset: {
+                        select: {
+                            uuid: true,
+                            kind: true,
+                            sizeBytes: true,
+                            originalSizeBytes: true,
+                            durationSec: true,
+                        },
+                    },
+                },
             });
 
             if (
@@ -991,6 +1195,10 @@ export class TeacherLessonsService {
                 textContent: updated.textContent,
                 mediaAssetUuid: updated.mediaAsset?.uuid ?? null,
                 mediaAssetKind: updated.mediaAsset?.kind ?? null,
+                mediaSizeBytes: updated.mediaAsset
+                    ? this.getEffectiveAssetBytes(updated.mediaAsset)
+                    : null,
+                durationSec: updated.mediaAsset?.durationSec ?? null,
                 caption: updated.caption,
             };
         });

@@ -116,6 +116,7 @@ export function projectLegacyProcessingStatus(
 
   if (origStatus === 'ORIGINAL_STORED') {
     if (kind === 'VIDEO') {
+      if (variantsStatus === 'NOT_REQUIRED' && playable) return 'DONE';
       if (variantsStatus === 'VARIANTS_READY') return 'DONE';
       if (variantsStatus === 'FAILED') return 'ERROR';
       if (
@@ -767,18 +768,20 @@ export async function generateMediaDownloadUrlResponse(params: {
   const canUseVideoOriginalFallback =
     allowVideoFallback && playableOriginal !== null;
 
+  const rawManifest =
+    asset.originalStatus !== 'ORIGINAL_FAILED' &&
+    asset.variantsJson &&
+    asset.variantsJson.trim() !== ''
+      ? parseVariantsManifest(asset.variantsJson)
+      : null;
+
   const canServeManifestVariants =
     asset.originalStatus !== 'ORIGINAL_FAILED' &&
     (String(asset.processingStatus) === 'DONE' ||
       asset.variantsStatus === 'VARIANTS_READY' ||
       asset.variantsStatus === 'PARTIAL_READY');
 
-  const manifest =
-    canServeManifestVariants &&
-    asset.variantsJson &&
-    asset.variantsJson.trim() !== ''
-      ? parseVariantsManifest(asset.variantsJson)
-      : null;
+  const manifest = canServeManifestVariants ? rawManifest : null;
 
   const verifiedTiers = manifest
     ? Object.keys(manifest.variants).filter(
@@ -786,7 +789,7 @@ export async function generateMediaDownloadUrlResponse(params: {
       )
     : [];
   const hasVerifiedThumb = Boolean(
-    manifest && manifest.thumb?.status === 'VERIFIED',
+    rawManifest && rawManifest.thumb?.status === 'VERIFIED',
   );
 
   const availableVariants: string[] = [
@@ -831,15 +834,15 @@ export async function generateMediaDownloadUrlResponse(params: {
   }
 
   if (trimmedReq === 'thumb') {
-    if (hasVerifiedThumb && manifest?.thumb) {
+    if (hasVerifiedThumb && rawManifest?.thumb) {
       return signAndBuildDownloadUrlResponse({
         r2Storage,
         ttlSec,
-        storageKey: manifest.thumb.storage_key,
+        storageKey: rawManifest.thumb.storage_key,
         variant: 'thumb',
-        sizeBytes: manifest.thumb.size_bytes,
-        sha256: manifest.thumb.sha256,
-        etag: manifest.thumb.etag ?? null,
+        sizeBytes: rawManifest.thumb.size_bytes,
+        sha256: rawManifest.thumb.sha256,
+        etag: rawManifest.thumb.etag ?? null,
         contentType: 'image/webp',
         isOriginalFallback: false,
         logger,
@@ -848,7 +851,11 @@ export async function generateMediaDownloadUrlResponse(params: {
         kind: 'VIDEO',
       });
     }
-    if (availableVariants.length > 0) {
+    const isTerminalVariantsState =
+      String(asset.processingStatus) === 'DONE' ||
+      asset.variantsStatus === 'VARIANTS_READY' ||
+      asset.variantsStatus === 'FAILED';
+    if (availableVariants.length > 0 && isTerminalVariantsState) {
       throw new BadRequestException({
         error: 'INVALID_VARIANT',
         available_variants: availableVariants,

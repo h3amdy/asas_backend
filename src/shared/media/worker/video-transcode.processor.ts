@@ -605,8 +605,29 @@ export class VideoTranscodeProcessor {
 
     const f = ctx.fencingToken.toString();
     const plannedQualities = variantSpecs.map((s) => s.quality);
+    const sourceExtNorm = ext.trim().toLowerCase().replace(/^\./, '');
+    const sourceCtNorm = (sourceContentType ?? '')
+      .trim()
+      .toLowerCase()
+      .split(';')[0];
+    const isMp4NonMov =
+      (videoInfo.formatName ?? '')
+        .split(',')
+        .map((t) => t.trim().toLowerCase())
+        .includes('mp4') &&
+      sourceCtNorm !== 'video/quicktime' &&
+      sourceExtNorm !== 'mov';
+    const isDirectStreamPlayable =
+      originalPlayable ||
+      (isDirectR2Source &&
+        isMp4NonMov &&
+        videoInfo.videoCodec.toLowerCase() === 'h264' &&
+        (videoInfo.isSilent ||
+          (videoInfo.audioCodec ?? '').toLowerCase() === 'aac') &&
+        (videoInfo.pixFmt ?? '').toLowerCase() === 'yuv420p' &&
+        (videoInfo.level == null || videoInfo.level <= 41));
 
-    // تسجيل خطة الجودات في step_state_json وتثبيت variantsStatus + isOriginalPlayable (M3-C)
+    // تسجيل خطة الجودات في step_state_json وتثبيت variantsStatus + isOriginalPlayable (M3-C + البث الفوري)
     await this.queue.runFencedMutation(ctx, async (tx, jobRow) => {
       const st = parseJobStepState(jobRow.step_state_json);
       const nextSt: JobStepState = {
@@ -622,7 +643,9 @@ export class VideoTranscodeProcessor {
         where: { id: asset.id },
         data: {
           variantsStatus: 'PROCESSING',
-          ...(isDirectR2Source ? { isOriginalPlayable: originalPlayable } : {}),
+          ...(isDirectR2Source
+            ? { isOriginalPlayable: isDirectStreamPlayable }
+            : {}),
         },
       });
       await tx.mediaProcessingJob.update({
@@ -710,8 +733,24 @@ export class VideoTranscodeProcessor {
       await fsp.unlink(thumbLocalPath).catch(() => undefined);
     }
 
-    // ── الخطوة B: توليد/نسخ الجودات حسب قرار Smart Engine (USE_AS_IS / REMUX / TRANSCODE) ──
-    for (const spec of variantSpecs) {
+    // ── الخطوة B: توليد/نسخ الجودات حسب قرار Smart Engine مع تقديم المسار السريع (USE_AS_IS / REMUX) قبل TRANSCODE ──
+    const routeOrderWeight = (route: SmartVideoRoute): number => {
+      switch (route) {
+        case 'USE_AS_IS':
+          return 0;
+        case 'REMUX':
+          return 1;
+        case 'TRANSCODE':
+        default:
+          return 2;
+      }
+    };
+    const orderedVariantSpecs = [...variantSpecs].sort((a, b) => {
+      const ra = tierRoutes[a.quality] ?? smartRoute;
+      const rb = tierRoutes[b.quality] ?? smartRoute;
+      return routeOrderWeight(ra) - routeOrderWeight(rb);
+    });
+    for (const spec of orderedVariantSpecs) {
       const existingVariant = manifest.variants[spec.quality];
       const alreadyVerified = await this.isVariantAlreadyVerified(
         existingVariant,
@@ -780,6 +819,7 @@ export class VideoTranscodeProcessor {
             await tx.mediaAsset.update({
               where: { id: asset.id },
               data: {
+                variantsStatus: 'PARTIAL_READY',
                 variantsJson: JSON.stringify(curManifest),
                 rowVersion: { increment: 1 },
               },
@@ -889,6 +929,7 @@ export class VideoTranscodeProcessor {
         await tx.mediaAsset.update({
           where: { id: asset.id },
           data: {
+            variantsStatus: 'PARTIAL_READY',
             variantsJson: JSON.stringify(curManifest),
             rowVersion: { increment: 1 },
           },
@@ -950,6 +991,7 @@ export class VideoTranscodeProcessor {
             await tx.mediaAsset.update({
               where: { id: asset.id },
               data: {
+                variantsStatus: 'PARTIAL_READY',
                 variantsJson: JSON.stringify(curManifest),
                 rowVersion: { increment: 1 },
               },
@@ -1072,7 +1114,9 @@ export class VideoTranscodeProcessor {
         data: {
           processingStatus: ProcessingStatus.DONE,
           variantsStatus: 'VARIANTS_READY',
-          ...(isDirectR2Source ? { isOriginalPlayable: originalPlayable } : {}),
+          ...(isDirectR2Source
+            ? { isOriginalPlayable: isDirectStreamPlayable }
+            : {}),
           preferredVariant: manifest.preferred_variant,
           storageKey: preferredVariantRecord.storage_key,
           sizeBytes: BigInt(preferredVariantRecord.size_bytes),

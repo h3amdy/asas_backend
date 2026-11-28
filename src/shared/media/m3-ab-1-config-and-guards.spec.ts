@@ -556,6 +556,365 @@ describe('M3-AB-1 — Config Flags, Startup Checks, 3-Gate HEIC Guard & Safe Rol
         },
       });
     });
+
+    it('التصميم (ب): VerifyOriginalProcessor يتيح video/mp4 فوراً (isOriginalPlayable=true) ويبقي video/quicktime على false', async () => {
+      const mp4Head = Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32,
+      ]);
+      const movHead = Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20,
+      ]);
+      const expectedSha = 'c'.repeat(64);
+
+      for (const tc of [
+        {
+          uuid: 'asset-v-mp4',
+          head: mp4Head,
+          ct: 'video/mp4',
+          key: 'school/1/asset-v-mp4/original.mp4',
+          expectedPlayable: true,
+        },
+        {
+          uuid: 'asset-v-mov',
+          head: movHead,
+          ct: 'video/quicktime',
+          key: 'school/1/asset-v-mov/original.mov',
+          expectedPlayable: false,
+        },
+      ]) {
+        const assetUpdate = jest.fn().mockResolvedValue({});
+        const sessionUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+        const jobUpdate = jest.fn().mockResolvedValue({});
+        const jobUpsert = jest.fn().mockResolvedValue({});
+
+        const prismaMock = {
+          mediaAsset: {
+            findUniqueOrThrow: jest.fn().mockResolvedValue({
+              kind: MediaKind.VIDEO,
+              uuid: tc.uuid,
+              processingProfileVersion: 1,
+            }),
+          },
+        };
+        const queueMock = {
+          runFencedMutation: jest.fn(
+            async (
+              _ctx: JobLockContext,
+              fn: (tx: unknown) => Promise<unknown>,
+            ) =>
+              fn({
+                mediaAsset: { update: assetUpdate },
+                mediaUploadSession: { updateMany: sessionUpdateMany },
+                mediaProcessingJob: { update: jobUpdate, upsert: jobUpsert },
+              }),
+          ),
+          failOrRetryJob: jest.fn(),
+        };
+        const r2Mock = {
+          headObjectDetailed: jest.fn().mockResolvedValue({
+            kind: 'FOUND',
+            info: { sizeBytes: 12_000_000, etag: '"mpv1"' },
+          }),
+          readObjectHeadBytes: jest.fn().mockResolvedValue(tc.head),
+          streamComputeSha256: jest.fn().mockResolvedValue({
+            bytes: 12_000_000,
+            sha256Hex: expectedSha,
+          }),
+        };
+
+        const processor = new VerifyOriginalProcessor(
+          prismaMock as unknown as PrismaService,
+          r2Mock as unknown as R2StorageProvider,
+          queueMock as unknown as MediaJobQueueService,
+        );
+        await processor.processClaimedJob(
+          {
+            id: 51,
+            uuid: `job-${tc.uuid}`,
+            media_asset_id: 31,
+            job_type: 'VERIFY_ORIGINAL',
+            status: 'PROCESSING',
+            idempotency_key: `VERIFY_ORIGINAL:${tc.uuid}`,
+            payload_json: JSON.stringify({
+              sessionId: 16,
+              sessionUuid: `sess-${tc.uuid}`,
+              r2Key: tc.key,
+              expectedSizeBytes: 12_000_000,
+              expectedSha256: expectedSha,
+              contentType: tc.ct,
+            }),
+            step_state_json: null,
+            attempt_count: 0,
+            max_attempts: 5,
+            next_retry_at: new Date(),
+            fencing_token: BigInt(1),
+            locked_by: 'w1',
+            lease_until: new Date(Date.now() + 60_000),
+            heartbeat_at: new Date(),
+            last_error: null,
+            created_at: new Date(),
+            updated_at: new Date(),
+            finished_at: null,
+          },
+          { jobId: 51, workerId: 'w1', fencingToken: BigInt(1) },
+        );
+
+        expect(assetUpdate).toHaveBeenCalledWith(
+          expect.objectContaining({
+            data: expect.objectContaining({
+              originalStatus: 'ORIGINAL_STORED',
+              isOriginalPlayable: tc.expectedPlayable,
+              variantsStatus: 'PENDING',
+            }),
+          }),
+        );
+        expect(jobUpsert).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it('WP-1 & URS-6: VerifyOriginalProcessor يتيح JPEG/MP3 فوراً، ويبقي TIFF/WebM على false، ويدعم تعطيل المعالجة الخلفية (NONE)', async () => {
+      const jpegHead = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      const mp3Head = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x00]); // ID3
+      const tiffHead = Buffer.from([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00]);
+      const mp4Head = Buffer.from([
+        0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32,
+      ]);
+      const expectedSha = 'd'.repeat(64);
+
+      const prevBg = process.env.MEDIA_BACKGROUND_PROCESSING_KINDS;
+      try {
+        // 1) المعالجة الخلفية مفعلة: JPEG و MP3 متاحان فوراً مع QUEUED؛ TIFF يبقى false
+        delete process.env.MEDIA_BACKGROUND_PROCESSING_KINDS;
+        const defaultCfg = new VideoMediaConfig();
+
+        for (const tc of [
+          {
+            kind: MediaKind.IMAGE,
+            uuid: 'asset-wp1-jpg',
+            head: jpegHead,
+            ct: 'image/jpeg',
+            key: 'school/1/asset-wp1-jpg/original.jpg',
+            playable: true,
+          },
+          {
+            kind: MediaKind.AUDIO,
+            uuid: 'asset-wp1-mp3',
+            head: mp3Head,
+            ct: 'audio/mpeg',
+            key: 'school/1/asset-wp1-mp3/original.mp3',
+            playable: true,
+          },
+          {
+            kind: MediaKind.IMAGE,
+            uuid: 'asset-wp1-tiff',
+            head: tiffHead,
+            ct: 'image/tiff',
+            key: 'school/1/asset-wp1-tiff/original.tiff',
+            playable: false,
+          },
+        ]) {
+          const assetUpdate = jest.fn().mockResolvedValue({});
+          const sessionUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+          const jobUpdate = jest.fn().mockResolvedValue({});
+          const jobUpsert = jest.fn().mockResolvedValue({});
+
+          const processor = new VerifyOriginalProcessor(
+            {
+              mediaAsset: {
+                findUniqueOrThrow: jest.fn().mockResolvedValue({
+                  kind: tc.kind,
+                  uuid: tc.uuid,
+                  processingProfileVersion: 1,
+                }),
+              },
+            } as unknown as PrismaService,
+            {
+              headObjectDetailed: jest.fn().mockResolvedValue({
+                kind: 'FOUND',
+                info: { sizeBytes: 5_000_000, etag: '"e1"' },
+              }),
+              readObjectHeadBytes: jest.fn().mockResolvedValue(tc.head),
+              streamComputeSha256: jest.fn().mockResolvedValue({
+                bytes: 5_000_000,
+                sha256Hex: expectedSha,
+              }),
+            } as unknown as R2StorageProvider,
+            {
+              runFencedMutation: jest.fn(
+                async (
+                  _ctx: JobLockContext,
+                  fn: (tx: unknown) => Promise<unknown>,
+                ) =>
+                  fn({
+                    mediaAsset: { update: assetUpdate },
+                    mediaUploadSession: { updateMany: sessionUpdateMany },
+                    mediaProcessingJob: { update: jobUpdate, upsert: jobUpsert },
+                  }),
+              ),
+              failOrRetryJob: jest.fn(),
+            } as unknown as MediaJobQueueService,
+            defaultCfg,
+          );
+
+          await processor.processClaimedJob(
+            {
+              id: 52,
+              uuid: `job-${tc.uuid}`,
+              media_asset_id: 32,
+              job_type: 'VERIFY_ORIGINAL',
+              status: 'PROCESSING',
+              idempotency_key: `VERIFY_ORIGINAL:${tc.uuid}`,
+              payload_json: JSON.stringify({
+                sessionId: 17,
+                sessionUuid: `sess-${tc.uuid}`,
+                r2Key: tc.key,
+                expectedSizeBytes: 5_000_000,
+                expectedSha256: expectedSha,
+                contentType: tc.ct,
+              }),
+              step_state_json: null,
+              attempt_count: 0,
+              max_attempts: 5,
+              next_retry_at: new Date(),
+              fencing_token: BigInt(1),
+              locked_by: 'w1',
+              lease_until: new Date(Date.now() + 60_000),
+              heartbeat_at: new Date(),
+              last_error: null,
+              created_at: new Date(),
+              updated_at: new Date(),
+              finished_at: null,
+            },
+            { jobId: 52, workerId: 'w1', fencingToken: BigInt(1) },
+          );
+
+          expect(assetUpdate).toHaveBeenCalledWith(
+            expect.objectContaining({
+              data: expect.objectContaining({
+                originalStatus: 'ORIGINAL_STORED',
+                isOriginalPlayable: tc.playable,
+                variantsStatus: 'QUEUED',
+              }),
+            }),
+          );
+          expect(jobUpsert).toHaveBeenCalledTimes(1);
+        }
+
+        // 2) MEDIA_BACKGROUND_PROCESSING_KINDS=NONE: فيديو MP4 وصورة JPEG ينتهيان فوراً إلى DONE + NOT_REQUIRED دون جدولة معالجة
+        process.env.MEDIA_BACKGROUND_PROCESSING_KINDS = 'NONE';
+        const offCfg = new VideoMediaConfig();
+
+        for (const tc of [
+          {
+            kind: MediaKind.VIDEO,
+            uuid: 'asset-wp2-mp4-off',
+            head: mp4Head,
+            ct: 'video/mp4',
+            key: 'school/1/asset-wp2-mp4-off/original.mp4',
+          },
+          {
+            kind: MediaKind.IMAGE,
+            uuid: 'asset-wp2-jpg-off',
+            head: jpegHead,
+            ct: 'image/jpeg',
+            key: 'school/1/asset-wp2-jpg-off/original.jpg',
+          },
+        ]) {
+          const assetUpdate = jest.fn().mockResolvedValue({});
+          const sessionUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+          const jobUpdate = jest.fn().mockResolvedValue({});
+          const jobUpsert = jest.fn().mockResolvedValue({});
+
+          const processor = new VerifyOriginalProcessor(
+            {
+              mediaAsset: {
+                findUniqueOrThrow: jest.fn().mockResolvedValue({
+                  kind: tc.kind,
+                  uuid: tc.uuid,
+                  processingProfileVersion: 1,
+                }),
+              },
+            } as unknown as PrismaService,
+            {
+              headObjectDetailed: jest.fn().mockResolvedValue({
+                kind: 'FOUND',
+                info: { sizeBytes: 5_000_000, etag: '"e2"' },
+              }),
+              readObjectHeadBytes: jest.fn().mockResolvedValue(tc.head),
+              streamComputeSha256: jest.fn().mockResolvedValue({
+                bytes: 5_000_000,
+                sha256Hex: expectedSha,
+              }),
+            } as unknown as R2StorageProvider,
+            {
+              runFencedMutation: jest.fn(
+                async (
+                  _ctx: JobLockContext,
+                  fn: (tx: unknown) => Promise<unknown>,
+                ) =>
+                  fn({
+                    mediaAsset: { update: assetUpdate },
+                    mediaUploadSession: { updateMany: sessionUpdateMany },
+                    mediaProcessingJob: { update: jobUpdate, upsert: jobUpsert },
+                  }),
+              ),
+              failOrRetryJob: jest.fn(),
+            } as unknown as MediaJobQueueService,
+            offCfg,
+          );
+
+          await processor.processClaimedJob(
+            {
+              id: 53,
+              uuid: `job-${tc.uuid}`,
+              media_asset_id: 33,
+              job_type: 'VERIFY_ORIGINAL',
+              status: 'PROCESSING',
+              idempotency_key: `VERIFY_ORIGINAL:${tc.uuid}`,
+              payload_json: JSON.stringify({
+                sessionId: 18,
+                sessionUuid: `sess-${tc.uuid}`,
+                r2Key: tc.key,
+                expectedSizeBytes: 5_000_000,
+                expectedSha256: expectedSha,
+                contentType: tc.ct,
+              }),
+              step_state_json: null,
+              attempt_count: 0,
+              max_attempts: 5,
+              next_retry_at: new Date(),
+              fencing_token: BigInt(1),
+              locked_by: 'w1',
+              lease_until: new Date(Date.now() + 60_000),
+              heartbeat_at: new Date(),
+              last_error: null,
+              created_at: new Date(),
+              updated_at: new Date(),
+              finished_at: null,
+            },
+            { jobId: 53, workerId: 'w1', fencingToken: BigInt(1) },
+          );
+
+          expect(assetUpdate).toHaveBeenCalledWith(
+            expect.objectContaining({
+              data: expect.objectContaining({
+                originalStatus: 'ORIGINAL_STORED',
+                isOriginalPlayable: true,
+                variantsStatus: 'NOT_REQUIRED',
+                processingStatus: ProcessingStatus.DONE,
+              }),
+            }),
+          );
+          expect(jobUpsert).not.toHaveBeenCalled();
+        }
+      } finally {
+        if (prevBg === undefined) {
+          delete process.env.MEDIA_BACKGROUND_PROCESSING_KINDS;
+        } else {
+          process.env.MEDIA_BACKGROUND_PROCESSING_KINDS = prevBg;
+        }
+      }
+    });
   });
 
   describe('4. MediaProcessingService — تحصين التراجع (عدم حذف الخام + فحص الفك + منع وسم غير المتوافق)', () => {

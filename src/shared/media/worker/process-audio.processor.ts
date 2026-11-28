@@ -359,6 +359,20 @@ export class ProcessAudioProcessor {
         bitRateBps: probeRes.info.bitRate,
       });
 
+      // M3-AB/M4: إتاحة الصوت المتوافق فور نجاح ffprobe (<1s) أثناء تحويل نسخة low بالخلفية
+      if (mimePlayable && needsLow && verifiedOriginalRecord) {
+        await this.queue.runFencedMutation(ctx, async (tx) => {
+          await tx.mediaAsset.update({
+            where: { id: asset.id },
+            data: {
+              isOriginalPlayable: true,
+              durationSec: probedDurationSec,
+              rowVersion: { increment: 1 },
+            },
+          });
+        });
+      }
+
       const variantsMap: Record<string, VerifiedFlatVariantRecord> = {};
       if (verifiedOriginalRecord) {
         variantsMap.original = verifiedOriginalRecord;

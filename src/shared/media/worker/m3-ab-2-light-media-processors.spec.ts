@@ -1025,6 +1025,132 @@ describe('M3-AB-2 Unit Tests — ProcessImageProcessor, ProcessAudioProcessor & 
       expect(parsed.original.status).toBe('VERIFIED');
     });
 
+    it('يتيح الصوت المتوافق الكبير (isOriginalPlayable=true) فور ffprobe وقبل انتهاء تحويل FFmpeg', async () => {
+      const { storage, registry } = await setupStorage('aud-early-m4a');
+      const assetUuid = 'aud-early-u1';
+      const origKey = `school-u1/${assetUuid}/original.m4a`;
+      await fsp.mkdir(path.dirname(storage.resolvePath(origKey)), {
+        recursive: true,
+      });
+      // > 1 MiB لتفعيل needsLow=true
+      await fsp.writeFile(
+        storage.resolvePath(origKey),
+        Buffer.concat([
+          Buffer.from([0x00, 0x00, 0x00, 0x18]),
+          Buffer.from('ftypM4A '),
+          crypto.randomBytes(1_200_000),
+        ]),
+      );
+      const digest = await computeFileDigest(storage.resolvePath(origKey));
+
+      const harness = createHarnessMocks({
+        id: 43,
+        uuid: assetUuid,
+        kind: MediaKind.AUDIO,
+        ownerType: 'SCHOOL',
+        storageProvider: 'LOCAL',
+        originalStorageKey: origKey,
+        originalSha256: digest.sha256Hex,
+        originalSizeBytes: BigInt(digest.sizeBytes),
+        originalContentType: 'audio/mp4',
+        contentType: 'audio/mp4',
+        sizeBytes: BigInt(digest.sizeBytes),
+        sha256: digest.sha256Hex,
+        etag: '"m4a-etag"',
+      });
+
+      const ffprobeMock = {
+        probeAudio: jest
+          .fn()
+          .mockResolvedValueOnce({
+            valid: true,
+            errors: [],
+            info: {
+              audioCodec: 'aac',
+              durationSec: 45.2,
+              channels: 2,
+              bitRate: 192_000,
+              sampleRate: 44_100,
+              formatName: 'mov,mp4,m4a',
+            },
+          })
+          .mockResolvedValueOnce({
+            valid: true,
+            errors: [],
+            info: {
+              audioCodec: 'aac',
+              durationSec: 45.2,
+              channels: 2,
+              bitRate: 96_000,
+              sampleRate: 44_100,
+              formatName: 'mov,mp4,m4a',
+            },
+          }),
+      } as unknown as FfprobeService;
+
+      const config = new VideoMediaConfig();
+      const proc = new ProcessAudioProcessor(
+        harness.prismaMock,
+        config,
+        storage,
+        registry,
+        ffprobeMock,
+        harness.queueMock,
+      );
+      jest
+        .spyOn(
+          proc as unknown as { getFreeDiskBytes: () => Promise<number> },
+          'getFreeDiskBytes',
+        )
+        .mockResolvedValue(20_000_000_000);
+
+      let updatesCountBeforeFfmpeg = 0;
+      jest
+        .spyOn(
+          proc as unknown as {
+            runFfmpegAudioProcess: (p: { args: string[] }) => Promise<void>;
+          },
+          'runFfmpegAudioProcess',
+        )
+        .mockImplementation(async ({ args }) => {
+          updatesCountBeforeFfmpeg = harness.assetUpdates.length;
+          const outPart = args[args.length - 1];
+          await fsp.mkdir(path.dirname(outPart), { recursive: true });
+          await fsp.writeFile(
+            outPart,
+            Buffer.concat([
+              Buffer.from([0x00, 0x00, 0x00, 0x18]),
+              Buffer.from('ftypM4A '),
+              crypto.randomBytes(256),
+            ]),
+          );
+        });
+
+      await proc.processClaimedJob(
+        makeClaimedJob({
+          id: 43,
+          media_asset_id: 43,
+          job_type: PROCESS_AUDIO_JOB,
+          fencing_token: BigInt(1),
+          payload_json: JSON.stringify({ assetUuid }),
+        }),
+        { jobId: 43, workerId: 'w-light', fencingToken: BigInt(1) },
+      );
+
+      expect(updatesCountBeforeFfmpeg).toBeGreaterThanOrEqual(2);
+      expect(harness.assetUpdates.slice(0, updatesCountBeforeFfmpeg)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            isOriginalPlayable: true,
+            durationSec: 45,
+          }),
+        ]),
+      );
+      const finalUpdate = harness.assetUpdates[harness.assetUpdates.length - 1];
+      expect(finalUpdate.variantsStatus).toBe('VARIANTS_READY');
+      expect(finalUpdate.processingStatus).toBe(ProcessingStatus.DONE);
+    });
+
     it('قاعدة الفشل المزدوجة للصوت: فشل ffprobe للأصل → ERROR + variantsJson:null', async () => {
       const { storage, registry } = await setupStorage('aud-bad');
       const assetUuid = 'aud-bad-u1';

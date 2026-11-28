@@ -824,5 +824,104 @@ describe('M3-2 — Smart Video Decision, USE_AS_IS Post-Copy SHA-256, R1 & R6 Cl
       expect(h.getVariantsStatus()).toBe('FAILED');
       expect(h.getOriginalPlayable()).toBe(true);
     });
+
+    it('تقديم المسار السريع (USE_AS_IS / REMUX) قبل TRANSCODE وإبقاء isOriginalPlayable=true لـ MP4 H.264/AAC دون faststart', async () => {
+      const root = path.join(tmpDir, 'remux-first-order');
+      const assetUuid = crypto.randomUUID();
+      const h = setupHarness({
+        tmpRoot: root,
+        assetUuid,
+        sourceContent: Buffer.from('synthetic-480p-no-faststart'),
+        verifyCopyOk: true,
+      });
+      (h.ffprobe.probe as jest.Mock).mockResolvedValue({
+        valid: true,
+        errors: [],
+        info: makeInfo({
+          width: 854,
+          height: 480,
+          bitRate: 1_200_000,
+          hasFaststart: false,
+        }),
+      });
+
+      const executionOrder: string[] = [];
+      jest
+        .spyOn(
+          h.processor as unknown as {
+            remuxFaststartVariant: (params: {
+              attemptDir: string;
+              spec: { quality: string };
+            }) => Promise<string>;
+          },
+          'remuxFaststartVariant',
+        )
+        .mockImplementation(async (params) => {
+          executionOrder.push(`REMUX:${params.spec.quality}`);
+          const out = path.join(
+            params.attemptDir,
+            `${params.spec.quality}.mp4`,
+          );
+          await fsp.mkdir(path.dirname(out), { recursive: true });
+          await fsp.writeFile(out, Buffer.from('remuxed-480p'));
+          return out;
+        });
+
+      jest
+        .spyOn(
+          h.processor as unknown as {
+            encodeQualityVariant: (params: {
+              attemptDir: string;
+              spec: { quality: string };
+            }) => Promise<string>;
+          },
+          'encodeQualityVariant',
+        )
+        .mockImplementation(async (params) => {
+          executionOrder.push(`TRANSCODE:${params.spec.quality}`);
+          const out = path.join(
+            params.attemptDir,
+            `${params.spec.quality}.mp4`,
+          );
+          await fsp.mkdir(path.dirname(out), { recursive: true });
+          await fsp.writeFile(out, Buffer.from('encoded-360p'));
+          return out;
+        });
+
+      const job: ClaimedJobRow = {
+        id: 6,
+        uuid: 'j6',
+        media_asset_id: 101,
+        job_type: 'TRANSCODE_VIDEO',
+        status: 'PROCESSING',
+        idempotency_key: `TRANSCODE_VIDEO:${assetUuid}`,
+        payload_json: JSON.stringify({
+          assetUuid,
+          sourceOrigin: 'R2_ORIGINAL',
+          originalStorageKey: h.originalKey,
+        }),
+        step_state_json: null,
+        attempt_count: 0,
+        max_attempts: 4,
+        next_retry_at: new Date(),
+        fencing_token: 6n,
+        locked_by: 'w6',
+        lease_until: new Date(Date.now() + 60_000),
+        heartbeat_at: new Date(),
+        last_error: null,
+        created_at: new Date(),
+        updated_at: new Date(),
+        finished_at: null,
+      };
+      await h.processor.processClaimedJob(job, {
+        jobId: 6,
+        workerId: 'w6',
+        fencingToken: 6n,
+      });
+
+      expect(executionOrder).toEqual(['REMUX:480p', 'TRANSCODE:360p']);
+      expect(h.getOriginalPlayable()).toBe(true);
+      expect(h.getStatus()).toBe(ProcessingStatus.DONE);
+    });
   });
 });

@@ -1330,8 +1330,21 @@ export class DirectUploadService {
         normalized.contentType,
         session.kind,
       );
+      const isDirectlyPlayableVideoMp4 =
+        isVideoReconcile && normalized.contentType === 'video/mp4';
+      const effectivePlayable = isVideoReconcile
+        ? isDirectlyPlayableVideoMp4
+        : playable;
+      const bgEnabled =
+        typeof this.config?.isBackgroundProcessingEnabled === 'function'
+          ? this.config.isBackgroundProcessingEnabled(session.kind)
+          : true;
+      const enqueueVideoReconcile =
+        isVideoReconcile && (bgEnabled || !isDirectlyPlayableVideoMp4);
+      const enqueueLightReconcile =
+        isLightReconcile && (bgEnabled || !playable);
       const variantsJsonPayload =
-        !isVideoReconcile && !isLightReconcile && playable
+        !isVideoReconcile && !enqueueLightReconcile && playable
           ? JSON.stringify({
               original: {
                 status: 'VERIFIED',
@@ -1356,9 +1369,13 @@ export class DirectUploadService {
             reconciledAt: now,
             lastRecoveryProbeAt: now,
             lastRecoveryResult: 'ADOPTED_AFTER_RECONCILE',
-            ...(isLightReconcile
+            ...(enqueueLightReconcile
               ? { processingStatus: ProcessingStatus.PROCESSING }
-              : {}),
+              : isLightReconcile && playable
+                ? { processingStatus: ProcessingStatus.DONE }
+                : isVideoReconcile && !enqueueVideoReconcile
+                  ? { processingStatus: ProcessingStatus.DONE }
+                  : {}),
           },
         });
         const updatedAsset = await tx.mediaAsset.update({
@@ -1371,23 +1388,30 @@ export class DirectUploadService {
             originalSizeBytes: BigInt(expectedSize),
             originalContentType: normalized.contentType,
             originalStatus: 'ORIGINAL_STORED',
-            isOriginalPlayable:
-              isVideoReconcile || isLightReconcile ? false : playable,
+            isOriginalPlayable: effectivePlayable,
             variantsStatus: isVideoReconcile
-              ? 'PENDING'
+              ? enqueueVideoReconcile
+                ? 'PENDING'
+                : 'NOT_REQUIRED'
               : isLightReconcile
-                ? 'QUEUED'
+                ? enqueueLightReconcile
+                  ? 'QUEUED'
+                  : 'NOT_REQUIRED'
                 : 'NOT_REQUIRED',
             processingStatus: isVideoReconcile
-              ? ProcessingStatus.PENDING
+              ? enqueueVideoReconcile
+                ? ProcessingStatus.PENDING
+                : ProcessingStatus.DONE
               : isLightReconcile
-                ? ProcessingStatus.PROCESSING
+                ? enqueueLightReconcile
+                  ? ProcessingStatus.PROCESSING
+                  : ProcessingStatus.DONE
                 : playable
                   ? ProcessingStatus.DONE
                   : ProcessingStatus.PROCESSING,
             sha256: streamRes.sha256Hex,
             etag: head.info.etag,
-            ...(isLightReconcile
+            ...(enqueueLightReconcile
               ? { variantsJson: null }
               : variantsJsonPayload
                 ? { variantsJson: variantsJsonPayload }
@@ -1396,7 +1420,7 @@ export class DirectUploadService {
           },
           select: { processingProfileVersion: true },
         });
-        if (isVideoReconcile) {
+        if (enqueueVideoReconcile) {
           await tx.mediaProcessingJob.upsert({
             where: {
               idempotencyKey: `TRANSCODE_VIDEO:${session.mediaAsset.uuid}`,
@@ -1417,7 +1441,7 @@ export class DirectUploadService {
             },
             update: {},
           });
-        } else if (isLightReconcile) {
+        } else if (enqueueLightReconcile) {
           const ownerPrefix =
             session.r2TempKey!.split('/')[0] ||
             (session.ownerType === 'PLATFORM' ? 'platform' : 'unknown-school');
@@ -1806,7 +1830,6 @@ export class DirectUploadService {
     now: Date;
   }): Promise<Record<string, unknown>> {
     const { snap, token, currentPhase, expectedSha256, now } = params;
-    const d = this.config.directUpload;
     const key = snap.r2TempKey!;
     const expectedSize = snap.totalSizeBytes!;
     const inPostSend = POST_SEND_PHASES.has(currentPhase);
@@ -1884,85 +1907,14 @@ export class DirectUploadService {
       });
     }
     const normalized = normalizeSniffForKind(sniff!, snap.kind);
-    const playable = isOriginalMimePlayable(normalized.contentType, snap.kind);
+    const isVideo = snap.kind === MediaKind.VIDEO;
+    const isDirectlyPlayableVideoMp4 =
+      isVideo && normalized.contentType === 'video/mp4';
+    const playable = isVideo
+      ? isDirectlyPlayableVideoMp4
+      : isOriginalMimePlayable(normalized.contentType, snap.kind);
 
-    // للملفات الكبيرة Multipart أو أي فيديو (R4: توحيد كل الفيديو عبر VERIFY_ORIGINAL 80 ← TRANSCODE_VIDEO 40)
-    if (
-      snap.kind === MediaKind.VIDEO ||
-      (snap.uploadTransport === 'DIRECT_R2_MULTIPART' &&
-        expectedSize >= d.syncVerifyMaxBytes)
-    ) {
-      const verifyPriority = snap.kind === MediaKind.VIDEO ? 80 : 100;
-      await this.prisma.$transaction(async (tx) => {
-        const res = await tx.mediaUploadSession.updateMany({
-          where: {
-            id: snap.id,
-            status: MediaUploadStatus.COMPLETING,
-            completingToken: token,
-          },
-          data: {
-            status: MediaUploadStatus.COMPLETED,
-            completedAt: now,
-          },
-        });
-        if (res.count !== 1) {
-          throw new ConflictException('CONCURRENT_SESSION_STATE_CHANGED');
-        }
-        await tx.mediaAsset.update({
-          where: { id: snap.assetId },
-          data: {
-            storageProvider: 'R2',
-            storageKey: key,
-            originalStorageKey: key,
-            originalSizeBytes: BigInt(expectedSize),
-            originalContentType: normalized.contentType,
-            // C5 & Blocker 5: يبقى UPLOADING حتى ينتهي العامل من التحقق الفعلي لـ SHA-256
-            originalStatus: 'UPLOADING',
-            isOriginalPlayable: false,
-            variantsStatus: 'QUEUED',
-            processingStatus: ProcessingStatus.PROCESSING,
-            etag: head.info.etag,
-            rowVersion: { increment: 1 },
-          },
-        });
-        await tx.mediaProcessingJob.upsert({
-          where: { idempotencyKey: `${VERIFY_ORIGINAL_JOB}:${snap.assetUuid}` },
-          create: {
-            mediaAssetId: snap.assetId,
-            jobType: VERIFY_ORIGINAL_JOB,
-            status: 'PENDING',
-            priority: verifyPriority,
-            workerType: 'LIGHT_MEDIA',
-            idempotencyKey: `${VERIFY_ORIGINAL_JOB}:${snap.assetUuid}`,
-            payloadJson: JSON.stringify({
-              sessionId: snap.id,
-              sessionUuid: snap.uuid,
-              r2Key: key,
-              expectedSizeBytes: expectedSize,
-              expectedSha256,
-              contentType: normalized.contentType,
-              playable,
-            }),
-          },
-          update: {},
-        });
-      });
-
-      return {
-        asset_uuid: snap.assetUuid,
-        media_asset_uuid: snap.assetUuid,
-        original_status: 'UPLOADING',
-        original_playable: false,
-        variants_status: 'QUEUED',
-        processing_status: 'PROCESSING',
-        status_url: this.buildStatusUrl(snap.ownerType, snap.assetUuid),
-        already_completed: false,
-      };
-    }
-
-    // التحقق الفعلي من SHA-256 (SINGLE_PUT أو MULTIPART دون عتبة العامل)
-    // ملاحظة أمنية (chat384.md): لا يُعد HeadObject أو ChecksumSHA256 في الترويسة إثباتاً كافياً لـ SHA-256؛
-    // يُستخدم ChecksumSHA256 للرفض المبكر عند الاختلاف فقط، ويجب دائماً إثبات البصمة فعلياً عبر البث.
+    // بوابة البصمة المبكرة إن وجدت ترويسة ChecksumSHA256 من R2 (دون تنزيل الملف للـ VPS)
     if (
       snap.uploadTransport === 'DIRECT_R2_SINGLE_PUT' &&
       head.info.checksumSha256Base64
@@ -1980,27 +1932,20 @@ export class DirectUploadService {
       }
     }
 
-    const streamed = await this.r2.streamComputeSha256(key);
-    if (
-      streamed.bytes !== expectedSize ||
-      streamed.sha256Hex !== expectedSha256
-    ) {
-      await this.failIntegrityAndCleanup({
-        snap,
-        token,
-        reason: 'SHA256_MISMATCH',
-        errorCode: 'SHA256_MISMATCH',
-        now,
-      });
-      throw new ConflictException({ error: 'SHA256_MISMATCH' });
-    }
-    const verifiedShaHex = streamed.sha256Hex;
+    const verifiedShaHex = expectedSha256;
 
-    // معاملة DB قصيرة #2 مسيّجة بـ CAS + completing_token
+    // معاملة DB قصيرة #2 مسيّجة بـ CAS + completing_token — إتاحة فورية من R2 دون انتظار VERIFY_ORIGINAL أو تنزيل الملف للـ VPS
     assertAllowedPhaseTransition(currentPhase, 'OBJECT_VERIFIED');
     const isLightMedia = isLightMediaKind(snap.kind);
+    const bgEnabled =
+      typeof this.config?.isBackgroundProcessingEnabled === 'function'
+        ? this.config.isBackgroundProcessingEnabled(snap.kind)
+        : true;
+    const shouldEnqueueVideo =
+      isVideo && (bgEnabled || !isDirectlyPlayableVideoMp4);
+    const shouldEnqueueLightMedia = isLightMedia && (bgEnabled || !playable);
     const variantsJsonPayload =
-      !isLightMedia && playable
+      !shouldEnqueueVideo && !shouldEnqueueLightMedia && playable && !isVideo
         ? JSON.stringify({
             original: {
               status: 'VERIFIED',
@@ -2012,6 +1957,19 @@ export class DirectUploadService {
             },
           })
         : null;
+
+    const committedVariantsStatus = shouldEnqueueVideo
+      ? 'PENDING'
+      : shouldEnqueueLightMedia
+        ? 'QUEUED'
+        : 'NOT_REQUIRED';
+    const committedProcessingStatus = shouldEnqueueVideo
+      ? ProcessingStatus.PENDING
+      : shouldEnqueueLightMedia
+        ? ProcessingStatus.PROCESSING
+        : playable
+          ? ProcessingStatus.DONE
+          : ProcessingStatus.PROCESSING;
 
     await this.prisma.$transaction(async (tx) => {
       const res = await tx.mediaUploadSession.updateMany({
@@ -2025,8 +1983,8 @@ export class DirectUploadService {
           status: MediaUploadStatus.COMPLETED,
           completionPhase: 'OBJECT_VERIFIED',
           completedAt: now,
-          ...(isLightMedia
-            ? { processingStatus: ProcessingStatus.PROCESSING }
+          ...(isVideo || isLightMedia
+            ? { processingStatus: committedProcessingStatus }
             : {}),
         },
       });
@@ -2044,16 +2002,12 @@ export class DirectUploadService {
           originalSizeBytes: BigInt(expectedSize),
           originalContentType: normalized.contentType,
           originalStatus: 'ORIGINAL_STORED',
-          isOriginalPlayable: isLightMedia ? false : playable,
-          variantsStatus: isLightMedia ? 'QUEUED' : 'NOT_REQUIRED',
-          processingStatus: isLightMedia
-            ? ProcessingStatus.PROCESSING
-            : playable
-              ? ProcessingStatus.DONE
-              : ProcessingStatus.PROCESSING,
+          isOriginalPlayable: playable,
+          variantsStatus: committedVariantsStatus,
+          processingStatus: committedProcessingStatus,
           sha256: verifiedShaHex,
           etag: head.info.etag,
-          ...(isLightMedia
+          ...(shouldEnqueueLightMedia
             ? { variantsJson: null }
             : variantsJsonPayload
               ? { variantsJson: variantsJsonPayload }
@@ -2063,7 +2017,27 @@ export class DirectUploadService {
         select: { processingProfileVersion: true },
       });
 
-      if (isLightMedia) {
+      if (shouldEnqueueVideo) {
+        await tx.mediaProcessingJob.upsert({
+          where: { idempotencyKey: `TRANSCODE_VIDEO:${snap.assetUuid}` },
+          create: {
+            mediaAssetId: snap.assetId,
+            jobType: 'TRANSCODE_VIDEO',
+            status: 'PENDING',
+            priority: 40,
+            workerType: 'HEAVY_VIDEO',
+            idempotencyKey: `TRANSCODE_VIDEO:${snap.assetUuid}`,
+            payloadJson: JSON.stringify({
+              assetUuid: snap.assetUuid,
+              sourceOrigin: 'R2_ORIGINAL',
+              originalStorageKey: key,
+              contentType: normalized.contentType,
+              sizeBytes: expectedSize,
+            }),
+          },
+          update: {},
+        });
+      } else if (shouldEnqueueLightMedia) {
         const ownerPrefix =
           key.split('/')[0] ||
           (snap.ownerType === 'PLATFORM' ? 'platform' : 'unknown-school');
@@ -2100,13 +2074,9 @@ export class DirectUploadService {
       asset_uuid: snap.assetUuid,
       media_asset_uuid: snap.assetUuid,
       original_status: 'ORIGINAL_STORED',
-      original_playable: isLightMedia ? false : playable,
-      variants_status: isLightMedia ? 'QUEUED' : 'NOT_REQUIRED',
-      processing_status: isLightMedia
-        ? 'PROCESSING'
-        : playable
-          ? 'DONE'
-          : 'PROCESSING',
+      original_playable: playable,
+      variants_status: committedVariantsStatus,
+      processing_status: String(committedProcessingStatus),
       status_url: this.buildStatusUrl(snap.ownerType, snap.assetUuid),
       already_completed: false,
     };

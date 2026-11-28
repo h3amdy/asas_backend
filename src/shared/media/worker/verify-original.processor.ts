@@ -10,9 +10,10 @@
 // - عند اختلاف الحجم: ORIGINAL_FAILED + حجر HOLD_FOR_REVIEW في media_r2_orphan_cleanup.
 // ═══════════════════════════════════════════════════════════════
 
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import { MediaKind, ProcessingStatus } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { VideoMediaConfig } from '../video-media.config';
 import {
   isOriginalMimePlayable,
   isSniffCompatibleWithKind,
@@ -48,6 +49,7 @@ export class VerifyOriginalProcessor {
     private readonly prisma: PrismaService,
     private readonly r2: R2StorageProvider,
     private readonly queue: MediaJobQueueService,
+    @Optional() private readonly videoConfig?: VideoMediaConfig,
   ) {}
 
   async processClaimedJob(
@@ -161,14 +163,26 @@ export class VerifyOriginalProcessor {
       }
 
       // 4. تثبيت ORIGINAL_STORED + OBJECT_VERIFIED تحت السياج الأربعي
-      //    - VIDEO → TRANSCODE_VIDEO (أولوية 40) عبر HeavyLane
-      //    - IMAGE/AUDIO → PROCESS_IMAGE/PROCESS_AUDIO (Drain-Not-Orphan دائماً) عبر LightMediaLane
+      //    - VIDEO → TRANSCODE_VIDEO (أولوية 40) إن كانت المعالجة الخلفية مفعّلة أو الصيغة غير mp4
+      //    - IMAGE/AUDIO → إتاحة الأصل فوراً للصيغ المتوافقة + جدولة المعالجة إن كانت مفعّلة أو لغير المتوافق
       //    - DOCUMENT → NOT_REQUIRED + original VERIFIED
       const isVideoAsset = assetMeta.kind === MediaKind.VIDEO;
+      const isDirectlyPlayableVideoMp4 =
+        isVideoAsset && normalized.contentType === 'video/mp4';
       const isLightMedia = isLightMediaKind(assetMeta.kind);
+      const effectivePlayable = isVideoAsset
+        ? isDirectlyPlayableVideoMp4
+        : playable;
+      const bgEnabled =
+        typeof this.videoConfig?.isBackgroundProcessingEnabled === 'function'
+          ? this.videoConfig.isBackgroundProcessingEnabled(assetMeta.kind)
+          : true;
+      const enqueueVideoTranscode =
+        isVideoAsset && (bgEnabled || !isDirectlyPlayableVideoMp4);
+      const enqueueLightMedia = isLightMedia && (bgEnabled || !playable);
       const now = new Date();
       const variantsJsonPayload =
-        !isVideoAsset && !isLightMedia && playable
+        !enqueueVideoTranscode && !enqueueLightMedia && effectivePlayable && !isVideoAsset
           ? JSON.stringify({
               original: {
                 status: 'VERIFIED',
@@ -186,26 +200,34 @@ export class VerifyOriginalProcessor {
           where: { id: job.media_asset_id },
           data: {
             originalStatus: 'ORIGINAL_STORED',
-            isOriginalPlayable: isVideoAsset || isLightMedia ? false : playable,
+            isOriginalPlayable: effectivePlayable,
             originalStorageKey: payload.r2Key,
             originalSha256: streamed.sha256Hex,
             originalSizeBytes: BigInt(payload.expectedSizeBytes),
             originalContentType: normalized.contentType,
             variantsStatus: isVideoAsset
-              ? 'PENDING'
+              ? enqueueVideoTranscode
+                ? 'PENDING'
+                : 'NOT_REQUIRED'
               : isLightMedia
-                ? 'QUEUED'
+                ? enqueueLightMedia
+                  ? 'QUEUED'
+                  : 'NOT_REQUIRED'
                 : 'NOT_REQUIRED',
             processingStatus: isVideoAsset
-              ? ProcessingStatus.PENDING
+              ? enqueueVideoTranscode
+                ? ProcessingStatus.PENDING
+                : ProcessingStatus.DONE
               : isLightMedia
-                ? ProcessingStatus.PROCESSING
+                ? enqueueLightMedia
+                  ? ProcessingStatus.PROCESSING
+                  : ProcessingStatus.DONE
                 : playable
                   ? ProcessingStatus.DONE
                   : ProcessingStatus.PROCESSING,
             sha256: streamed.sha256Hex,
             etag: head.info.etag,
-            ...(isLightMedia
+            ...(enqueueLightMedia
               ? { variantsJson: null }
               : variantsJsonPayload
                 ? { variantsJson: variantsJsonPayload }
@@ -217,9 +239,13 @@ export class VerifyOriginalProcessor {
           where: { id: payload.sessionId },
           data: {
             completionPhase: 'OBJECT_VERIFIED',
-            ...(isLightMedia
+            ...(enqueueLightMedia
               ? { processingStatus: ProcessingStatus.PROCESSING }
-              : {}),
+              : isLightMedia && playable
+                ? { processingStatus: ProcessingStatus.DONE }
+                : isVideoAsset && !enqueueVideoTranscode
+                  ? { processingStatus: ProcessingStatus.DONE }
+                  : {}),
           },
         });
         await tx.mediaProcessingJob.update({
@@ -233,7 +259,7 @@ export class VerifyOriginalProcessor {
             leaseUntil: null,
           },
         });
-        if (isVideoAsset) {
+        if (enqueueVideoTranscode) {
           await tx.mediaProcessingJob.upsert({
             where: {
               idempotencyKey: `TRANSCODE_VIDEO:${assetMeta.uuid}`,
@@ -255,7 +281,7 @@ export class VerifyOriginalProcessor {
             },
             update: {},
           });
-        } else if (isLightMedia) {
+        } else if (enqueueLightMedia) {
           const ownerPrefix = payload.r2Key.split('/')[0] || 'platform';
           const spec = buildLightMediaJobSpec({
             kind: assetMeta.kind,
