@@ -73,23 +73,69 @@ export class TeacherLessonTargetingService {
                         section: {
                             include: {
                                 grade: true,
-                                timetables: { where: { isDeleted: false, status: 'PUBLISHED' }, take: 1 },
+                                timetables: {
+                                    where: { isDeleted: false, status: 'PUBLISHED' },
+                                    orderBy: { publishedAt: 'desc' },
+                                    take: 1,
+                                    select: { id: true },
+                                },
                             },
                         },
                     },
                 },
             },
         });
+
+        // حساب عدد حصص هذه المادة داخل أحدث جدول منشور لكل شعبة باستعلام واحد
+        const timetableIds = [
+            ...new Set(
+                assignments
+                    .map((a) => a.subjectSection.section.timetables[0]?.id)
+                    .filter((id): id is number => id !== undefined),
+            ),
+        ];
+        const subjectSectionIds = [
+            ...new Set(assignments.map((a) => a.subjectSection.id)),
+        ];
+
+        const slotCountMap = new Map<string, number>();
+        if (timetableIds.length > 0 && subjectSectionIds.length > 0) {
+            const groupedSlots = await this.prisma.timetableSlot.groupBy({
+                by: ['timetableId', 'subjectSectionId'],
+                where: {
+                    timetableId: { in: timetableIds },
+                    subjectSectionId: { in: subjectSectionIds },
+                    isDeleted: false,
+                },
+                _count: { _all: true },
+            });
+            for (const row of groupedSlots) {
+                if (row.subjectSectionId != null) {
+                    slotCountMap.set(
+                        `${row.timetableId}:${row.subjectSectionId}`,
+                        row._count._all,
+                    );
+                }
+            }
+        }
+
         return {
-            sections: assignments.map((a) => ({
-                uuid: a.subjectSection.section.uuid,
-                name: a.subjectSection.section.name,
-                gradeName: a.subjectSection.section.grade.displayName,
-                gradeId: a.subjectSection.section.gradeId,
-                sectionId: a.subjectSection.sectionId,
-                subjectSectionId: a.subjectSection.id,
-                hasPublishedTimetable: a.subjectSection.section.timetables.length > 0,
-            })),
+            sections: assignments.map((a) => {
+                const publishedTt = a.subjectSection.section.timetables[0];
+                const subjectSlotsCount = publishedTt
+                    ? (slotCountMap.get(`${publishedTt.id}:${a.subjectSection.id}`) ?? 0)
+                    : 0;
+                return {
+                    uuid: a.subjectSection.section.uuid,
+                    name: a.subjectSection.section.name,
+                    gradeName: a.subjectSection.section.grade.displayName,
+                    gradeId: a.subjectSection.section.gradeId,
+                    sectionId: a.subjectSection.sectionId,
+                    subjectSectionId: a.subjectSection.id,
+                    hasPublishedTimetable: publishedTt !== undefined,
+                    subjectSlotsCount,
+                };
+            }),
         };
     }
 
