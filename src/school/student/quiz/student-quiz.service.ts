@@ -13,7 +13,7 @@ import {
     evaluateQuestionAnswer,
     getGradeLabel,
 } from './helpers/answer-evaluator';
-import { SubmitQuizAnswerDto, SubmitQuizDto } from './dto/submit-quiz.dto';
+import { MarkLessonReadDto, SubmitQuizAnswerDto, SubmitQuizDto } from './dto/submit-quiz.dto';
 
 // TODO: لاحقاً سيكون من إعدادات المدرسة
 const MAX_ATTEMPTS = 999;
@@ -60,7 +60,7 @@ export class StudentQuizService {
                 targets: { some: { sectionId: enrollment.sectionId, publishedAt: { not: null } } },
             },
             include: {
-                template: { select: { questionsRevision: true } },
+                template: { select: { contentRevision: true, questionsRevision: true } },
             },
         });
         if (!lesson) throw new NotFoundException('LESSON_NOT_FOUND');
@@ -306,6 +306,24 @@ export class StudentQuizService {
         const answers: SubmitQuizAnswerDto[] = Array.isArray(dtoOrAnswers)
             ? dtoOrAnswers
             : dtoOrAnswers?.answers;
+        const dtoContentRevision =
+            !Array.isArray(dtoOrAnswers) &&
+            typeof dtoOrAnswers?.contentRevision === 'number' &&
+            Number.isInteger(dtoOrAnswers.contentRevision) &&
+            dtoOrAnswers.contentRevision >= 1
+                ? dtoOrAnswers.contentRevision
+                : undefined;
+        const dtoQuestionsRevision =
+            !Array.isArray(dtoOrAnswers) &&
+            typeof dtoOrAnswers?.questionsRevision === 'number' &&
+            Number.isInteger(dtoOrAnswers.questionsRevision) &&
+            dtoOrAnswers.questionsRevision >= 1
+                ? dtoOrAnswers.questionsRevision
+                : typeof _legacyQuestionsRevision === 'number' &&
+                    Number.isInteger(_legacyQuestionsRevision) &&
+                    _legacyQuestionsRevision >= 1
+                  ? _legacyQuestionsRevision
+                  : undefined;
         const clientAttemptUuid =
             !Array.isArray(dtoOrAnswers) &&
             typeof dtoOrAnswers?.clientAttemptUuid === 'string' &&
@@ -527,12 +545,39 @@ export class StudentQuizService {
                 }
 
                 // تحديث progress بالمفتاح المركّب الفريد لتفادي خطأ id: 0 (SEC-R3-01)
+                // خيار أ: في أول إنجاز نسجّل مراجعة المحتوى والأسئلة؛ في إعادة الحل بعد الإنجاز نحدّث مراجعة الأسئلة فقط
+                const serverContentRev = lesson.template?.contentRevision ?? 1;
+                const serverQuestionsRev = lesson.template?.questionsRevision ?? 1;
+                const targetContentRev = Math.min(dtoContentRevision ?? serverContentRev, serverContentRev);
+                const targetQuestionsRev = Math.min(dtoQuestionsRevision ?? serverQuestionsRev, serverQuestionsRev);
+
+                const existingProgress = await tx.studentLessonProgress?.findUnique?.({
+                    where: {
+                        studentId_lessonId: { studentId, lessonId: lesson.id },
+                    },
+                    select: {
+                        status: true,
+                        seenContentRevision: true,
+                        seenQuestionsRevision: true,
+                    },
+                });
+                const wasCompleted = existingProgress?.status === 'COMPLETED';
+                const nextSeenContent = wasCompleted
+                    ? (existingProgress?.seenContentRevision ?? targetContentRev)
+                    : Math.max(existingProgress?.seenContentRevision ?? 0, targetContentRev);
+                const nextSeenQuestions = Math.max(
+                    existingProgress?.seenQuestionsRevision ?? 0,
+                    targetQuestionsRev,
+                );
+
                 await tx.studentLessonProgress.upsert({
                     where: {
                         studentId_lessonId: { studentId, lessonId: lesson.id },
                     },
                     update: {
                         status: 'COMPLETED',
+                        seenContentRevision: nextSeenContent,
+                        seenQuestionsRevision: nextSeenQuestions,
                         isDeleted: false,
                         deletedAt: null,
                     },
@@ -540,6 +585,8 @@ export class StudentQuizService {
                         studentId,
                         lessonId: lesson.id,
                         status: 'COMPLETED',
+                        seenContentRevision: targetContentRev,
+                        seenQuestionsRevision: targetQuestionsRev,
                         lastPosition: JSON.stringify({ attemptNumber: nextVersion }),
                     },
                 });
@@ -854,6 +901,7 @@ export class StudentQuizService {
         schoolId: number,
         userUuid: string,
         lessonUuid: string,
+        dto?: MarkLessonReadDto,
     ) {
         return this.prisma.$transaction(async (tx) => {
             const { studentId, lesson } = await this.getStudentAndLesson(
@@ -877,6 +925,29 @@ export class StudentQuizService {
                 throw new BadRequestException('هذا الدرس يحتوي على أسئلة — استخدم submit-quiz');
             }
 
+            const serverContentRev = lesson.template?.contentRevision ?? 1;
+            const serverQuestionsRev = lesson.template?.questionsRevision ?? 1;
+            const targetContentRev = Math.min(dto?.contentRevision ?? serverContentRev, serverContentRev);
+            const targetQuestionsRev = Math.min(dto?.questionsRevision ?? serverQuestionsRev, serverQuestionsRev);
+
+            const existingProgress = await tx.studentLessonProgress?.findUnique?.({
+                where: {
+                    studentId_lessonId: { studentId, lessonId: lesson.id },
+                },
+                select: {
+                    seenContentRevision: true,
+                    seenQuestionsRevision: true,
+                },
+            });
+            const nextSeenContent = Math.max(
+                existingProgress?.seenContentRevision ?? 0,
+                targetContentRev,
+            );
+            const nextSeenQuestions = Math.max(
+                existingProgress?.seenQuestionsRevision ?? 0,
+                targetQuestionsRev,
+            );
+
             // التحقق أنه لم يُكمل من قبل داخل القفل
             const existing = await tx.studentLessonResult.findFirst({
                 where: { studentId, lessonId: lesson.id, isDeleted: false },
@@ -889,6 +960,8 @@ export class StudentQuizService {
                     },
                     update: {
                         status: 'COMPLETED',
+                        seenContentRevision: nextSeenContent,
+                        seenQuestionsRevision: nextSeenQuestions,
                         isDeleted: false,
                         deletedAt: null,
                     },
@@ -896,6 +969,8 @@ export class StudentQuizService {
                         studentId,
                         lessonId: lesson.id,
                         status: 'COMPLETED',
+                        seenContentRevision: targetContentRev,
+                        seenQuestionsRevision: targetQuestionsRev,
                         lastPosition: JSON.stringify({ type: 'mark_read' }),
                     },
                 });
@@ -932,6 +1007,8 @@ export class StudentQuizService {
                 },
                 update: {
                     status: 'COMPLETED',
+                    seenContentRevision: nextSeenContent,
+                    seenQuestionsRevision: nextSeenQuestions,
                     isDeleted: false,
                     deletedAt: null,
                 },
@@ -939,6 +1016,8 @@ export class StudentQuizService {
                     studentId,
                     lessonId: lesson.id,
                     status: 'COMPLETED',
+                    seenContentRevision: targetContentRev,
+                    seenQuestionsRevision: targetQuestionsRev,
                     lastPosition: JSON.stringify({ type: 'mark_read' }),
                 },
             });

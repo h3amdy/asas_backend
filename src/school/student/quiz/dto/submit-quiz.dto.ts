@@ -35,6 +35,11 @@ export class SubmitQuizDto {
     @IsOptional()
     @IsInt()
     @Min(1)
+    contentRevision?: number;
+
+    @IsOptional()
+    @IsInt()
+    @Min(1)
     questionsRevision?: number;
 
     @IsOptional()
@@ -48,4 +53,16 @@ export class SubmitQuizDto {
     @ValidateNested({ each: true })
     @Type(() => SubmitQuizAnswerDto)
     answers: SubmitQuizAnswerDto[];
+}
+
+export class MarkLessonReadDto {
+    @IsOptional()
+    @IsInt()
+    @Min(1)
+    contentRevision?: number;
+
+    @IsOptional()
+    @IsInt()
+    @Min(1)
+    questionsRevision?: number;
 }

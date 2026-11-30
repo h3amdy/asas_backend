@@ -1,10 +1,11 @@
-import { Controller, Get, Param, Query, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { StudentLessonsService } from './student-lessons.service';
 import { SchoolJwtAuthGuard } from '../../auth/guards/school-jwt-auth.guard';
 import { SchoolContextGuard } from '../../common/guards/school-context.guard';
 import { ParentStudentContextGuard } from '../../common/guards/parent-student-context.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { SubscriptionGuard } from '../../common/guards/subscription.guard';
+import { AcknowledgeLessonUpdateDto } from './dto/acknowledge-lesson-update.dto';
 
 /**
  * 📖 Student Lessons Controller
@@ -48,6 +49,21 @@ export class StudentLessonsController {
         return this.service.getMySummary(
             req.schoolContext.id,
             req.user.sub,
+        );
+    }
+
+    @Post('lesson/:lessonUuid/acknowledge-update')
+    @UseGuards(SubscriptionGuard)
+    acknowledgeLessonUpdate(
+        @Req() req: any,
+        @Param('lessonUuid') lessonUuid: string,
+        @Body() dto: AcknowledgeLessonUpdateDto,
+    ) {
+        return this.service.acknowledgeLessonUpdate(
+            req.schoolContext.id,
+            req.user.sub,
+            lessonUuid,
+            dto,
         );
     }
 }

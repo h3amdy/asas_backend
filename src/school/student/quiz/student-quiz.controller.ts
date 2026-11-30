@@ -6,7 +6,7 @@ import { ParentStudentContextGuard } from '../../common/guards/parent-student-co
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
 import { SubscriptionGuard } from '../../common/guards/subscription.guard';
 import { CheckAnswerDto } from './dto/check-answer.dto';
-import { SubmitQuizDto } from './dto/submit-quiz.dto';
+import { MarkLessonReadDto, SubmitQuizDto } from './dto/submit-quiz.dto';
 
 /**
  * 📝 Student Quiz Controller (STD-050 → STD-071)
@@ -114,11 +114,13 @@ export class StudentQuizController {
     markLessonRead(
         @Req() req: any,
         @Param('lessonUuid') lessonUuid: string,
+        @Body() body?: MarkLessonReadDto,
     ) {
         return this.service.markLessonRead(
             req.schoolContext.id,
             req.user.sub,
             lessonUuid,
+            body,
         );
     }
 }

@@ -325,6 +325,8 @@ export class StudentSyncService {
                 unitOrder: lesson.template.unit?.orderIndex ?? 0,
                 orderIndex: lesson.template.orderIndex,
                 questionCount: lesson.template._count.questions,
+                contentRevision: lesson.template.contentRevision,
+                questionsRevision: lesson.template.questionsRevision,
                 coverMediaAssetUuid: lesson.template.coverMediaAsset?.uuid ?? null,
                 status: lesson.status,
                 publishedAt: lesson.targets[0]?.publishedAt ?? null, // Per-Target
@@ -592,6 +594,8 @@ export class StudentSyncService {
                 lessonUuid: p.lesson.uuid,
                 status: p.status,
                 lastPosition: p.lastPosition,
+                seenContentRevision: p.seenContentRevision,
+                seenQuestionsRevision: p.seenQuestionsRevision,
                 isDeleted: p.isDeleted,
                 updatedAt: p.updatedAt,
                 rowVersion: p.rowVersion,
@@ -773,7 +777,7 @@ export class StudentSyncService {
                 id: true,
                 uuid: true,
                 templateId: true,
-                template: { select: { questionsRevision: true } },
+                template: { select: { contentRevision: true, questionsRevision: true } },
                 targets: {
                     where: { sectionId, publishedAt: { not: null } },
                     select: { publishedAt: true },
@@ -1010,6 +1014,16 @@ export class StudentSyncService {
         };
     }
 
+    private normalizePositiveRevision(value: unknown, maxRevision?: number): number | null {
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+            return null;
+        }
+        if (typeof maxRevision === 'number' && Number.isInteger(maxRevision) && maxRevision >= 1) {
+            return Math.min(value, maxRevision);
+        }
+        return value;
+    }
+
     private async processProgressChangeTx(
         tx: Prisma.TransactionClient,
         ctx: { studentId: number; sectionId: number },
@@ -1017,7 +1031,13 @@ export class StudentSyncService {
         subWindow: StudentSubscriptionWindow,
         change: ClientChange,
     ) {
-        const { lessonUuid, status, lastPosition } = change.payload ?? {};
+        const {
+            lessonUuid,
+            status,
+            lastPosition,
+            seenContentRevision,
+            seenQuestionsRevision,
+        } = change.payload ?? {};
 
         if (!VALID_PROGRESS_STATUSES.includes(status)) {
             throw new BadRequestException('INVALID_PROGRESS_STATUS');
@@ -1038,6 +1058,21 @@ export class StudentSyncService {
             );
         }
 
+        const serverContentRevision = lesson.template?.contentRevision ?? 1;
+        const serverQuestionsRevision = lesson.template?.questionsRevision ?? 1;
+        const clampedSeenContent = this.normalizePositiveRevision(
+            seenContentRevision,
+            serverContentRevision,
+        );
+        const clampedSeenQuestions = this.normalizePositiveRevision(
+            seenQuestionsRevision,
+            serverQuestionsRevision,
+        );
+        const insertSeenContent =
+            clampedSeenContent ?? (status === 'COMPLETED' ? serverContentRevision : null);
+        const insertSeenQuestions =
+            clampedSeenQuestions ?? (status === 'COMPLETED' ? serverQuestionsRevision : null);
+
         const serializedPosition =
             lastPosition == null
                 ? null
@@ -1046,6 +1081,7 @@ export class StudentSyncService {
                   : JSON.stringify(lastPosition);
 
         // Decision 1 (P4-5d): حماية COMPLETED من التراجع إلى IN_PROGRESS ذرياً على مستوى قاعدة البيانات
+        // مع تحديث تصاعدي آمن لـ seen_content_revision و seen_questions_revision
         if (typeof (tx as any).$executeRaw === 'function') {
             await tx.$executeRaw(Prisma.sql`
                 INSERT INTO "student_lesson_progress" (
@@ -1054,6 +1090,8 @@ export class StudentSyncService {
                     "lesson_id",
                     "status",
                     "last_position",
+                    "seen_content_revision",
+                    "seen_questions_revision",
                     "created_at",
                     "updated_at"
                 ) VALUES (
@@ -1062,6 +1100,8 @@ export class StudentSyncService {
                     ${lesson.id},
                     ${status},
                     ${serializedPosition},
+                    ${insertSeenContent},
+                    ${insertSeenQuestions},
                     NOW(),
                     NOW()
                 )
@@ -1075,6 +1115,20 @@ export class StudentSyncService {
                             THEN "student_lesson_progress"."last_position"
                         ELSE EXCLUDED."last_position"
                     END,
+                    "seen_content_revision" = CASE
+                        WHEN ${clampedSeenContent}::INTEGER IS NOT NULL THEN
+                            GREATEST(COALESCE("student_lesson_progress"."seen_content_revision", 0), ${clampedSeenContent}::INTEGER)
+                        WHEN EXCLUDED."status" = 'COMPLETED' AND "student_lesson_progress"."seen_content_revision" IS NULL THEN
+                            ${serverContentRevision}::INTEGER
+                        ELSE "student_lesson_progress"."seen_content_revision"
+                    END,
+                    "seen_questions_revision" = CASE
+                        WHEN ${clampedSeenQuestions}::INTEGER IS NOT NULL THEN
+                            GREATEST(COALESCE("student_lesson_progress"."seen_questions_revision", 0), ${clampedSeenQuestions}::INTEGER)
+                        WHEN EXCLUDED."status" = 'COMPLETED' AND "student_lesson_progress"."seen_questions_revision" IS NULL THEN
+                            ${serverQuestionsRevision}::INTEGER
+                        ELSE "student_lesson_progress"."seen_questions_revision"
+                    END,
                     "is_deleted" = false,
                     "deleted_at" = NULL,
                     "updated_at" = NOW()
@@ -1087,7 +1141,12 @@ export class StudentSyncService {
                         lessonId: lesson.id,
                     },
                 },
-                select: { status: true, lastPosition: true },
+                select: {
+                    status: true,
+                    lastPosition: true,
+                    seenContentRevision: true,
+                    seenQuestionsRevision: true,
+                },
             });
             const isAlreadyCompleted = existingProgress?.status === 'COMPLETED';
             const nextStatus = isAlreadyCompleted ? 'COMPLETED' : status;
@@ -1095,6 +1154,19 @@ export class StudentSyncService {
                 isAlreadyCompleted && status !== 'COMPLETED'
                     ? existingProgress?.lastPosition ?? serializedPosition
                     : serializedPosition;
+
+            const nextSeenContent =
+                clampedSeenContent !== null
+                    ? Math.max(existingProgress?.seenContentRevision ?? 0, clampedSeenContent)
+                    : status === 'COMPLETED' && existingProgress?.seenContentRevision == null
+                      ? serverContentRevision
+                      : existingProgress?.seenContentRevision ?? null;
+            const nextSeenQuestions =
+                clampedSeenQuestions !== null
+                    ? Math.max(existingProgress?.seenQuestionsRevision ?? 0, clampedSeenQuestions)
+                    : status === 'COMPLETED' && existingProgress?.seenQuestionsRevision == null
+                      ? serverQuestionsRevision
+                      : existingProgress?.seenQuestionsRevision ?? null;
 
             await tx.studentLessonProgress.upsert({
                 where: {
@@ -1106,6 +1178,8 @@ export class StudentSyncService {
                 update: {
                     status: nextStatus,
                     lastPosition: nextLastPosition,
+                    seenContentRevision: nextSeenContent,
+                    seenQuestionsRevision: nextSeenQuestions,
                     isDeleted: false,
                     deletedAt: null,
                 },
@@ -1114,6 +1188,8 @@ export class StudentSyncService {
                     lessonId: lesson.id,
                     status,
                     lastPosition: serializedPosition,
+                    seenContentRevision: insertSeenContent,
+                    seenQuestionsRevision: insertSeenQuestions,
                 },
             });
         }

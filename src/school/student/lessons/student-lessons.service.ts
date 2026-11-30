@@ -1,8 +1,10 @@
 // src/school/student/lessons/student-lessons.service.ts
 import { Injectable, ForbiddenException, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { buildSanitizedVariantsMap } from '../../../shared/media/video-delivery.helper';
 import { StudentProgressSummaryService } from '../../common/services/student-progress-summary.service';
+import { AcknowledgeLessonUpdateDto } from './dto/acknowledge-lesson-update.dto';
 
 @Injectable()
 export class StudentLessonsService {
@@ -103,16 +105,36 @@ export class StudentLessonsService {
             },
         });
 
-        // 3. جلب نتائج الطالب لكل الدروس (STD-055: تقدم الطالب)
+        // 3. جلب نتائج وتقدم الطالب لكل الدروس (STD-055 + إشارة تحديث الدرس)
         const lessonIds = lessonTargets.map((lt) => lt.lesson.id);
-        const lessonResults = await this.prisma.studentLessonResult.findMany({
-            where: {
-                studentId,
-                lessonId: { in: lessonIds },
-                isDeleted: false,
-            },
-            orderBy: { percent: 'desc' },
-        });
+        const [lessonResults, lessonProgressRows] = await Promise.all([
+            this.prisma.studentLessonResult.findMany({
+                where: {
+                    studentId,
+                    lessonId: { in: lessonIds },
+                    isDeleted: false,
+                },
+                orderBy: { percent: 'desc' },
+            }),
+            this.prisma.studentLessonProgress.findMany({
+                where: {
+                    studentId,
+                    lessonId: { in: lessonIds },
+                    isDeleted: false,
+                },
+                select: {
+                    lessonId: true,
+                    status: true,
+                    seenContentRevision: true,
+                    seenQuestionsRevision: true,
+                    updatedAt: true,
+                },
+            }),
+        ]);
+
+        const progressRowMap = new Map(
+            lessonProgressRows.map((row) => [row.lessonId, row]),
+        );
 
         // بناء map: lessonId → { bestResult, attemptCount }
         const progressMap = new Map<number, { bestPercent: number; bestGradeLabel: string; attemptCount: number; completedAt: Date }>();
@@ -140,6 +162,20 @@ export class StudentLessonsService {
                 const lesson = lt.lesson;
                 const template = lesson.template;
                 const prog = progressMap.get(lesson.id);
+                const progressRow = progressRowMap.get(lesson.id);
+                const isCompleted = Boolean(prog || progressRow?.status === 'COMPLETED');
+                const seenContentRevision = progressRow?.seenContentRevision ?? null;
+                const seenQuestionsRevision = progressRow?.seenQuestionsRevision ?? null;
+                const hasContentUpdate =
+                    isCompleted &&
+                    seenContentRevision !== null &&
+                    template.contentRevision > seenContentRevision;
+                const hasQuestionsUpdate =
+                    isCompleted &&
+                    seenQuestionsRevision !== null &&
+                    template.questionsRevision > seenQuestionsRevision;
+                const hasUpdate = hasContentUpdate || hasQuestionsUpdate;
+
                 return {
                     uuid: lesson.uuid,
                     title: template.title,
@@ -147,17 +183,24 @@ export class StudentLessonsService {
                     unitOrder: template.unit?.orderIndex ?? 0,
                     orderIndex: template.orderIndex,
                     questionCount: template._count.questions,
+                    contentRevision: template.contentRevision,
+                    questionsRevision: template.questionsRevision,
                     publishedAt: lt.publishedAt, // Per-Target: من target وليس lesson
                     coverMediaAssetUuid: template.coverMediaAsset?.uuid ?? null,
                     hasAudio: template.contentBlocks.some((b) => b.items.length > 0),
-                    // STD-055: حالة التقدم
-                    progress: prog
+                    // STD-055: حالة التقدم + إشارة تحديث الدرس
+                    progress: isCompleted
                         ? {
                               status: 'COMPLETED',
-                              bestPercent: prog.bestPercent,
-                              bestGradeLabel: prog.bestGradeLabel,
-                              attemptCount: prog.attemptCount,
-                              completedAt: prog.completedAt,
+                              bestPercent: prog?.bestPercent ?? null,
+                              bestGradeLabel: prog?.bestGradeLabel ?? null,
+                              attemptCount: prog?.attemptCount ?? 0,
+                              completedAt: prog?.completedAt ?? progressRow?.updatedAt ?? null,
+                              seenContentRevision,
+                              seenQuestionsRevision,
+                              hasContentUpdate,
+                              hasQuestionsUpdate,
+                              hasUpdate,
                           }
                         : {
                               status: 'NOT_STARTED',
@@ -165,6 +208,11 @@ export class StudentLessonsService {
                               bestGradeLabel: null,
                               attemptCount: 0,
                               completedAt: null,
+                              seenContentRevision,
+                              seenQuestionsRevision,
+                              hasContentUpdate: false,
+                              hasQuestionsUpdate: false,
+                              hasUpdate: false,
                           },
                 };
             })
@@ -281,9 +329,123 @@ export class StudentLessonsService {
             subjectName: lesson.subject.displayName,
             unitName: lesson.template.unit?.title ?? '',
             questionCount: lesson.template._count.questions,
+            contentRevision: lesson.template.contentRevision,
+            questionsRevision: lesson.template.questionsRevision,
             publishedAt: studentTarget?.publishedAt ?? null, // Per-Target
             blocks,
         };
+    }
+
+    /**
+     * POST /school/student/lesson/:lessonUuid/acknowledge-update
+     * تسجيل اطلاع الطالب على تحديث المحتوى و/أو الأسئلة لدرس منجز (تصاعدياً فقط)
+     */
+    async acknowledgeLessonUpdate(
+        schoolId: number,
+        userUuid: string,
+        lessonUuid: string,
+        dto: AcknowledgeLessonUpdateDto,
+    ) {
+        const { studentId, sectionId } = await this.getStudentEnrollment(schoolId, userUuid);
+
+        return this.prisma.$transaction(async (tx) => {
+            const lesson = await tx.lesson.findFirst({
+                where: {
+                    uuid: lessonUuid,
+                    schoolId,
+                    isDeleted: false,
+                    isActive: true,
+                    status: { not: 'ARCHIVED' },
+                    targets: {
+                        some: { sectionId, publishedAt: { not: null } },
+                    },
+                },
+                select: {
+                    id: true,
+                    uuid: true,
+                    template: {
+                        select: {
+                            contentRevision: true,
+                            questionsRevision: true,
+                        },
+                    },
+                },
+            });
+
+            if (!lesson) {
+                throw new NotFoundException('LESSON_NOT_FOUND');
+            }
+
+            if (typeof (tx as any).$executeRaw === 'function') {
+                await tx.$executeRaw(
+                    Prisma.sql`SELECT pg_advisory_xact_lock(CAST(${studentId} AS INTEGER), CAST(${lesson.id} AS INTEGER))`,
+                );
+            }
+
+            const existing = await tx.studentLessonProgress.findUnique({
+                where: {
+                    studentId_lessonId: { studentId, lessonId: lesson.id },
+                },
+                select: {
+                    status: true,
+                    isDeleted: true,
+                    seenContentRevision: true,
+                    seenQuestionsRevision: true,
+                },
+            });
+
+            if (!existing || existing.isDeleted || existing.status !== 'COMPLETED') {
+                return {
+                    lessonUuid: lesson.uuid,
+                    acknowledged: false,
+                    seenContentRevision: existing?.seenContentRevision ?? null,
+                    seenQuestionsRevision: existing?.seenQuestionsRevision ?? null,
+                };
+            }
+
+            const serverContentRev = lesson.template.contentRevision;
+            const serverQuestionsRev = lesson.template.questionsRevision;
+
+            const clampedContent =
+                dto?.seenContentRevision !== undefined
+                    ? Math.min(dto.seenContentRevision, serverContentRev)
+                    : null;
+            const clampedQuestions =
+                dto?.seenQuestionsRevision !== undefined
+                    ? Math.min(dto.seenQuestionsRevision, serverQuestionsRev)
+                    : null;
+
+            const nextSeenContent =
+                clampedContent !== null
+                    ? Math.max(existing.seenContentRevision ?? 0, clampedContent)
+                    : existing.seenContentRevision;
+            const nextSeenQuestions =
+                clampedQuestions !== null
+                    ? Math.max(existing.seenQuestionsRevision ?? 0, clampedQuestions)
+                    : existing.seenQuestionsRevision;
+
+            if (
+                nextSeenContent !== existing.seenContentRevision ||
+                nextSeenQuestions !== existing.seenQuestionsRevision
+            ) {
+                await tx.studentLessonProgress.update({
+                    where: {
+                        studentId_lessonId: { studentId, lessonId: lesson.id },
+                    },
+                    data: {
+                        seenContentRevision: nextSeenContent,
+                        seenQuestionsRevision: nextSeenQuestions,
+                    },
+                });
+            }
+
+            return {
+                lessonUuid: lesson.uuid,
+                acknowledged: true,
+                seenContentRevision: nextSeenContent,
+                seenQuestionsRevision: nextSeenQuestions,
+            };
+        });
     }
 
     /**
