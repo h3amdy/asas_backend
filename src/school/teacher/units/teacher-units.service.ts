@@ -104,30 +104,37 @@ export class TeacherUnitsService {
             subjectUuid,
         );
 
-        // تحقق من عدم تكرار orderIndex
-        const existing = await this.prisma.unit.findFirst({
-            where: {
-                subjectId,
-                orderIndex: dto.orderIndex,
-                isDeleted: false,
-            },
-        });
+        const unit = await this.prisma.$transaction(async (tx) => {
+            const maxOrderResult = await tx.unit.aggregate({
+                where: { subjectId, isDeleted: false },
+                _max: { orderIndex: true },
+            });
+            const nextAvailableOrder = (maxOrderResult._max.orderIndex ?? 0) + 1;
 
-        if (existing) {
-            throw new ConflictException(
-                'ترتيب الوحدة مستخدم مسبقًا داخل هذه المادة.',
-            );
-        }
+            let resolvedOrder = nextAvailableOrder;
+            if (dto.orderIndex !== undefined) {
+                const existing = await tx.unit.findFirst({
+                    where: {
+                        subjectId,
+                        orderIndex: dto.orderIndex,
+                        isDeleted: false,
+                    },
+                });
+                if (!existing) {
+                    resolvedOrder = dto.orderIndex;
+                }
+            }
 
-        const unit = await this.prisma.unit.create({
-            data: {
-                subjectId,
-                schoolId,
-                ownerType: 'SCHOOL',
-                title: dto.title,
-                orderIndex: dto.orderIndex,
-                description: dto.description ?? null,
-            },
+            return tx.unit.create({
+                data: {
+                    subjectId,
+                    schoolId,
+                    ownerType: 'SCHOOL',
+                    title: dto.title,
+                    orderIndex: resolvedOrder,
+                    description: dto.description ?? null,
+                },
+            });
         });
 
         return {
@@ -164,35 +171,63 @@ export class TeacherUnitsService {
             throw new NotFoundException('الوحدة غير موجودة');
         }
 
-        // تحقق من عدم تكرار orderIndex إذا تم تغييره
-        if (dto.orderIndex !== undefined && dto.orderIndex !== unit.orderIndex) {
-            const conflict = await this.prisma.unit.findFirst({
-                where: {
-                    subjectId,
-                    orderIndex: dto.orderIndex,
-                    isDeleted: false,
-                    id: { not: unit.id },
+        const updated = await this.prisma.$transaction(async (tx) => {
+            let finalOrderIndex: number | undefined;
+
+            if (dto.orderIndex !== undefined && dto.orderIndex !== unit.orderIndex) {
+                const conflict = await tx.unit.findFirst({
+                    where: {
+                        subjectId,
+                        orderIndex: dto.orderIndex,
+                        isDeleted: false,
+                        id: { not: unit.id },
+                    },
+                });
+
+                if (!conflict) {
+                    finalOrderIndex = dto.orderIndex;
+                } else {
+                    // إعادة ترتيب الوحدات بسلاسة دون 409 عند اختيار رقم مستخدم
+                    const activeUnits = await tx.unit.findMany({
+                        where: { subjectId, isDeleted: false },
+                        orderBy: { orderIndex: 'asc' },
+                    });
+                    const others = activeUnits.filter((u) => u.id !== unit.id);
+                    const targetIndex = Math.max(
+                        0,
+                        Math.min(dto.orderIndex - 1, others.length),
+                    );
+                    const reordered = [...others];
+                    reordered.splice(targetIndex, 0, unit);
+
+                    for (let i = 0; i < reordered.length; i++) {
+                        await tx.unit.update({
+                            where: { id: reordered[i].id },
+                            data: { orderIndex: -(i + 1) },
+                        });
+                    }
+                    for (let i = 0; i < reordered.length; i++) {
+                        await tx.unit.update({
+                            where: { id: reordered[i].id },
+                            data: { orderIndex: i + 1 },
+                        });
+                    }
+                    finalOrderIndex = targetIndex + 1;
+                }
+            }
+
+            return tx.unit.update({
+                where: { id: unit.id },
+                data: {
+                    ...(dto.title !== undefined && { title: dto.title }),
+                    ...(finalOrderIndex !== undefined && {
+                        orderIndex: finalOrderIndex,
+                    }),
+                    ...(dto.description !== undefined && {
+                        description: dto.description,
+                    }),
                 },
             });
-
-            if (conflict) {
-                throw new ConflictException(
-                    'ترتيب الوحدة مستخدم مسبقًا داخل هذه المادة.',
-                );
-            }
-        }
-
-        const updated = await this.prisma.unit.update({
-            where: { id: unit.id },
-            data: {
-                ...(dto.title !== undefined && { title: dto.title }),
-                ...(dto.orderIndex !== undefined && {
-                    orderIndex: dto.orderIndex,
-                }),
-                ...(dto.description !== undefined && {
-                    description: dto.description,
-                }),
-            },
         });
 
         return {

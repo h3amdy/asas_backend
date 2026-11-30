@@ -1,7 +1,6 @@
 // src/school/teacher/lessons/teacher-lessons.service.ts
 import {
     BadRequestException,
-    ConflictException,
     ForbiddenException,
     Injectable,
     NotFoundException,
@@ -391,42 +390,51 @@ export class TeacherLessonsService {
             subjectUuid,
         );
 
-        // تحقق من الوحدة
-        const unit = await this.prisma.unit.findFirst({
-            where: { uuid: unitUuid, subjectId, isDeleted: false },
-        });
-
-        if (!unit) {
-            throw new NotFoundException('الوحدة غير موجودة أو لا تتبع لهذه المادة');
-        }
-
-        // تحقق من فرادة الترتيب
-        const existing = await this.prisma.lessonTemplate.findFirst({
-            where: {
-                unitId: unit.id,
-                orderIndex: dto.orderIndex,
-                isDeleted: false,
-            },
-        });
-
-        if (existing) {
-            throw new ConflictException('هذا الترتيب مستخدم. اختر ترتيباً آخر.');
-        }
-
         await this.assertValidCoverMediaAssetId(schoolId, dto.coverMediaAssetId);
 
-        const lesson = await this.prisma.lessonTemplate.create({
-            data: {
-                ownerType: 'SCHOOL',
-                schoolId,
-                subjectId,
-                unitId: unit.id,
-                title: dto.title,
-                orderIndex: dto.orderIndex,
-                status: 'DRAFT',
-                coverMediaAssetId: dto.coverMediaAssetId ?? null,
-                createdByUserId: userId,
-            },
+        const lesson = await this.prisma.$transaction(async (tx) => {
+            // تحقق من الوحدة
+            const unit = await tx.unit.findFirst({
+                where: { uuid: unitUuid, subjectId, isDeleted: false },
+            });
+
+            if (!unit) {
+                throw new NotFoundException('الوحدة غير موجودة أو لا تتبع لهذه المادة');
+            }
+
+            const maxOrderResult = await tx.lessonTemplate.aggregate({
+                where: { unitId: unit.id, isDeleted: false },
+                _max: { orderIndex: true },
+            });
+            const nextAvailableOrder = (maxOrderResult._max.orderIndex ?? 0) + 1;
+
+            let resolvedOrder = nextAvailableOrder;
+            if (dto.orderIndex !== undefined) {
+                const existing = await tx.lessonTemplate.findFirst({
+                    where: {
+                        unitId: unit.id,
+                        orderIndex: dto.orderIndex,
+                        isDeleted: false,
+                    },
+                });
+                if (!existing) {
+                    resolvedOrder = dto.orderIndex;
+                }
+            }
+
+            return tx.lessonTemplate.create({
+                data: {
+                    ownerType: 'SCHOOL',
+                    schoolId,
+                    subjectId,
+                    unitId: unit.id,
+                    title: dto.title,
+                    orderIndex: resolvedOrder,
+                    status: 'DRAFT',
+                    coverMediaAssetId: dto.coverMediaAssetId ?? null,
+                    createdByUserId: userId,
+                },
+            });
         });
 
         return {
@@ -459,52 +467,105 @@ export class TeacherLessonsService {
             lessonUuid,
         );
 
-        let targetUnitId = lesson.unitId;
-
-        // إذا تم تغيير الوحدة
-        if (dto.unitUuid) {
-            const newUnit = await this.prisma.unit.findFirst({
-                where: {
-                    uuid: dto.unitUuid,
-                    subjectId: lesson.subjectId,
-                    isDeleted: false,
-                },
-            });
-
-            if (!newUnit) {
-                throw new BadRequestException('الوحدة لا تتبع لنفس المادة');
-            }
-
-            targetUnitId = newUnit.id;
-        }
-
-        // تحقق من فرادة الترتيب في الوحدة المستهدفة
-        const targetOrder = dto.orderIndex ?? lesson.orderIndex;
-        if (targetOrder !== lesson.orderIndex || targetUnitId !== lesson.unitId) {
-            const conflict = await this.prisma.lessonTemplate.findFirst({
-                where: {
-                    unitId: targetUnitId,
-                    orderIndex: targetOrder,
-                    isDeleted: false,
-                    id: { not: lesson.id },
-                },
-            });
-
-            if (conflict) {
-                throw new ConflictException('هذا الترتيب مستخدم في الوحدة المستهدفة.');
-            }
-        }
-
         await this.assertValidCoverMediaAssetId(schoolId, dto.coverMediaAssetId);
 
         // DEC-026 Phase 5: Administrative mutation + Sync signal (no revision bump)
         const updated = await this.prisma.$transaction(async (tx) => {
+            let targetUnitId = lesson.unitId;
+
+            if (dto.unitUuid) {
+                const newUnit = await tx.unit.findFirst({
+                    where: {
+                        uuid: dto.unitUuid,
+                        subjectId: lesson.subjectId,
+                        isDeleted: false,
+                    },
+                });
+
+                if (!newUnit) {
+                    throw new BadRequestException('الوحدة لا تتبع لنفس المادة');
+                }
+
+                targetUnitId = newUnit.id;
+            }
+
+            const unitChanged = targetUnitId !== lesson.unitId;
+            let resolvedOrder = lesson.orderIndex;
+
+            if (unitChanged) {
+                const maxOrderResult = await tx.lessonTemplate.aggregate({
+                    where: {
+                        unitId: targetUnitId,
+                        isDeleted: false,
+                        id: { not: lesson.id },
+                    },
+                    _max: { orderIndex: true },
+                });
+                const nextAvailableOrder = (maxOrderResult._max.orderIndex ?? 0) + 1;
+
+                if (dto.orderIndex === undefined) {
+                    resolvedOrder = nextAvailableOrder;
+                } else {
+                    const conflict = await tx.lessonTemplate.findFirst({
+                        where: {
+                            unitId: targetUnitId,
+                            orderIndex: dto.orderIndex,
+                            isDeleted: false,
+                            id: { not: lesson.id },
+                        },
+                    });
+                    resolvedOrder = conflict ? nextAvailableOrder : dto.orderIndex;
+                }
+            } else if (dto.orderIndex !== undefined && dto.orderIndex !== lesson.orderIndex) {
+                const conflict = await tx.lessonTemplate.findFirst({
+                    where: {
+                        unitId: targetUnitId,
+                        orderIndex: dto.orderIndex,
+                        isDeleted: false,
+                        id: { not: lesson.id },
+                    },
+                });
+
+                if (!conflict) {
+                    resolvedOrder = dto.orderIndex;
+                } else {
+                    // إعادة ترتيب دروس نفس الوحدة دون تعارض 409 عبر أرقام سالبة مؤقتة
+                    const activeLessons = await tx.lessonTemplate.findMany({
+                        where: { unitId: targetUnitId, isDeleted: false },
+                        orderBy: { orderIndex: 'asc' },
+                    });
+                    const others = activeLessons.filter((l) => l.id !== lesson.id);
+                    const targetIndex = Math.max(
+                        0,
+                        Math.min(dto.orderIndex - 1, others.length),
+                    );
+                    const reordered = [...others];
+                    reordered.splice(targetIndex, 0, lesson);
+
+                    for (let i = 0; i < reordered.length; i++) {
+                        await tx.lessonTemplate.update({
+                            where: { id: reordered[i].id },
+                            data: { orderIndex: -(i + 1) },
+                        });
+                    }
+                    for (let i = 0; i < reordered.length; i++) {
+                        await tx.lessonTemplate.update({
+                            where: { id: reordered[i].id },
+                            data: { orderIndex: i + 1 },
+                        });
+                    }
+                    resolvedOrder = targetIndex + 1;
+                }
+            }
+
             const result = await tx.lessonTemplate.update({
                 where: { id: lesson.id },
                 data: {
                     ...(dto.title !== undefined && { title: dto.title }),
-                    ...(targetUnitId !== lesson.unitId && { unitId: targetUnitId }),
-                    ...(dto.orderIndex !== undefined && { orderIndex: dto.orderIndex }),
+                    ...(unitChanged && { unitId: targetUnitId }),
+                    ...(resolvedOrder !== lesson.orderIndex && {
+                        orderIndex: resolvedOrder,
+                    }),
                     ...(dto.coverMediaAssetId !== undefined && {
                         coverMediaAssetId: dto.coverMediaAssetId,
                     }),

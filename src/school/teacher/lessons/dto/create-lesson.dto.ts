@@ -9,9 +9,10 @@ export class CreateLessonDto {
     @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
     title!: string;
 
+    @IsOptional()
     @IsInt()
     @Min(1)
-    orderIndex!: number;
+    orderIndex?: number;
 
     @IsOptional()
     @IsInt()
