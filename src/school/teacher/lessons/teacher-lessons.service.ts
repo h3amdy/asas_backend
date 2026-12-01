@@ -352,6 +352,7 @@ export class TeacherLessonsService {
                                     select: {
                                         uuid: true,
                                         status: true,
+                                        templateVersion: true,
                                         isDeleted: true,
                                     },
                                 },
@@ -414,9 +415,15 @@ export class TeacherLessonsService {
                                     lt.contentModifiedLocally,
                                 questionsModifiedLocally:
                                     lt.questionsModifiedLocally,
-                                canApply: ['READY', 'PUBLISHED'].includes(
-                                    activeDist.sourceLessonTemplate.status,
-                                ),
+                                metadataModifiedLocally:
+                                    lt.metadataModifiedLocally,
+                                canApply:
+                                    ['READY', 'PUBLISHED'].includes(
+                                        activeDist.sourceLessonTemplate.status,
+                                    ) &&
+                                    activeDist.sourceLessonTemplate
+                                        .templateVersion <=
+                                        activeDist.distributedVersion,
                             };
                         }
                     }
@@ -622,6 +629,11 @@ export class TeacherLessonsService {
                 }
             }
 
+            const metadataChanged =
+                (dto.title !== undefined && dto.title !== lesson.title) ||
+                (dto.coverMediaAssetId !== undefined &&
+                    dto.coverMediaAssetId !== lesson.coverMediaAssetId);
+
             const result = await tx.lessonTemplate.update({
                 where: { id: lesson.id },
                 data: {
@@ -633,6 +645,7 @@ export class TeacherLessonsService {
                     ...(dto.coverMediaAssetId !== undefined && {
                         coverMediaAssetId: dto.coverMediaAssetId,
                     }),
+                    ...(metadataChanged && { metadataModifiedLocally: true }),
                 },
             });
 

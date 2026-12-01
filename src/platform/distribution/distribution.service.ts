@@ -525,8 +525,37 @@ export class DistributionService {
     async getPendingUpdates(platformUserUuid: string) {
         await this.assertPlatformAdmin(platformUserUuid);
 
+        // فلترة على مستوى SQL لتجنب تحميل كل التوزيعات المحدّثة إلى الذاكرة (فجوة #8)
+        let pendingDistIds: number[] | null = null;
+        if (typeof (this.prisma as any).$queryRaw === 'function') {
+            const rows = await this.prisma.$queryRaw<Array<{ id: number }>>`
+                SELECT cd.id
+                FROM content_distributions cd
+                INNER JOIN lesson_templates lt ON lt.id = cd.source_lesson_template_id
+                INNER JOIN "School" s ON s.id = cd.school_id
+                WHERE cd.is_deleted = false
+                  AND cd.status = 'ACTIVE'
+                  AND s."isActive" = true
+                  AND s."isDeleted" = false
+                  AND lt.owner_type = 'PLATFORM'
+                  AND lt.is_deleted = false
+                  AND lt.template_version > cd.distributed_version
+            `;
+            pendingDistIds = rows.map((r) => Number(r.id));
+            if (pendingDistIds.length === 0) {
+                return {
+                    totalPendingLessons: 0,
+                    readyPendingLessons: 0,
+                    lessons: [],
+                };
+            }
+        }
+
         const distributions = await this.prisma.contentDistribution.findMany({
             where: {
+                ...(pendingDistIds !== null
+                    ? { id: { in: pendingDistIds } }
+                    : {}),
                 isDeleted: false,
                 status: 'ACTIVE',
                 school: { isActive: true, isDeleted: false },
@@ -564,6 +593,7 @@ export class DistributionService {
                         isDeleted: true,
                         contentModifiedLocally: true,
                         questionsModifiedLocally: true,
+                        metadataModifiedLocally: true,
                     },
                 },
             },
@@ -653,7 +683,8 @@ export class DistributionService {
                 agg.unforkedCount += 1;
             } else if (
                 fork.contentModifiedLocally ||
-                fork.questionsModifiedLocally
+                fork.questionsModifiedLocally ||
+                fork.metadataModifiedLocally
             ) {
                 agg.customizedForksCount += 1;
             } else {
@@ -729,6 +760,7 @@ export class DistributionService {
                         isDeleted: true,
                         contentModifiedLocally: true,
                         questionsModifiedLocally: true,
+                        metadataModifiedLocally: true,
                     },
                 },
             },
@@ -828,7 +860,8 @@ export class DistributionService {
                 sStat.unforkedCount += 1;
             } else if (
                 fork.contentModifiedLocally ||
-                fork.questionsModifiedLocally
+                fork.questionsModifiedLocally ||
+                fork.metadataModifiedLocally
             ) {
                 customizedForksCount += 1;
                 lStat.customizedForksCount += 1;
@@ -986,43 +1019,96 @@ export class DistributionService {
             }
 
             try {
-                const outcome = await this.prisma.$transaction(async (tx) => {
-                    // Advisory lock per (schoolId, sourceLessonTemplateId) to prevent race with teacher edits/fork
-                    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${candidate.schoolId}::int, ${source.id}::int)`;
+                const outcome = await this.prisma.$transaction(
+                    async (tx) => {
+                        // Advisory lock per (schoolId, sourceLessonTemplateId) to prevent race with teacher edits/fork
+                        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${candidate.schoolId}::int, ${source.id}::int)`;
 
-                    const dist = await tx.contentDistribution.findUnique({
-                        where: { id: candidate.id },
-                        include: {
-                            schoolLessonTemplate: {
-                                select: {
-                                    id: true,
-                                    isDeleted: true,
-                                    coverMediaAssetId: true,
-                                    sourceVersion: true,
-                                    sourceContentRevision: true,
-                                    sourceQuestionsRevision: true,
-                                    sourceMetadataRevision: true,
-                                    contentModifiedLocally: true,
-                                    questionsModifiedLocally: true,
+                        const dist = await tx.contentDistribution.findUnique({
+                            where: { id: candidate.id },
+                            include: {
+                                schoolLessonTemplate: {
+                                    select: {
+                                        id: true,
+                                        isDeleted: true,
+                                        coverMediaAssetId: true,
+                                        sourceVersion: true,
+                                        sourceContentRevision: true,
+                                        sourceQuestionsRevision: true,
+                                        sourceMetadataRevision: true,
+                                        contentModifiedLocally: true,
+                                        questionsModifiedLocally: true,
+                                        metadataModifiedLocally: true,
+                                    },
                                 },
                             },
-                        },
-                    });
+                        });
 
-                    if (
-                        !dist ||
-                        dist.isDeleted ||
-                        dist.status !== 'ACTIVE' ||
-                        dist.distributedVersion >= source.templateVersion
-                    ) {
-                        return 'skipped' as const;
-                    }
+                        if (
+                            !dist ||
+                            dist.isDeleted ||
+                            dist.status !== 'ACTIVE' ||
+                            dist.distributedVersion >= source.templateVersion
+                        ) {
+                            return 'skipped' as const;
+                        }
 
-                    const fork = dist.schoolLessonTemplate;
-                    const hasActiveFork = fork && !fork.isDeleted;
+                        const fork = dist.schoolLessonTemplate;
+                        const hasActiveFork = fork && !fork.isDeleted;
 
-                    if (!hasActiveFork) {
-                        // Unforked: update distributed markers; school will get latest READY on first fork
+                        if (!hasActiveFork) {
+                            // Unforked: update distributed markers; school will get latest READY on first fork
+                            await tx.contentDistribution.update({
+                                where: { id: dist.id },
+                                data: {
+                                    distributedVersion: source.templateVersion,
+                                    distributedContentRevision:
+                                        source.contentRevision,
+                                    distributedQuestionsRevision:
+                                        source.questionsRevision,
+                                    distributedMetadataRevision:
+                                        source.metadataRevision,
+                                    lastUpdateSentAt: now,
+                                    lastUpdateNote: trimmedNote,
+                                    dismissedVersion: null,
+                                },
+                            });
+                            return 'unforked_updated' as const;
+                        }
+
+                        const isCleanFork =
+                            !fork.contentModifiedLocally &&
+                            !fork.questionsModifiedLocally &&
+                            !fork.metadataModifiedLocally;
+
+                        if (isCleanFork) {
+                            // Smart Hybrid (Decision 1-أ): Clean Fork -> auto-update immediately
+                            await applyPlatformUpdateToSchoolTemplateTx(tx, {
+                                sourceTemplate: source,
+                                schoolTemplate: fork,
+                                scope: 'ALL',
+                                mediaLifecycle: this.mediaLifecycle,
+                            });
+
+                            await tx.contentDistribution.update({
+                                where: { id: dist.id },
+                                data: {
+                                    distributedVersion: source.templateVersion,
+                                    distributedContentRevision:
+                                        source.contentRevision,
+                                    distributedQuestionsRevision:
+                                        source.questionsRevision,
+                                    distributedMetadataRevision:
+                                        source.metadataRevision,
+                                    lastUpdateSentAt: now,
+                                    lastUpdateNote: trimmedNote,
+                                    dismissedVersion: null,
+                                },
+                            });
+                            return 'updated_auto' as const;
+                        }
+
+                        // Customized Fork -> never overwrite teacher edits; notify teacher
                         await tx.contentDistribution.update({
                             where: { id: dist.id },
                             data: {
@@ -1038,57 +1124,10 @@ export class DistributionService {
                                 dismissedVersion: null,
                             },
                         });
-                        return 'unforked_updated' as const;
-                    }
-
-                    const isCleanFork =
-                        !fork.contentModifiedLocally &&
-                        !fork.questionsModifiedLocally;
-
-                    if (isCleanFork) {
-                        // Smart Hybrid (Decision 1-أ): Clean Fork -> auto-update immediately
-                        await applyPlatformUpdateToSchoolTemplateTx(tx, {
-                            sourceTemplate: source,
-                            schoolTemplate: fork,
-                            scope: 'ALL',
-                            mediaLifecycle: this.mediaLifecycle,
-                        });
-
-                        await tx.contentDistribution.update({
-                            where: { id: dist.id },
-                            data: {
-                                distributedVersion: source.templateVersion,
-                                distributedContentRevision:
-                                    source.contentRevision,
-                                distributedQuestionsRevision:
-                                    source.questionsRevision,
-                                distributedMetadataRevision:
-                                    source.metadataRevision,
-                                lastUpdateSentAt: now,
-                                lastUpdateNote: trimmedNote,
-                                dismissedVersion: null,
-                            },
-                        });
-                        return 'updated_auto' as const;
-                    }
-
-                    // Customized Fork -> never overwrite teacher edits; notify teacher
-                    await tx.contentDistribution.update({
-                        where: { id: dist.id },
-                        data: {
-                            distributedVersion: source.templateVersion,
-                            distributedContentRevision: source.contentRevision,
-                            distributedQuestionsRevision:
-                                source.questionsRevision,
-                            distributedMetadataRevision:
-                                source.metadataRevision,
-                            lastUpdateSentAt: now,
-                            lastUpdateNote: trimmedNote,
-                            dismissedVersion: null,
-                        },
-                    });
-                    return 'notified_pending' as const;
-                });
+                        return 'notified_pending' as const;
+                    },
+                    { timeout: 15000 },
+                );
 
                 if (outcome === 'updated_auto') {
                     updatedAuto += 1;

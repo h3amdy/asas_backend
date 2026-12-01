@@ -8,7 +8,8 @@ ALTER TABLE "lesson_templates"
   ADD COLUMN IF NOT EXISTS "source_questions_revision" INTEGER,
   ADD COLUMN IF NOT EXISTS "source_metadata_revision" INTEGER,
   ADD COLUMN IF NOT EXISTS "content_modified_locally" BOOLEAN NOT NULL DEFAULT false,
-  ADD COLUMN IF NOT EXISTS "questions_modified_locally" BOOLEAN NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS "questions_modified_locally" BOOLEAN NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS "metadata_modified_locally" BOOLEAN NOT NULL DEFAULT false;
 
 -- 2) ContentDistribution: distributed version/revisions + update metadata + teacher dismiss marker
 ALTER TABLE "content_distributions"
@@ -36,14 +37,16 @@ SET
 FROM "lesson_templates" src
 WHERE cd."source_lesson_template_id" = src."id";
 
--- 5) Backfill forked school LessonTemplate rows with source revisions + local modification flags
+-- 5) Backfill forked school LessonTemplate rows with clean baseline source version/revisions + local modification flags
 UPDATE "lesson_templates" lt
 SET
+  "source_version" = src."template_version",
   "source_content_revision" = src."content_revision",
   "source_questions_revision" = src."questions_revision",
   "source_metadata_revision" = src."metadata_revision",
   "content_modified_locally" = (lt."content_revision" > 1),
-  "questions_modified_locally" = (lt."questions_revision" > 1)
+  "questions_modified_locally" = (lt."questions_revision" > 1),
+  "metadata_modified_locally" = (lt."title" IS DISTINCT FROM src."title" OR lt."cover_media_asset_id" IS DISTINCT FROM src."cover_media_asset_id")
 FROM "lesson_templates" src
 WHERE lt."source_template_id" = src."id"
   AND lt."source_template_id" IS NOT NULL;

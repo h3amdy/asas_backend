@@ -42,6 +42,7 @@ export interface SchoolTemplateRevisionSnapshot {
     sourceMetadataRevision: number | null;
     contentModifiedLocally: boolean;
     questionsModifiedLocally: boolean;
+    metadataModifiedLocally?: boolean;
 }
 
 export interface DistributionRevisionSnapshot {
@@ -106,18 +107,24 @@ export function computeSchoolForkPendingUpdate(
         | 'sourceMetadataRevision'
     >,
 ): { hasUpdate: boolean; parts: PlatformUpdateParts } {
-    const schoolVersion = schoolTemplate.sourceVersion ?? 0;
-    const isNewerPushed = dist.distributedVersion > schoolVersion;
     const isDismissed =
         dist.dismissedVersion != null &&
         dist.dismissedVersion >= dist.distributedVersion;
 
-    if (!isNewerPushed || isDismissed) {
+    if (isDismissed) {
         return {
             hasUpdate: false,
             parts: { content: false, questions: false, metadata: false },
         };
     }
+
+    const schoolVersion = schoolTemplate.sourceVersion ?? 0;
+    const isNewerPushed = dist.distributedVersion > schoolVersion;
+
+    const hasGranularTracking =
+        schoolTemplate.sourceContentRevision != null ||
+        schoolTemplate.sourceQuestionsRevision != null ||
+        schoolTemplate.sourceMetadataRevision != null;
 
     let content =
         dist.distributedContentRevision >
@@ -128,6 +135,33 @@ export function computeSchoolForkPendingUpdate(
     const metadata =
         dist.distributedMetadataRevision >
         (schoolTemplate.sourceMetadataRevision ?? 0);
+
+    const hasGranularPending = content || questions || metadata;
+
+    // If granular revisions exist, any remaining unapplied part keeps the update available
+    // (fixes partial apply hiding unapplied parts). Otherwise fall back to distributedVersion > sourceVersion.
+    if (hasGranularTracking) {
+        if (!hasGranularPending && !isNewerPushed) {
+            return {
+                hasUpdate: false,
+                parts: { content: false, questions: false, metadata: false },
+            };
+        }
+        if (!hasGranularPending && isNewerPushed) {
+            content = true;
+        }
+        return {
+            hasUpdate: true,
+            parts: { content, questions, metadata },
+        };
+    }
+
+    if (!isNewerPushed) {
+        return {
+            hasUpdate: false,
+            parts: { content: false, questions: false, metadata: false },
+        };
+    }
 
     if (!content && !questions && !metadata) {
         content = true;
@@ -573,15 +607,34 @@ export async function applyPlatformUpdateToSchoolTemplateTx(
     }
 
     // 4. Update LessonTemplate metadata & source revision tracking
-    const templateUpdateData: Record<string, any> = {
-        sourceVersion: sourceTemplate.templateVersion,
-    };
+    const nextSourceContentRevision = shouldApplyContent
+        ? sourceTemplate.contentRevision
+        : (schoolTemplate.sourceContentRevision ?? 0);
+    const nextSourceQuestionsRevision = shouldApplyQuestions
+        ? sourceTemplate.questionsRevision
+        : (schoolTemplate.sourceQuestionsRevision ?? 0);
+    const nextSourceMetadataRevision =
+        shouldApplyMetadata || scope === 'ALL'
+            ? sourceTemplate.metadataRevision
+            : (schoolTemplate.sourceMetadataRevision ?? 0);
+
+    const allPartsCaughtUp =
+        nextSourceContentRevision >= sourceTemplate.contentRevision &&
+        nextSourceQuestionsRevision >= sourceTemplate.questionsRevision &&
+        nextSourceMetadataRevision >= sourceTemplate.metadataRevision;
+
+    const templateUpdateData: Record<string, any> = {};
+
+    if (scope === 'ALL' || allPartsCaughtUp) {
+        templateUpdateData.sourceVersion = sourceTemplate.templateVersion;
+    }
 
     if (shouldApplyMetadata) {
         templateUpdateData.title = sourceTemplate.title;
         templateUpdateData.coverMediaAssetId = sourceTemplate.coverMediaAssetId;
         templateUpdateData.sourceMetadataRevision =
             sourceTemplate.metadataRevision;
+        templateUpdateData.metadataModifiedLocally = false;
     } else if (scope === 'ALL') {
         templateUpdateData.sourceMetadataRevision =
             sourceTemplate.metadataRevision;
@@ -599,10 +652,12 @@ export async function applyPlatformUpdateToSchoolTemplateTx(
         templateUpdateData.questionsModifiedLocally = false;
     }
 
-    await tx.lessonTemplate.update({
-        where: { id: schoolTemplate.id },
-        data: templateUpdateData,
-    });
+    if (Object.keys(templateUpdateData).length > 0) {
+        await tx.lessonTemplate.update({
+            where: { id: schoolTemplate.id },
+            data: templateUpdateData,
+        });
+    }
 
     // 5. Reconcile removed school media assets (only unlinked ones will be queued/cleaned)
     if (removedAssetIds.length > 0) {

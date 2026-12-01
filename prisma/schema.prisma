@@ -789,6 +789,7 @@ model LessonTemplate {
   sourceMetadataRevision   Int?                  @map("source_metadata_revision")
   contentModifiedLocally   Boolean               @default(false) @map("content_modified_locally")
   questionsModifiedLocally Boolean               @default(false) @map("questions_modified_locally")
+  metadataModifiedLocally  Boolean               @default(false) @map("metadata_modified_locally")
   distributionsAsTarget   ContentDistribution[] @relation("DistributionTarget")
   distributionsAsSource   ContentDistribution[] @relation("DistributionSource")
   contentBlocks           LessonContentBlock[]

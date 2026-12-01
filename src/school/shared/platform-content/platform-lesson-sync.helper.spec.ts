@@ -158,6 +158,30 @@ describe('platform-lesson-sync.helper', () => {
                 metadata: false,
             });
         });
+
+        it('Fix #1: keeps remaining unapplied part pending even after partial apply when sourceVersion is caught up', () => {
+            const res = computeSchoolForkPendingUpdate(
+                {
+                    distributedVersion: 3,
+                    distributedContentRevision: 2,
+                    distributedQuestionsRevision: 2,
+                    distributedMetadataRevision: 1,
+                    dismissedVersion: null,
+                },
+                {
+                    sourceVersion: 3,
+                    sourceContentRevision: 1, // NOT applied yet
+                    sourceQuestionsRevision: 2, // Applied via scope='QUESTIONS'
+                    sourceMetadataRevision: 1,
+                },
+            );
+            expect(res.hasUpdate).toBe(true);
+            expect(res.parts).toEqual({
+                content: true,
+                questions: false,
+                metadata: false,
+            });
+        });
     });
 
     describe('applyPlatformUpdateToSchoolTemplateTx', () => {
@@ -290,11 +314,12 @@ describe('platform-lesson-sync.helper', () => {
             expect(tx.question.updateMany).toHaveBeenCalledTimes(1);
             expect(tx.question.create).toHaveBeenCalledTimes(1);
             expect(tx.questionOption.create).toHaveBeenCalledTimes(1);
-            // Template tracking updated: questionsModifiedLocally reset, contentModifiedLocally untouched
+            // Template tracking updated: questionsModifiedLocally reset, contentModifiedLocally untouched, sourceVersion NOT prematurely bumped
             const trackingUpdate = tx.lessonTemplate.update.mock.calls[0][0].data;
             expect(trackingUpdate.sourceQuestionsRevision).toBe(2);
             expect(trackingUpdate.questionsModifiedLocally).toBe(false);
             expect(trackingUpdate.contentModifiedLocally).toBeUndefined();
+            expect(trackingUpdate.sourceVersion).toBeUndefined();
             // Questions revision bumped (second update call) without marking locally modified
             const bumpCall = tx.lessonTemplate.update.mock.calls[1][0].data;
             expect(bumpCall.questionsRevision).toEqual({ increment: 1 });

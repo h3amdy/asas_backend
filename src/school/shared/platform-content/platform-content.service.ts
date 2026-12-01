@@ -216,6 +216,7 @@ export class PlatformContentService {
                         sourceMetadataRevision: true,
                         contentModifiedLocally: true,
                         questionsModifiedLocally: true,
+                        metadataModifiedLocally: true,
                     },
                 },
             },
@@ -292,6 +293,8 @@ export class PlatformContentService {
             }
 
             const isPlatformReady = ['READY', 'PUBLISHED'].includes(src.status);
+            const hasNoUnpushedPlatformEdits =
+                src.templateVersion <= dist.distributedVersion;
 
             group.units.get(unitKey)!.lessons.push({
                 distributionUuid: dist.uuid,
@@ -312,8 +315,12 @@ export class PlatformContentService {
                 metadataUpdated: updateParts.metadata,
                 contentModifiedLocally: isForked ? forkedTemplate!.contentModifiedLocally : false,
                 questionsModifiedLocally: isForked ? forkedTemplate!.questionsModifiedLocally : false,
+                metadataModifiedLocally: isForked ? forkedTemplate!.metadataModifiedLocally : false,
                 canFork: !isForked && isPlatformReady,
-                canApplyUpdate: state === 'updated' && isPlatformReady,
+                canApplyUpdate:
+                    state === 'updated' &&
+                    isPlatformReady &&
+                    hasNoUnpushedPlatformEdits,
             });
         }
 
@@ -629,83 +636,111 @@ export class PlatformContentService {
             targetUnitId = unit.id;
         }
 
-        // 5. Deep copy in transaction
-        return await this.prisma.$transaction(async (tx) => {
-            // ترتيب آمن
-            const maxOrder = await tx.lessonTemplate.aggregate({
-                where: {
-                    unitId: targetUnitId,
-                    isDeleted: false,
-                },
-                _max: { orderIndex: true },
-            });
-            const newOrderIndex = (maxOrder._max.orderIndex ?? 0) + 1;
+        // 5. Deep copy in transaction (with advisory lock to prevent double-fork / race with pushUpdate)
+        return await this.prisma.$transaction(
+            async (tx) => {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(${schoolId}::int, ${source.id}::int)`;
 
-            // 5a. نسخ LessonTemplate
-            const newTemplate = await tx.lessonTemplate.create({
-                data: {
-                    ownerType: 'SCHOOL',
-                    schoolId,
-                    subjectId: targetSubject.id,
-                    unitId: targetUnitId,
-                    title: source.title,
-                    orderIndex: newOrderIndex,
-                    status: 'DRAFT',
-                    coverMediaAssetId: source.coverMediaAssetId,
-                    templateVersion: 1,
-                    sourceTemplateId: source.id,
-                    sourceVersion: source.templateVersion,
-                    sourceContentRevision: source.contentRevision,
-                    sourceQuestionsRevision: source.questionsRevision,
-                    sourceMetadataRevision: source.metadataRevision,
-                    contentModifiedLocally: false,
-                    questionsModifiedLocally: false,
-                    createdByUserId: userId,
-                },
-            });
+                const lockedDist = await tx.contentDistribution.findUnique({
+                    where: { id: distribution.id },
+                    include: {
+                        schoolLessonTemplate: {
+                            select: { id: true, isDeleted: true },
+                        },
+                    },
+                });
+                if (
+                    !lockedDist ||
+                    lockedDist.isDeleted ||
+                    lockedDist.status !== 'ACTIVE'
+                ) {
+                    throw new NotFoundException('هذا الدرس غير متاح لمدرستك');
+                }
+                if (
+                    lockedDist.schoolLessonTemplate &&
+                    !lockedDist.schoolLessonTemplate.isDeleted
+                ) {
+                    throw new ConflictException('تم نسخ هذا الدرس مسبقاً');
+                }
 
-            // 5b. نسخ ContentBlocks + Items
-            await this.copyBlocksAndItems(tx, source.id, newTemplate.id);
+                // ترتيب آمن
+                const maxOrder = await tx.lessonTemplate.aggregate({
+                    where: {
+                        unitId: targetUnitId,
+                        isDeleted: false,
+                    },
+                    _max: { orderIndex: true },
+                });
+                const newOrderIndex = (maxOrder._max.orderIndex ?? 0) + 1;
 
-            // 5c. نسخ Questions + all sub-types
-            await this.copyQuestions(tx, source.id, newTemplate.id);
+                // 5a. نسخ LessonTemplate
+                const newTemplate = await tx.lessonTemplate.create({
+                    data: {
+                        ownerType: 'SCHOOL',
+                        schoolId,
+                        subjectId: targetSubject.id,
+                        unitId: targetUnitId,
+                        title: source.title,
+                        orderIndex: newOrderIndex,
+                        status: 'DRAFT',
+                        coverMediaAssetId: source.coverMediaAssetId,
+                        templateVersion: 1,
+                        sourceTemplateId: source.id,
+                        sourceVersion: source.templateVersion,
+                        sourceContentRevision: source.contentRevision,
+                        sourceQuestionsRevision: source.questionsRevision,
+                        sourceMetadataRevision: source.metadataRevision,
+                        contentModifiedLocally: false,
+                        questionsModifiedLocally: false,
+                        metadataModifiedLocally: false,
+                        createdByUserId: userId,
+                    },
+                });
 
-            // 5d. تحديث ContentDistribution ومزامنة رقم الإصدار الموزّع مع أحدث نسخة جاهزة
-            await tx.contentDistribution.update({
-                where: { id: distribution.id },
-                data: {
-                    schoolLessonTemplateId: newTemplate.id,
-                    distributedVersion: Math.max(
-                        distribution.distributedVersion,
-                        source.templateVersion,
-                    ),
-                    distributedContentRevision: Math.max(
-                        distribution.distributedContentRevision,
-                        source.contentRevision,
-                    ),
-                    distributedQuestionsRevision: Math.max(
-                        distribution.distributedQuestionsRevision,
-                        source.questionsRevision,
-                    ),
-                    distributedMetadataRevision: Math.max(
-                        distribution.distributedMetadataRevision,
-                        source.metadataRevision,
-                    ),
-                    dismissedVersion: null,
-                },
-            });
+                // 5b. نسخ ContentBlocks + Items
+                await this.copyBlocksAndItems(tx, source.id, newTemplate.id);
 
-            return {
-                schoolLesson: {
-                    uuid: newTemplate.uuid,
-                    title: newTemplate.title,
-                    status: newTemplate.status,
-                    sourceTemplateId: source.id,
-                    sourceVersion: source.templateVersion,
-                },
-                message: 'تم إضافة الدرس إلى دروسك — يمكنك تعديله ونشره الآن',
-            };
-        });
+                // 5c. نسخ Questions + all sub-types
+                await this.copyQuestions(tx, source.id, newTemplate.id);
+
+                // 5d. تحديث ContentDistribution ومزامنة رقم الإصدار الموزّع مع أحدث نسخة جاهزة
+                await tx.contentDistribution.update({
+                    where: { id: lockedDist.id },
+                    data: {
+                        schoolLessonTemplateId: newTemplate.id,
+                        distributedVersion: Math.max(
+                            lockedDist.distributedVersion,
+                            source.templateVersion,
+                        ),
+                        distributedContentRevision: Math.max(
+                            lockedDist.distributedContentRevision,
+                            source.contentRevision,
+                        ),
+                        distributedQuestionsRevision: Math.max(
+                            lockedDist.distributedQuestionsRevision,
+                            source.questionsRevision,
+                        ),
+                        distributedMetadataRevision: Math.max(
+                            lockedDist.distributedMetadataRevision,
+                            source.metadataRevision,
+                        ),
+                        dismissedVersion: null,
+                    },
+                });
+
+                return {
+                    schoolLesson: {
+                        uuid: newTemplate.uuid,
+                        title: newTemplate.title,
+                        status: newTemplate.status,
+                        sourceTemplateId: source.id,
+                        sourceVersion: source.templateVersion,
+                    },
+                    message: 'تم إضافة الدرس إلى دروسك — يمكنك تعديله ونشره الآن',
+                };
+            },
+            { timeout: 15000 },
+        );
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -809,80 +844,108 @@ export class PlatformContentService {
             targetUnitId = unit.id;
         }
 
-        // Transaction: Fork LessonTemplate فقط — بحالة READY
-        return await this.prisma.$transaction(async (tx) => {
-            // ترتيب آمن
-            const maxOrder = await tx.lessonTemplate.aggregate({
-                where: { unitId: targetUnitId, isDeleted: false },
-                _max: { orderIndex: true },
-            });
-            const newOrderIndex = (maxOrder._max.orderIndex ?? 0) + 1;
+        // Transaction: Fork LessonTemplate فقط — بحالة READY (مع قفل تزامني)
+        return await this.prisma.$transaction(
+            async (tx) => {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(${schoolId}::int, ${source.id}::int)`;
 
-            // Fork LessonTemplate — READY وليس PUBLISHED
-            // (READY لأن المحتوى منسوخ من المنصة ومكتمل — saveTargeting يشترط READY)
-            const newTemplate = await tx.lessonTemplate.create({
-                data: {
-                    ownerType: 'SCHOOL',
-                    schoolId,
-                    subjectId: targetSubject.id,
-                    unitId: targetUnitId,
-                    title: source.title,
-                    orderIndex: newOrderIndex,
-                    status: 'READY',
-                    coverMediaAssetId: source.coverMediaAssetId,
-                    templateVersion: 1,
-                    sourceTemplateId: source.id,
-                    sourceVersion: source.templateVersion,
-                    sourceContentRevision: source.contentRevision,
-                    sourceQuestionsRevision: source.questionsRevision,
-                    sourceMetadataRevision: source.metadataRevision,
-                    contentModifiedLocally: false,
-                    questionsModifiedLocally: false,
-                    createdByUserId: userId,
-                },
-            });
+                const lockedDist = await tx.contentDistribution.findUnique({
+                    where: { id: distribution.id },
+                    include: {
+                        schoolLessonTemplate: {
+                            select: { id: true, isDeleted: true },
+                        },
+                    },
+                });
+                if (
+                    !lockedDist ||
+                    lockedDist.isDeleted ||
+                    lockedDist.status !== 'ACTIVE'
+                ) {
+                    throw new NotFoundException('هذا الدرس غير متاح لمدرستك');
+                }
+                if (
+                    lockedDist.schoolLessonTemplate &&
+                    !lockedDist.schoolLessonTemplate.isDeleted
+                ) {
+                    throw new ConflictException('تم نسخ هذا الدرس مسبقاً');
+                }
 
-            // Copy content
-            await this.copyBlocksAndItems(tx, source.id, newTemplate.id);
-            await this.copyQuestions(tx, source.id, newTemplate.id);
+                // ترتيب آمن
+                const maxOrder = await tx.lessonTemplate.aggregate({
+                    where: { unitId: targetUnitId, isDeleted: false },
+                    _max: { orderIndex: true },
+                });
+                const newOrderIndex = (maxOrder._max.orderIndex ?? 0) + 1;
 
-            // Update distribution
-            await tx.contentDistribution.update({
-                where: { id: distribution.id },
-                data: {
-                    schoolLessonTemplateId: newTemplate.id,
-                    distributedVersion: Math.max(
-                        distribution.distributedVersion,
-                        source.templateVersion,
-                    ),
-                    distributedContentRevision: Math.max(
-                        distribution.distributedContentRevision,
-                        source.contentRevision,
-                    ),
-                    distributedQuestionsRevision: Math.max(
-                        distribution.distributedQuestionsRevision,
-                        source.questionsRevision,
-                    ),
-                    distributedMetadataRevision: Math.max(
-                        distribution.distributedMetadataRevision,
-                        source.metadataRevision,
-                    ),
-                    dismissedVersion: null,
-                },
-            });
+                // Fork LessonTemplate — READY وليس PUBLISHED
+                // (READY لأن المحتوى منسوخ من المنصة ومكتمل — saveTargeting يشترط READY)
+                const newTemplate = await tx.lessonTemplate.create({
+                    data: {
+                        ownerType: 'SCHOOL',
+                        schoolId,
+                        subjectId: targetSubject.id,
+                        unitId: targetUnitId,
+                        title: source.title,
+                        orderIndex: newOrderIndex,
+                        status: 'READY',
+                        coverMediaAssetId: source.coverMediaAssetId,
+                        templateVersion: 1,
+                        sourceTemplateId: source.id,
+                        sourceVersion: source.templateVersion,
+                        sourceContentRevision: source.contentRevision,
+                        sourceQuestionsRevision: source.questionsRevision,
+                        sourceMetadataRevision: source.metadataRevision,
+                        contentModifiedLocally: false,
+                        questionsModifiedLocally: false,
+                        metadataModifiedLocally: false,
+                        createdByUserId: userId,
+                    },
+                });
 
-            // لا Lesson، لا LessonTarget، لا DeliveryLog
-            // النشر يتم عبر المسار العادي: saveTargeting → publishLesson → DeliveryEngine
+                // Copy content
+                await this.copyBlocksAndItems(tx, source.id, newTemplate.id);
+                await this.copyQuestions(tx, source.id, newTemplate.id);
 
-            return {
-                schoolLesson: {
-                    uuid: newTemplate.uuid,
-                    title: newTemplate.title,
-                    status: 'READY',
-                },
-                message: 'تم نسخ الدرس — حدد الشعب وانشره',
-            };
-        });
+                // Update distribution
+                await tx.contentDistribution.update({
+                    where: { id: lockedDist.id },
+                    data: {
+                        schoolLessonTemplateId: newTemplate.id,
+                        distributedVersion: Math.max(
+                            lockedDist.distributedVersion,
+                            source.templateVersion,
+                        ),
+                        distributedContentRevision: Math.max(
+                            lockedDist.distributedContentRevision,
+                            source.contentRevision,
+                        ),
+                        distributedQuestionsRevision: Math.max(
+                            lockedDist.distributedQuestionsRevision,
+                            source.questionsRevision,
+                        ),
+                        distributedMetadataRevision: Math.max(
+                            lockedDist.distributedMetadataRevision,
+                            source.metadataRevision,
+                        ),
+                        dismissedVersion: null,
+                    },
+                });
+
+                // لا Lesson، لا LessonTarget، لا DeliveryLog
+                // النشر يتم عبر المسار العادي: saveTargeting → publishLesson → DeliveryEngine
+
+                return {
+                    schoolLesson: {
+                        uuid: newTemplate.uuid,
+                        title: newTemplate.title,
+                        status: 'READY',
+                    },
+                    message: 'تم نسخ الدرس — حدد الشعب وانشره',
+                };
+            },
+            { timeout: 15000 },
+        );
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -935,6 +998,7 @@ export class PlatformContentService {
                         sourceMetadataRevision: true,
                         contentModifiedLocally: true,
                         questionsModifiedLocally: true,
+                        metadataModifiedLocally: true,
                     },
                 },
             },
@@ -971,78 +1035,137 @@ export class PlatformContentService {
             );
         }
 
-        return await this.prisma.$transaction(async (tx) => {
-            await tx.$executeRaw`SELECT pg_advisory_xact_lock(${schoolId}::int, ${source.id}::int)`;
+        return await this.prisma.$transaction(
+            async (tx) => {
+                await tx.$executeRaw`SELECT pg_advisory_xact_lock(${schoolId}::int, ${source.id}::int)`;
 
-            const lockedDist = await tx.contentDistribution.findUnique({
-                where: { id: distribution.id },
-                include: {
-                    schoolLessonTemplate: {
-                        select: {
-                            id: true,
-                            uuid: true,
-                            isDeleted: true,
-                            coverMediaAssetId: true,
-                            sourceVersion: true,
-                            sourceContentRevision: true,
-                            sourceQuestionsRevision: true,
-                            sourceMetadataRevision: true,
-                            contentModifiedLocally: true,
-                            questionsModifiedLocally: true,
+                const lockedDist = await tx.contentDistribution.findUnique({
+                    where: { id: distribution.id },
+                    include: {
+                        sourceLessonTemplate: {
+                            select: {
+                                id: true,
+                                uuid: true,
+                                title: true,
+                                status: true,
+                                coverMediaAssetId: true,
+                                templateVersion: true,
+                                contentRevision: true,
+                                questionsRevision: true,
+                                metadataRevision: true,
+                                isDeleted: true,
+                            },
+                        },
+                        schoolLessonTemplate: {
+                            select: {
+                                id: true,
+                                uuid: true,
+                                isDeleted: true,
+                                coverMediaAssetId: true,
+                                sourceVersion: true,
+                                sourceContentRevision: true,
+                                sourceQuestionsRevision: true,
+                                sourceMetadataRevision: true,
+                                contentModifiedLocally: true,
+                                questionsModifiedLocally: true,
+                                metadataModifiedLocally: true,
+                            },
                         },
                     },
-                },
-            });
+                });
 
-            if (
-                !lockedDist ||
-                lockedDist.isDeleted ||
-                !lockedDist.schoolLessonTemplate ||
-                lockedDist.schoolLessonTemplate.isDeleted
-            ) {
-                throw new NotFoundException('نسخة الدرس غير موجودة');
-            }
+                if (
+                    !lockedDist ||
+                    lockedDist.isDeleted ||
+                    lockedDist.status !== 'ACTIVE' ||
+                    !lockedDist.sourceLessonTemplate ||
+                    lockedDist.sourceLessonTemplate.isDeleted ||
+                    !lockedDist.schoolLessonTemplate ||
+                    lockedDist.schoolLessonTemplate.isDeleted
+                ) {
+                    throw new NotFoundException('نسخة الدرس غير موجودة');
+                }
 
-            const result = await applyPlatformUpdateToSchoolTemplateTx(tx, {
-                sourceTemplate: source,
-                schoolTemplate: lockedDist.schoolLessonTemplate,
-                scope,
-                mediaLifecycle: this.mediaLifecycle,
-            });
+                const liveSource = lockedDist.sourceLessonTemplate;
+                const liveFork = lockedDist.schoolLessonTemplate;
 
-            await tx.contentDistribution.update({
-                where: { id: lockedDist.id },
-                data: {
-                    distributedVersion: Math.max(
-                        lockedDist.distributedVersion,
-                        source.templateVersion,
-                    ),
-                    distributedContentRevision: Math.max(
-                        lockedDist.distributedContentRevision,
-                        source.contentRevision,
-                    ),
-                    distributedQuestionsRevision: Math.max(
-                        lockedDist.distributedQuestionsRevision,
-                        source.questionsRevision,
-                    ),
-                    distributedMetadataRevision: Math.max(
-                        lockedDist.distributedMetadataRevision,
-                        source.metadataRevision,
-                    ),
-                    dismissedVersion: null,
-                },
-            });
+                if (!['READY', 'PUBLISHED'].includes(liveSource.status)) {
+                    throw new BadRequestException(
+                        'هذا الدرس قيد التعديل حالياً من قبل المنصة، يرجى المحاولة لاحقاً',
+                    );
+                }
 
-            return {
-                schoolLessonUuid: lockedDist.schoolLessonTemplate.uuid,
-                scope,
-                appliedContent: result.appliedContent,
-                appliedQuestions: result.appliedQuestions,
-                appliedMetadata: result.appliedMetadata,
-                sourceVersion: source.templateVersion,
-                message: 'تم تطبيق تحديث المنصة بنجاح',
-            };
-        });
+                // بوابة منع تسريب التعديلات غير المُرسلة (فجوة #2):
+                // 1) يجب وجود تحديث مُرسل فعلياً وغير متجاهَل
+                const pending = computeSchoolForkPendingUpdate(
+                    lockedDist,
+                    liveFork,
+                );
+                if (!pending.hasUpdate) {
+                    throw new BadRequestException(
+                        'لا يوجد تحديث مُرسل متاح حالياً لهذا الدرس',
+                    );
+                }
+                // 2) منع قراءة تعديلات منصة أحدث لم تُرسل بعد عبر push-update
+                if (liveSource.templateVersion > lockedDist.distributedVersion) {
+                    throw new BadRequestException(
+                        'يوجد تعديلات جديدة قيد المراجعة في المنصة لم تُرسل بعد، يرجى المحاولة لاحقاً',
+                    );
+                }
+
+                const result = await applyPlatformUpdateToSchoolTemplateTx(tx, {
+                    sourceTemplate: liveSource,
+                    schoolTemplate: liveFork,
+                    scope,
+                    mediaLifecycle: this.mediaLifecycle,
+                });
+
+                await tx.contentDistribution.update({
+                    where: { id: lockedDist.id },
+                    data: {
+                        dismissedVersion: null,
+                    },
+                });
+
+                const updatedFork = await tx.lessonTemplate.findUnique({
+                    where: { id: liveFork.id },
+                    select: {
+                        sourceVersion: true,
+                        sourceContentRevision: true,
+                        sourceQuestionsRevision: true,
+                        sourceMetadataRevision: true,
+                    },
+                });
+
+                const remaining = updatedFork
+                    ? computeSchoolForkPendingUpdate(
+                          { ...lockedDist, dismissedVersion: null },
+                          updatedFork,
+                      )
+                    : {
+                          hasUpdate: false,
+                          parts: {
+                              content: false,
+                              questions: false,
+                              metadata: false,
+                          },
+                      };
+
+                return {
+                    schoolLessonUuid: liveFork.uuid,
+                    scope,
+                    appliedContent: result.appliedContent,
+                    appliedQuestions: result.appliedQuestions,
+                    appliedMetadata: result.appliedMetadata,
+                    sourceVersion:
+                        updatedFork?.sourceVersion ?? liveFork.sourceVersion ?? 1,
+                    hasRemainingUpdate: remaining.hasUpdate,
+                    remainingParts: remaining.parts,
+                    message: 'تم تطبيق تحديث المنصة بنجاح',
+                };
+            },
+            { timeout: 15000 },
+        );
     }
 
     // ═══════════════════════════════════════════════════════════

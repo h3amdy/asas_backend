@@ -333,5 +333,156 @@ describe('Platform Lesson Update Distribution (Phase 2)', () => {
                 service.forkLesson(1, 'user-uuid', 'plat-lesson-1'),
             ).rejects.toThrow(BadRequestException);
         });
+
+        it('Fix #2: blocks applyPlatformUpdate when no update was pushed yet (unpushed edits guard)', async () => {
+            const tx: any = {
+                $executeRaw: jest.fn().mockResolvedValue(1),
+                contentDistribution: {
+                    findUnique: jest.fn().mockResolvedValue({
+                        id: 1,
+                        isDeleted: false,
+                        status: 'ACTIVE',
+                        distributedVersion: 1,
+                        distributedContentRevision: 1,
+                        distributedQuestionsRevision: 1,
+                        distributedMetadataRevision: 1,
+                        dismissedVersion: null,
+                        sourceLessonTemplate: {
+                            id: 10,
+                            uuid: 'plat-lesson-1',
+                            title: 'درس 1',
+                            status: 'READY',
+                            coverMediaAssetId: null,
+                            templateVersion: 2, // Unpushed!
+                            contentRevision: 2,
+                            questionsRevision: 1,
+                            metadataRevision: 1,
+                            isDeleted: false,
+                        },
+                        schoolLessonTemplate: {
+                            id: 500,
+                            uuid: 'school-lesson-1',
+                            isDeleted: false,
+                            coverMediaAssetId: null,
+                            sourceVersion: 1,
+                            sourceContentRevision: 1,
+                            sourceQuestionsRevision: 1,
+                            sourceMetadataRevision: 1,
+                            contentModifiedLocally: false,
+                            questionsModifiedLocally: false,
+                            metadataModifiedLocally: false,
+                        },
+                    }),
+                },
+            };
+
+            const prisma: any = {
+                user: {
+                    findFirst: jest.fn().mockResolvedValue({
+                        id: 7,
+                        teacher: { userId: 7 },
+                    }),
+                },
+                subjectSectionTeacher: {
+                    findFirst: jest.fn().mockResolvedValue({ id: 1 }),
+                },
+                contentDistribution: {
+                    findFirst: jest.fn().mockResolvedValue({
+                        id: 1,
+                        sourceLessonTemplate: {
+                            id: 10,
+                            status: 'READY',
+                            subjectDictionaryId: 99,
+                        },
+                        schoolLessonTemplate: { id: 500, isDeleted: false },
+                    }),
+                },
+                $transaction: jest.fn(async (cb: any) => cb(tx)),
+            };
+
+            const service = new PlatformContentService(prisma);
+            await expect(
+                service.applyPlatformUpdate(1, 'user-uuid', 'plat-lesson-1', 'ALL'),
+            ).rejects.toThrow(BadRequestException);
+        });
+
+        it('Fix #5: treats fork with metadataModifiedLocally=true (title/cover customized) as Customized Fork', async () => {
+            const tx: any = {
+                $executeRaw: jest.fn().mockResolvedValue(1),
+                contentDistribution: {
+                    findUnique: jest.fn().mockResolvedValue({
+                        id: 201,
+                        isDeleted: false,
+                        status: 'ACTIVE',
+                        distributedVersion: 1,
+                        schoolLessonTemplate: {
+                            id: 601,
+                            isDeleted: false,
+                            coverMediaAssetId: null,
+                            sourceVersion: 1,
+                            sourceContentRevision: 1,
+                            sourceQuestionsRevision: 1,
+                            sourceMetadataRevision: 1,
+                            contentModifiedLocally: false,
+                            questionsModifiedLocally: false,
+                            metadataModifiedLocally: true, // Teacher renamed title locally!
+                        },
+                    }),
+                    update: jest.fn().mockResolvedValue({}),
+                },
+                lessonTemplate: { update: jest.fn() },
+            };
+
+            const prisma: any = {
+                platformUser: {
+                    findFirst: jest.fn().mockResolvedValue({
+                        id: 1,
+                        uuid: 'admin-uuid',
+                        role: 'PLATFORM_ADMIN',
+                        isActive: true,
+                        isDeleted: false,
+                    }),
+                },
+                lessonTemplate: {
+                    findMany: jest.fn().mockResolvedValue([
+                        {
+                            id: 10,
+                            uuid: 'lesson-1',
+                            title: 'عنوان منصة جديد',
+                            status: 'READY',
+                            coverMediaAssetId: null,
+                            templateVersion: 2,
+                            contentRevision: 1,
+                            questionsRevision: 1,
+                            metadataRevision: 2,
+                        },
+                    ]),
+                },
+                contentDistribution: {
+                    findMany: jest.fn().mockResolvedValue([
+                        {
+                            id: 201,
+                            schoolId: 1,
+                            sourceLessonTemplateId: 10,
+                            distributedVersion: 1,
+                            school: { uuid: 'sch-title-custom', name: 'مدرسة خصصت العنوان' },
+                        },
+                    ]),
+                },
+                distributionBatch: {
+                    create: jest.fn().mockResolvedValue({ uuid: 'batch-meta-uuid' }),
+                },
+                $transaction: jest.fn(async (cb: any) => cb(tx)),
+            };
+
+            const service = new DistributionService(prisma);
+            const res = await service.pushUpdate('admin-uuid', {
+                lessonTemplateUuids: ['lesson-1'],
+            });
+
+            expect(res.updatedAuto).toBe(0);
+            expect(res.notifiedPending).toBe(1);
+            expect(tx.lessonTemplate.update).not.toHaveBeenCalled();
+        });
     });
 });
