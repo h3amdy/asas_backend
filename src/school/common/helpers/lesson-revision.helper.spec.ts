@@ -85,6 +85,16 @@ describe('bumpContentRevision', () => {
         const call = tx.lesson.updateMany.mock.calls[0][0];
         expect(call.where.templateId).toBe(99);
     });
+
+    it('marks contentModifiedLocally only when markLocallyModified is true', async () => {
+        const txDefault = createMockTx();
+        await bumpContentRevision(txDefault as any, 10);
+        expect(txDefault.lessonTemplate.update.mock.calls[0][0].data.contentModifiedLocally).toBeUndefined();
+
+        const txMarked = createMockTx();
+        await bumpContentRevision(txMarked as any, 10, { markLocallyModified: true });
+        expect(txMarked.lessonTemplate.update.mock.calls[0][0].data.contentModifiedLocally).toBe(true);
+    });
 });
 
 // ── bumpQuestionsRevision ───────────────────────────────────────────────
@@ -115,5 +125,15 @@ describe('bumpQuestionsRevision', () => {
         expect(tx.lesson.updateMany).toHaveBeenCalledTimes(1);
         const call = tx.lesson.updateMany.mock.calls[0][0];
         expect(call.where.templateId).toBe(55);
+    });
+
+    it('marks questionsModifiedLocally only when markLocallyModified is true', async () => {
+        const txDefault = createMockTx();
+        await bumpQuestionsRevision(txDefault as any, 20);
+        expect(txDefault.lessonTemplate.update.mock.calls[0][0].data.questionsModifiedLocally).toBeUndefined();
+
+        const txMarked = createMockTx();
+        await bumpQuestionsRevision(txMarked as any, 20, { markLocallyModified: true });
+        expect(txMarked.lessonTemplate.update.mock.calls[0][0].data.questionsModifiedLocally).toBe(true);
     });
 });

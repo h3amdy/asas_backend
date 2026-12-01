@@ -12,6 +12,7 @@ import { MediaAccessPolicyService } from '../../shared/media/media-access-policy
 import { CreateQuestionDto } from './dto/create-question.dto';
 import { UpdateQuestionDto } from './dto/update-question.dto';
 import { ReorderQuestionsDto } from './dto/reorder-questions.dto';
+import { bumpPlatformQuestionsRevision } from '../common/helpers/platform-revision.helper';
 
 /**
  * ❓ Platform Questions Service
@@ -399,6 +400,8 @@ export class PlatformQuestionsService {
             // 2. إنشاء البيانات الفرعية حسب النوع
             await this.createSubItems(tx, question.id, dto);
 
+            await bumpPlatformQuestionsRevision(tx, lesson.id);
+
             // 3. جلب السؤال كاملاً
             return tx.question.findUnique({
                 where: { id: question.id },
@@ -510,6 +513,8 @@ export class PlatformQuestionsService {
                 if (dto.fillAnswers) await this.createFillAnswers(tx, question.id, dto.fillAnswers);
             }
 
+            await bumpPlatformQuestionsRevision(tx, question.templateId);
+
             // 3. جلب السؤال المحدّث
             return tx.question.findUnique({
                 where: { id: question.id },
@@ -559,6 +564,8 @@ export class PlatformQuestionsService {
                 where: { id: question.id },
                 data: { isDeleted: true, deletedAt: now },
             });
+
+            await bumpPlatformQuestionsRevision(tx, question.templateId);
         });
 
         return { message: 'تم حذف السؤال بنجاح' };
@@ -605,6 +612,8 @@ export class PlatformQuestionsService {
                     data: { orderIndex: i + 1 },
                 });
             }
+
+            await bumpPlatformQuestionsRevision(tx, lesson.id);
         });
 
         return { message: 'تم تحديث ترتيب الأسئلة' };

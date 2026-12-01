@@ -10,6 +10,13 @@ import {
 import { PrismaService } from '../../../prisma/prisma.service';
 import { MediaAccessPolicyService } from '../../../shared/media/media-access-policy.service';
 import { MediaLifecycleService } from '../../../shared/media/media-lifecycle.service';
+import {
+    applyPlatformUpdateToSchoolTemplateTx,
+    computeSchoolForkPendingUpdate,
+    copyBlocksAndItemsTx,
+    copyQuestionsTx,
+    PlatformUpdateScope,
+} from './platform-lesson-sync.helper';
 
 /**
  * 📖 خدمة محتوى المنصة — مكتبة المنصة للمعلم
@@ -204,6 +211,11 @@ export class PlatformContentService {
                         uuid: true,
                         isDeleted: true,
                         sourceVersion: true,
+                        sourceContentRevision: true,
+                        sourceQuestionsRevision: true,
+                        sourceMetadataRevision: true,
+                        contentModifiedLocally: true,
+                        questionsModifiedLocally: true,
                     },
                 },
             },
@@ -263,29 +275,45 @@ export class PlatformContentService {
                 });
             }
 
-            // تحديد الحالة
+            // تحديد الحالة (بناءً على distributedVersion المُرسَل رسمياً وليس templateVersion مباشرة)
             const forkedTemplate = dist.schoolLessonTemplate;
-            const isForked = forkedTemplate && !forkedTemplate.isDeleted;
+            const isForked = Boolean(forkedTemplate && !forkedTemplate.isDeleted);
             let state: 'new' | 'updated' | 'forked' = 'new';
+            let updateParts = { content: false, questions: false, metadata: false };
 
-            if (isForked) {
-                if (src.templateVersion > (forkedTemplate.sourceVersion ?? 0)) {
+            if (isForked && forkedTemplate) {
+                const pending = computeSchoolForkPendingUpdate(dist, forkedTemplate);
+                if (pending.hasUpdate) {
                     state = 'updated';
+                    updateParts = pending.parts;
                 } else {
                     state = 'forked';
                 }
             }
 
+            const isPlatformReady = ['READY', 'PUBLISHED'].includes(src.status);
+
             group.units.get(unitKey)!.lessons.push({
                 distributionUuid: dist.uuid,
                 lessonUuid: src.uuid,
                 title: src.title,
+                status: src.status,
                 templateVersion: src.templateVersion,
+                distributedVersion: dist.distributedVersion,
                 blocksCount: src._count.contentBlocks,
                 questionsCount: src._count.questions,
                 state,
-                forkedLessonUuid: isForked ? forkedTemplate.uuid : null,
-                sourceVersionAtFork: isForked ? forkedTemplate.sourceVersion : null,
+                forkedLessonUuid: isForked ? forkedTemplate!.uuid : null,
+                sourceVersionAtFork: isForked ? forkedTemplate!.sourceVersion : null,
+                updateNote: state === 'updated' ? (dist.lastUpdateNote ?? null) : null,
+                lastUpdateSentAt: dist.lastUpdateSentAt ?? null,
+                contentUpdated: updateParts.content,
+                questionsUpdated: updateParts.questions,
+                metadataUpdated: updateParts.metadata,
+                contentModifiedLocally: isForked ? forkedTemplate!.contentModifiedLocally : false,
+                questionsModifiedLocally: isForked ? forkedTemplate!.questionsModifiedLocally : false,
+                canFork: !isForked && isPlatformReady,
+                canApplyUpdate: state === 'updated' && isPlatformReady,
             });
         }
 
@@ -534,6 +562,11 @@ export class PlatformContentService {
         }
 
         const source = distribution.sourceLessonTemplate;
+        if (!['READY', 'PUBLISHED'].includes(source.status)) {
+            throw new BadRequestException(
+                'هذا الدرس قيد التعديل حالياً من قبل المنصة، يرجى المحاولة لاحقاً',
+            );
+        }
         const dictId = source.subjectDictionaryId;
 
         if (!dictId) {
@@ -622,6 +655,11 @@ export class PlatformContentService {
                     templateVersion: 1,
                     sourceTemplateId: source.id,
                     sourceVersion: source.templateVersion,
+                    sourceContentRevision: source.contentRevision,
+                    sourceQuestionsRevision: source.questionsRevision,
+                    sourceMetadataRevision: source.metadataRevision,
+                    contentModifiedLocally: false,
+                    questionsModifiedLocally: false,
                     createdByUserId: userId,
                 },
             });
@@ -632,10 +670,29 @@ export class PlatformContentService {
             // 5c. نسخ Questions + all sub-types
             await this.copyQuestions(tx, source.id, newTemplate.id);
 
-            // 5d. تحديث ContentDistribution
+            // 5d. تحديث ContentDistribution ومزامنة رقم الإصدار الموزّع مع أحدث نسخة جاهزة
             await tx.contentDistribution.update({
                 where: { id: distribution.id },
-                data: { schoolLessonTemplateId: newTemplate.id },
+                data: {
+                    schoolLessonTemplateId: newTemplate.id,
+                    distributedVersion: Math.max(
+                        distribution.distributedVersion,
+                        source.templateVersion,
+                    ),
+                    distributedContentRevision: Math.max(
+                        distribution.distributedContentRevision,
+                        source.contentRevision,
+                    ),
+                    distributedQuestionsRevision: Math.max(
+                        distribution.distributedQuestionsRevision,
+                        source.questionsRevision,
+                    ),
+                    distributedMetadataRevision: Math.max(
+                        distribution.distributedMetadataRevision,
+                        source.metadataRevision,
+                    ),
+                    dismissedVersion: null,
+                },
             });
 
             return {
@@ -699,6 +756,11 @@ export class PlatformContentService {
         }
 
         const source = distribution.sourceLessonTemplate;
+        if (!['READY', 'PUBLISHED'].includes(source.status)) {
+            throw new BadRequestException(
+                'هذا الدرس قيد التعديل حالياً من قبل المنصة، يرجى المحاولة لاحقاً',
+            );
+        }
         const dictId = source.subjectDictionaryId;
 
         if (!dictId) {
@@ -771,6 +833,11 @@ export class PlatformContentService {
                     templateVersion: 1,
                     sourceTemplateId: source.id,
                     sourceVersion: source.templateVersion,
+                    sourceContentRevision: source.contentRevision,
+                    sourceQuestionsRevision: source.questionsRevision,
+                    sourceMetadataRevision: source.metadataRevision,
+                    contentModifiedLocally: false,
+                    questionsModifiedLocally: false,
                     createdByUserId: userId,
                 },
             });
@@ -782,7 +849,26 @@ export class PlatformContentService {
             // Update distribution
             await tx.contentDistribution.update({
                 where: { id: distribution.id },
-                data: { schoolLessonTemplateId: newTemplate.id },
+                data: {
+                    schoolLessonTemplateId: newTemplate.id,
+                    distributedVersion: Math.max(
+                        distribution.distributedVersion,
+                        source.templateVersion,
+                    ),
+                    distributedContentRevision: Math.max(
+                        distribution.distributedContentRevision,
+                        source.contentRevision,
+                    ),
+                    distributedQuestionsRevision: Math.max(
+                        distribution.distributedQuestionsRevision,
+                        source.questionsRevision,
+                    ),
+                    distributedMetadataRevision: Math.max(
+                        distribution.distributedMetadataRevision,
+                        source.metadataRevision,
+                    ),
+                    dismissedVersion: null,
+                },
             });
 
             // لا Lesson، لا LessonTarget، لا DeliveryLog
@@ -800,6 +886,239 @@ export class PlatformContentService {
     }
 
     // ═══════════════════════════════════════════════════════════
+    //  5. Apply Platform Update — تطبيق تحديث المنصة على نسخة المعلم
+    // ═══════════════════════════════════════════════════════════
+
+    async applyPlatformUpdate(
+        schoolId: number,
+        userUuid: string,
+        lessonUuid: string,
+        scope: PlatformUpdateScope = 'ALL',
+    ) {
+        const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
+
+        const distribution = await this.prisma.contentDistribution.findFirst({
+            where: {
+                schoolId,
+                status: 'ACTIVE',
+                isDeleted: false,
+                sourceLessonTemplate: {
+                    uuid: lessonUuid,
+                    ownerType: 'PLATFORM',
+                    isDeleted: false,
+                },
+            },
+            include: {
+                sourceLessonTemplate: {
+                    select: {
+                        id: true,
+                        uuid: true,
+                        title: true,
+                        status: true,
+                        subjectDictionaryId: true,
+                        coverMediaAssetId: true,
+                        templateVersion: true,
+                        contentRevision: true,
+                        questionsRevision: true,
+                        metadataRevision: true,
+                    },
+                },
+                schoolLessonTemplate: {
+                    select: {
+                        id: true,
+                        uuid: true,
+                        isDeleted: true,
+                        coverMediaAssetId: true,
+                        sourceVersion: true,
+                        sourceContentRevision: true,
+                        sourceQuestionsRevision: true,
+                        sourceMetadataRevision: true,
+                        contentModifiedLocally: true,
+                        questionsModifiedLocally: true,
+                    },
+                },
+            },
+        });
+
+        if (!distribution) {
+            throw new NotFoundException('هذا الدرس غير متاح لمدرستك');
+        }
+
+        const source = distribution.sourceLessonTemplate;
+        if (!source.subjectDictionaryId) {
+            throw new ForbiddenException('ليس لديك صلاحية لهذه المادة');
+        }
+
+        const assignment = await this.findActiveTeacherSubjectAssignment(
+            schoolId,
+            teacherId,
+            source.subjectDictionaryId,
+        );
+        if (!assignment) {
+            throw new ForbiddenException('ليس لديك صلاحية لهذه المادة');
+        }
+
+        if (!['READY', 'PUBLISHED'].includes(source.status)) {
+            throw new BadRequestException(
+                'هذا الدرس قيد التعديل حالياً من قبل المنصة، يرجى المحاولة لاحقاً',
+            );
+        }
+
+        const schoolFork = distribution.schoolLessonTemplate;
+        if (!schoolFork || schoolFork.isDeleted) {
+            throw new BadRequestException(
+                'لم يتم نسخ هذا الدرس بعد — استخدم خيار النسخ للحصول على أحدث إصدار',
+            );
+        }
+
+        return await this.prisma.$transaction(async (tx) => {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(${schoolId}::int, ${source.id}::int)`;
+
+            const lockedDist = await tx.contentDistribution.findUnique({
+                where: { id: distribution.id },
+                include: {
+                    schoolLessonTemplate: {
+                        select: {
+                            id: true,
+                            uuid: true,
+                            isDeleted: true,
+                            coverMediaAssetId: true,
+                            sourceVersion: true,
+                            sourceContentRevision: true,
+                            sourceQuestionsRevision: true,
+                            sourceMetadataRevision: true,
+                            contentModifiedLocally: true,
+                            questionsModifiedLocally: true,
+                        },
+                    },
+                },
+            });
+
+            if (
+                !lockedDist ||
+                lockedDist.isDeleted ||
+                !lockedDist.schoolLessonTemplate ||
+                lockedDist.schoolLessonTemplate.isDeleted
+            ) {
+                throw new NotFoundException('نسخة الدرس غير موجودة');
+            }
+
+            const result = await applyPlatformUpdateToSchoolTemplateTx(tx, {
+                sourceTemplate: source,
+                schoolTemplate: lockedDist.schoolLessonTemplate,
+                scope,
+                mediaLifecycle: this.mediaLifecycle,
+            });
+
+            await tx.contentDistribution.update({
+                where: { id: lockedDist.id },
+                data: {
+                    distributedVersion: Math.max(
+                        lockedDist.distributedVersion,
+                        source.templateVersion,
+                    ),
+                    distributedContentRevision: Math.max(
+                        lockedDist.distributedContentRevision,
+                        source.contentRevision,
+                    ),
+                    distributedQuestionsRevision: Math.max(
+                        lockedDist.distributedQuestionsRevision,
+                        source.questionsRevision,
+                    ),
+                    distributedMetadataRevision: Math.max(
+                        lockedDist.distributedMetadataRevision,
+                        source.metadataRevision,
+                    ),
+                    dismissedVersion: null,
+                },
+            });
+
+            return {
+                schoolLessonUuid: lockedDist.schoolLessonTemplate.uuid,
+                scope,
+                appliedContent: result.appliedContent,
+                appliedQuestions: result.appliedQuestions,
+                appliedMetadata: result.appliedMetadata,
+                sourceVersion: source.templateVersion,
+                message: 'تم تطبيق تحديث المنصة بنجاح',
+            };
+        });
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  6. Dismiss Platform Update — تجاهل التحديث الحالي
+    // ═══════════════════════════════════════════════════════════
+
+    async dismissPlatformUpdate(
+        schoolId: number,
+        userUuid: string,
+        lessonUuid: string,
+    ) {
+        const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
+
+        const distribution = await this.prisma.contentDistribution.findFirst({
+            where: {
+                schoolId,
+                status: 'ACTIVE',
+                isDeleted: false,
+                sourceLessonTemplate: {
+                    uuid: lessonUuid,
+                    ownerType: 'PLATFORM',
+                    isDeleted: false,
+                },
+            },
+            include: {
+                sourceLessonTemplate: {
+                    select: {
+                        id: true,
+                        subjectDictionaryId: true,
+                    },
+                },
+                schoolLessonTemplate: {
+                    select: { id: true, isDeleted: true },
+                },
+            },
+        });
+
+        if (!distribution) {
+            throw new NotFoundException('هذا الدرس غير متاح لمدرستك');
+        }
+
+        const dictId = distribution.sourceLessonTemplate.subjectDictionaryId;
+        if (!dictId) {
+            throw new ForbiddenException('ليس لديك صلاحية لهذه المادة');
+        }
+
+        const assignment = await this.findActiveTeacherSubjectAssignment(
+            schoolId,
+            teacherId,
+            dictId,
+        );
+        if (!assignment) {
+            throw new ForbiddenException('ليس لديك صلاحية لهذه المادة');
+        }
+
+        if (
+            !distribution.schoolLessonTemplate ||
+            distribution.schoolLessonTemplate.isDeleted
+        ) {
+            throw new BadRequestException('لم يتم نسخ هذا الدرس بعد');
+        }
+
+        await this.prisma.contentDistribution.update({
+            where: { id: distribution.id },
+            data: {
+                dismissedVersion: distribution.distributedVersion,
+            },
+        });
+
+        return {
+            dismissedVersion: distribution.distributedVersion,
+            message: 'تم تجاهل التحديث الحالي',
+        };
+    }
+
+    // ═══════════════════════════════════════════════════════════
     //  Deep Copy Helpers
     // ═══════════════════════════════════════════════════════════
 
@@ -811,65 +1130,12 @@ export class PlatformContentService {
         sourceTemplateId: number,
         targetTemplateId: number,
     ) {
-        const blocks = await tx.lessonContentBlock.findMany({
-            where: { templateId: sourceTemplateId, isDeleted: false },
-            orderBy: { orderIndex: 'asc' },
-            include: {
-                items: {
-                    where: { isDeleted: false },
-                    orderBy: { orderIndex: 'asc' },
-                },
-            },
-        });
-
-        const rawAssetIds: Array<number | null | undefined> = [];
-        for (const block of blocks) {
-            for (const item of block.items) {
-                rawAssetIds.push(item.mediaAssetId);
-            }
-        }
-        const assetIds = this.mediaLifecycle.normalizeAndSortAssetIds(rawAssetIds);
-        if (assetIds.length > 0) {
-            const lockedAssets = await this.mediaLifecycle.lockMediaAssetsForUpdate(
-                tx,
-                assetIds,
-            );
-            const lockedMap = new Map(lockedAssets.map((a) => [a.id, a]));
-            for (const assetId of assetIds) {
-                const locked = lockedMap.get(assetId);
-                if (!locked || locked.isDeleted) {
-                    throw new NotFoundException({
-                        code: 'ASSET_NOT_FOUND',
-                        message:
-                            'Media asset referenced by lesson template was deleted',
-                    });
-                }
-            }
-        }
-
-        for (const block of blocks) {
-            const newBlock = await tx.lessonContentBlock.create({
-                data: {
-                    templateId: targetTemplateId,
-                    title: block.title,
-                    orderIndex: block.orderIndex,
-                },
-            });
-
-            for (const item of block.items) {
-                await tx.lessonBlockItem.create({
-                    data: {
-                        blockId: newBlock.id,
-                        itemType: item.itemType,
-                        orderIndex: item.orderIndex,
-                        textContent: item.textContent,
-                        mediaAssetId: item.mediaAssetId, // نفس الوسيط
-                        caption: item.caption,
-                        metadataJson: item.metadataJson,
-                    },
-                });
-            }
-        }
+        await copyBlocksAndItemsTx(
+            tx,
+            sourceTemplateId,
+            targetTemplateId,
+            this.mediaLifecycle,
+        );
     }
 
     /**
@@ -880,104 +1146,11 @@ export class PlatformContentService {
         sourceTemplateId: number,
         targetTemplateId: number,
     ) {
-        const questions = await tx.question.findMany({
-            where: { templateId: sourceTemplateId, isDeleted: false },
-            orderBy: { orderIndex: 'asc' },
-            include: {
-                options: { where: { isDeleted: false } },
-                matchingPairs: { where: { isDeleted: false } },
-                orderingItems: { where: { isDeleted: false } },
-                fillBlanks: { where: { isDeleted: false } },
-                fillAnswers: { where: { isDeleted: false } },
-            },
-        });
-
-        for (const q of questions) {
-            const newQ = await tx.question.create({
-                data: {
-                    templateId: targetTemplateId,
-                    type: q.type,
-                    orderIndex: q.orderIndex,
-                    instructionText: q.instructionText,
-                    questionText: q.questionText,
-                    questionImageAssetId: q.questionImageAssetId,
-                    questionAudioAssetId: q.questionAudioAssetId,
-                    score: q.score,
-                    explanationText: q.explanationText,
-                    explanationImageAssetId: q.explanationImageAssetId,
-                    explanationAudioAssetId: q.explanationAudioAssetId,
-                },
-            });
-
-            // Options (MCQ / TRUE_FALSE)
-            for (const o of q.options) {
-                await tx.questionOption.create({
-                    data: {
-                        questionId: newQ.id,
-                        optionText: o.optionText,
-                        imageAssetId: o.imageAssetId,
-                        audioAssetId: o.audioAssetId,
-                        isCorrect: o.isCorrect,
-                        orderIndex: o.orderIndex,
-                    },
-                });
-            }
-
-            // Matching Pairs
-            for (const p of q.matchingPairs) {
-                await tx.questionMatchingPair.create({
-                    data: {
-                        questionId: newQ.id,
-                        pairKey: p.pairKey,
-                        leftText: p.leftText,
-                        leftImageAssetId: p.leftImageAssetId,
-                        leftAudioAssetId: p.leftAudioAssetId,
-                        rightText: p.rightText,
-                        rightImageAssetId: p.rightImageAssetId,
-                        rightAudioAssetId: p.rightAudioAssetId,
-                        leftOrderIndex: p.leftOrderIndex,
-                        rightOrderIndex: p.rightOrderIndex,
-                    },
-                });
-            }
-
-            // Ordering Items
-            for (const oi of q.orderingItems) {
-                await tx.questionOrderingItem.create({
-                    data: {
-                        questionId: newQ.id,
-                        itemText: oi.itemText,
-                        imageAssetId: oi.imageAssetId,
-                        audioAssetId: oi.audioAssetId,
-                        correctIndex: oi.correctIndex,
-                        orderIndex: oi.orderIndex,
-                    },
-                });
-            }
-
-            // Fill Blanks
-            for (const fb of q.fillBlanks) {
-                await tx.questionFillBlank.create({
-                    data: {
-                        questionId: newQ.id,
-                        blankKey: fb.blankKey,
-                        orderIndex: fb.orderIndex,
-                        placeholder: fb.placeholder,
-                    },
-                });
-            }
-
-            // Fill Answers
-            for (const fa of q.fillAnswers) {
-                await tx.questionFillAnswer.create({
-                    data: {
-                        questionId: newQ.id,
-                        blankKey: fa.blankKey,
-                        answerText: fa.answerText,
-                        isPrimary: fa.isPrimary,
-                    },
-                });
-            }
-        }
+        await copyQuestionsTx(
+            tx,
+            sourceTemplateId,
+            targetTemplateId,
+            this.mediaLifecycle,
+        );
     }
 }

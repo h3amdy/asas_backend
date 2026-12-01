@@ -1,5 +1,6 @@
 // src/school/shared/platform-content/platform-content.controller.ts
 import {
+    Body,
     Controller,
     Get,
     Param,
@@ -8,6 +9,7 @@ import {
     UseGuards,
 } from '@nestjs/common';
 import { PlatformContentService } from './platform-content.service';
+import { ApplyPlatformUpdateDto } from './dto/apply-platform-update.dto';
 import { SchoolJwtAuthGuard } from '../../auth/guards/school-jwt-auth.guard';
 import { SchoolContextGuard } from '../../common/guards/school-context.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
@@ -79,6 +81,40 @@ export class PlatformContentController {
         @Param('uuid') uuid: string,
     ) {
         return this.service.forkForPublish(
+            req.schoolContext.id,
+            req.user.sub,
+            uuid,
+        );
+    }
+
+    /**
+     * POST /school/teacher/platform-lessons/:uuid/apply-update
+     * تطبيق تحديث المنصة على نسخة المعلم المنسوخة (ALL | CONTENT | QUESTIONS)
+     */
+    @Post('platform-lessons/:uuid/apply-update')
+    applyPlatformUpdate(
+        @Req() req: any,
+        @Param('uuid') uuid: string,
+        @Body() dto: ApplyPlatformUpdateDto,
+    ) {
+        return this.service.applyPlatformUpdate(
+            req.schoolContext.id,
+            req.user.sub,
+            uuid,
+            dto.scope ?? 'ALL',
+        );
+    }
+
+    /**
+     * POST /school/teacher/platform-lessons/:uuid/dismiss-update
+     * تجاهل إشعار التحديث الحالي لهذا الدرس (حتى إرسال تحديث جديد)
+     */
+    @Post('platform-lessons/:uuid/dismiss-update')
+    dismissPlatformUpdate(
+        @Req() req: any,
+        @Param('uuid') uuid: string,
+    ) {
+        return this.service.dismissPlatformUpdate(
             req.schoolContext.id,
             req.user.sub,
             uuid,

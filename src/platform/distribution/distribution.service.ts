@@ -3,15 +3,37 @@ import {
     BadRequestException,
     ForbiddenException,
     Injectable,
+    Logger,
     NotFoundException,
+    Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { MediaAccessPolicyService } from '../../shared/media/media-access-policy.service';
+import { MediaLifecycleService } from '../../shared/media/media-lifecycle.service';
+import {
+    applyPlatformUpdateToSchoolTemplateTx,
+    computeDistributionPendingParts,
+} from '../../school/shared/platform-content/platform-lesson-sync.helper';
 import { CreateDistributionDto } from './dto/create-distribution.dto';
 import { DistributionQueryDto } from './dto/distribution-query.dto';
+import { PreviewUpdateDto } from './dto/preview-update.dto';
+import { PushUpdateDto } from './dto/push-update.dto';
 
 @Injectable()
 export class DistributionService {
-    constructor(private readonly prisma: PrismaService) {}
+    private readonly logger = new Logger(DistributionService.name);
+    private readonly mediaLifecycle: MediaLifecycleService;
+
+    constructor(
+        private readonly prisma: PrismaService,
+        @Optional() mediaLifecycle?: MediaLifecycleService,
+        @Optional() mediaAccessPolicy?: MediaAccessPolicyService,
+    ) {
+        const policy =
+            mediaAccessPolicy ?? new MediaAccessPolicyService(this.prisma);
+        this.mediaLifecycle =
+            mediaLifecycle ?? new MediaLifecycleService(policy);
+    }
 
     // ─────────────────────────────────────────────────────────
     // Helper: التحقق من صلاحية المستخدم (PLATFORM_ADMIN فقط)
@@ -206,7 +228,29 @@ export class DistributionService {
             existingDistributions.map((d) => `${d.schoolId}-${d.sourceLessonTemplateId}`),
         );
 
-        // 3. جمع التفاصيل وتنفيذ التوزيع
+        // 3. جلب بيانات الدروس (تشمل أرقام الإصدارات لتسجيلها في التوزيع) والمدارس
+        const lessonTemplates = await this.prisma.lessonTemplate.findMany({
+            where: { id: { in: lessonTemplateIds } },
+            select: {
+                id: true,
+                uuid: true,
+                title: true,
+                templateVersion: true,
+                contentRevision: true,
+                questionsRevision: true,
+                metadataRevision: true,
+            },
+        });
+
+        const schools = await this.prisma.school.findMany({
+            where: { id: { in: schoolIds } },
+            select: { id: true, uuid: true, name: true },
+        });
+
+        const lessonMap = new Map(lessonTemplates.map((l) => [l.id, l]));
+        const schoolMap = new Map(schools.map((s) => [s.id, s]));
+
+        // 4. جمع التفاصيل وتنفيذ التوزيع
         const details: Array<{
             lessonTemplateId: number;
             schoolId: number;
@@ -217,9 +261,14 @@ export class DistributionService {
             schoolId: number;
             sourceLessonTemplateId: number;
             distributedByPlatformUserId: number;
+            distributedVersion: number;
+            distributedContentRevision: number;
+            distributedQuestionsRevision: number;
+            distributedMetadataRevision: number;
         }> = [];
 
         for (const lessonId of lessonTemplateIds) {
+            const lessonInfo = lessonMap.get(lessonId);
             for (const schoolId of schoolIds) {
                 const key = `${schoolId}-${lessonId}`;
                 if (existingSet.has(key)) {
@@ -229,25 +278,15 @@ export class DistributionService {
                         schoolId,
                         sourceLessonTemplateId: lessonId,
                         distributedByPlatformUserId: platformUser.id,
+                        distributedVersion: lessonInfo?.templateVersion ?? 1,
+                        distributedContentRevision: lessonInfo?.contentRevision ?? 1,
+                        distributedQuestionsRevision: lessonInfo?.questionsRevision ?? 1,
+                        distributedMetadataRevision: lessonInfo?.metadataRevision ?? 1,
                     });
                     details.push({ lessonTemplateId: lessonId, schoolId, result: 'distributed' });
                 }
             }
         }
-
-        // 4. جلب بيانات العرض (نحتاجها في كلا الحالتين)
-        const lessonTemplates = await this.prisma.lessonTemplate.findMany({
-            where: { id: { in: lessonTemplateIds } },
-            select: { id: true, uuid: true, title: true },
-        });
-
-        const schools = await this.prisma.school.findMany({
-            where: { id: { in: schoolIds } },
-            select: { id: true, uuid: true, name: true },
-        });
-
-        const lessonMap = new Map(lessonTemplates.map((l) => [l.id, l]));
-        const schoolMap = new Map(schools.map((s) => [s.id, s]));
 
         // 5. إذا لم يكن هناك أي توزيعة جديدة (كلها مكررة) → لا ننشئ batch
         if (newDistributions.length === 0) {
@@ -387,6 +426,11 @@ export class DistributionService {
                     gradeName: d.sourceLessonTemplate.subjectDictionary?.gradeDictionary?.defaultName ?? null,
                 },
                 isForked: d.schoolLessonTemplateId !== null,
+                distributedVersion: d.distributedVersion,
+                lastUpdateSentAt: d.lastUpdateSentAt,
+                lastUpdateNote: d.lastUpdateNote,
+                hasPendingUpdate:
+                    d.sourceLessonTemplate.templateVersion > d.distributedVersion,
             })),
         };
     }
@@ -456,9 +500,12 @@ export class DistributionService {
         return {
             batches: batches.map((b) => ({
                 uuid: b.uuid,
+                batchType: b.batchType,
                 totalSchools: b.totalSchools,
                 totalLessons: b.totalLessons,
                 distributed: b.distributed,
+                updatedAuto: b.updatedAuto,
+                notifiedPending: b.notifiedPending,
                 skipped: b.skipped,
                 failed: b.failed,
                 description: b.description,
@@ -468,6 +515,667 @@ export class DistributionService {
                     name: b.platformUser.name,
                 },
             })),
+        };
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  GET /platform/distributions/pending-updates
+    //  قائمة الدروس الموزعة التي تملك تحديثات غير مُرسلة (PLATFORM_ADMIN)
+    // ═══════════════════════════════════════════════════════════
+    async getPendingUpdates(platformUserUuid: string) {
+        await this.assertPlatformAdmin(platformUserUuid);
+
+        const distributions = await this.prisma.contentDistribution.findMany({
+            where: {
+                isDeleted: false,
+                status: 'ACTIVE',
+                school: { isActive: true, isDeleted: false },
+                sourceLessonTemplate: {
+                    ownerType: 'PLATFORM',
+                    isDeleted: false,
+                },
+            },
+            include: {
+                sourceLessonTemplate: {
+                    select: {
+                        id: true,
+                        uuid: true,
+                        title: true,
+                        status: true,
+                        templateVersion: true,
+                        contentRevision: true,
+                        questionsRevision: true,
+                        metadataRevision: true,
+                        unit: { select: { uuid: true, title: true } },
+                        subjectDictionary: {
+                            select: {
+                                uuid: true,
+                                defaultName: true,
+                                gradeDictionary: {
+                                    select: { uuid: true, defaultName: true },
+                                },
+                            },
+                        },
+                    },
+                },
+                schoolLessonTemplate: {
+                    select: {
+                        id: true,
+                        isDeleted: true,
+                        contentModifiedLocally: true,
+                        questionsModifiedLocally: true,
+                    },
+                },
+            },
+        });
+
+        type LessonPendingAgg = {
+            lessonUuid: string;
+            title: string;
+            status: string;
+            canPushUpdate: boolean;
+            subjectDictUuid: string | null;
+            subjectName: string | null;
+            gradeName: string | null;
+            unitTitle: string | null;
+            templateVersion: number;
+            contentRevision: number;
+            questionsRevision: number;
+            metadataRevision: number;
+            affectedSchoolsCount: number;
+            cleanForksCount: number;
+            customizedForksCount: number;
+            unforkedCount: number;
+            changedParts: {
+                content: boolean;
+                questions: boolean;
+                metadata: boolean;
+            };
+            lastUpdateSentAt: Date | null;
+        };
+
+        const map = new Map<number, LessonPendingAgg>();
+
+        for (const dist of distributions) {
+            const src = dist.sourceLessonTemplate;
+            const { hasPendingUpdate, parts } = computeDistributionPendingParts(
+                src,
+                dist,
+            );
+            if (!hasPendingUpdate) continue;
+
+            let agg = map.get(src.id);
+            if (!agg) {
+                agg = {
+                    lessonUuid: src.uuid,
+                    title: src.title,
+                    status: src.status,
+                    canPushUpdate: ['READY', 'PUBLISHED'].includes(src.status),
+                    subjectDictUuid: src.subjectDictionary?.uuid ?? null,
+                    subjectName: src.subjectDictionary?.defaultName ?? null,
+                    gradeName:
+                        src.subjectDictionary?.gradeDictionary?.defaultName ??
+                        null,
+                    unitTitle: src.unit?.title ?? null,
+                    templateVersion: src.templateVersion,
+                    contentRevision: src.contentRevision,
+                    questionsRevision: src.questionsRevision,
+                    metadataRevision: src.metadataRevision,
+                    affectedSchoolsCount: 0,
+                    cleanForksCount: 0,
+                    customizedForksCount: 0,
+                    unforkedCount: 0,
+                    changedParts: {
+                        content: false,
+                        questions: false,
+                        metadata: false,
+                    },
+                    lastUpdateSentAt: dist.lastUpdateSentAt,
+                };
+                map.set(src.id, agg);
+            }
+
+            agg.affectedSchoolsCount += 1;
+            if (parts.content) agg.changedParts.content = true;
+            if (parts.questions) agg.changedParts.questions = true;
+            if (parts.metadata) agg.changedParts.metadata = true;
+
+            if (
+                dist.lastUpdateSentAt &&
+                (!agg.lastUpdateSentAt ||
+                    dist.lastUpdateSentAt > agg.lastUpdateSentAt)
+            ) {
+                agg.lastUpdateSentAt = dist.lastUpdateSentAt;
+            }
+
+            const fork = dist.schoolLessonTemplate;
+            if (!fork || fork.isDeleted) {
+                agg.unforkedCount += 1;
+            } else if (
+                fork.contentModifiedLocally ||
+                fork.questionsModifiedLocally
+            ) {
+                agg.customizedForksCount += 1;
+            } else {
+                agg.cleanForksCount += 1;
+            }
+        }
+
+        const lessons = Array.from(map.values()).sort((a, b) => {
+            if (a.canPushUpdate !== b.canPushUpdate) {
+                return a.canPushUpdate ? -1 : 1;
+            }
+            return b.affectedSchoolsCount - a.affectedSchoolsCount;
+        });
+
+        return {
+            totalPendingLessons: lessons.length,
+            readyPendingLessons: lessons.filter((l) => l.canPushUpdate).length,
+            lessons,
+        };
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  POST /platform/distributions/preview-update
+    //  معاينة أثر إرسال التحديث قبل التنفيذ (PLATFORM_ADMIN)
+    // ═══════════════════════════════════════════════════════════
+    async previewUpdate(platformUserUuid: string, dto: PreviewUpdateDto) {
+        await this.assertPlatformAdmin(platformUserUuid);
+
+        const templates = await this.prisma.lessonTemplate.findMany({
+            where: {
+                uuid: { in: dto.lessonTemplateUuids },
+                ownerType: 'PLATFORM',
+                isDeleted: false,
+            },
+            select: {
+                id: true,
+                uuid: true,
+                title: true,
+                status: true,
+                templateVersion: true,
+                contentRevision: true,
+                questionsRevision: true,
+                metadataRevision: true,
+            },
+        });
+
+        if (templates.length === 0) {
+            throw new NotFoundException('لم يتم العثور على الدروس المحددة');
+        }
+
+        const distWhere: any = {
+            sourceLessonTemplateId: { in: templates.map((t) => t.id) },
+            isDeleted: false,
+            status: 'ACTIVE',
+            school: { isActive: true, isDeleted: false },
+        };
+
+        if (dto.schoolUuids?.length) {
+            distWhere.school = {
+                uuid: { in: dto.schoolUuids },
+                isActive: true,
+                isDeleted: false,
+            };
+        }
+
+        const distributions = await this.prisma.contentDistribution.findMany({
+            where: distWhere,
+            include: {
+                school: { select: { id: true, uuid: true, name: true } },
+                schoolLessonTemplate: {
+                    select: {
+                        id: true,
+                        isDeleted: true,
+                        contentModifiedLocally: true,
+                        questionsModifiedLocally: true,
+                    },
+                },
+            },
+        });
+
+        const templateMap = new Map(templates.map((t) => [t.id, t]));
+        const lessonStats = new Map<
+            number,
+            {
+                uuid: string;
+                title: string;
+                status: string;
+                canPushUpdate: boolean;
+                templateVersion: number;
+                changedParts: {
+                    content: boolean;
+                    questions: boolean;
+                    metadata: boolean;
+                };
+                affectedSchoolsCount: number;
+                cleanForksCount: number;
+                customizedForksCount: number;
+                unforkedCount: number;
+            }
+        >();
+
+        for (const t of templates) {
+            lessonStats.set(t.id, {
+                uuid: t.uuid,
+                title: t.title,
+                status: t.status,
+                canPushUpdate: ['READY', 'PUBLISHED'].includes(t.status),
+                templateVersion: t.templateVersion,
+                changedParts: {
+                    content: false,
+                    questions: false,
+                    metadata: false,
+                },
+                affectedSchoolsCount: 0,
+                cleanForksCount: 0,
+                customizedForksCount: 0,
+                unforkedCount: 0,
+            });
+        }
+
+        const schoolStats = new Map<
+            number,
+            {
+                schoolUuid: string;
+                schoolName: string;
+                affectedLessonsCount: number;
+                cleanForksCount: number;
+                customizedForksCount: number;
+                unforkedCount: number;
+            }
+        >();
+
+        let totalDistributions = 0;
+        let cleanForksCount = 0;
+        let customizedForksCount = 0;
+        let unforkedCount = 0;
+
+        for (const dist of distributions) {
+            const src = templateMap.get(dist.sourceLessonTemplateId);
+            if (!src) continue;
+            const { hasPendingUpdate, parts } = computeDistributionPendingParts(
+                src,
+                dist,
+            );
+            if (!hasPendingUpdate) continue;
+
+            totalDistributions += 1;
+            const lStat = lessonStats.get(src.id)!;
+            lStat.affectedSchoolsCount += 1;
+            if (parts.content) lStat.changedParts.content = true;
+            if (parts.questions) lStat.changedParts.questions = true;
+            if (parts.metadata) lStat.changedParts.metadata = true;
+
+            let sStat = schoolStats.get(dist.schoolId);
+            if (!sStat) {
+                sStat = {
+                    schoolUuid: dist.school.uuid,
+                    schoolName: dist.school.name,
+                    affectedLessonsCount: 0,
+                    cleanForksCount: 0,
+                    customizedForksCount: 0,
+                    unforkedCount: 0,
+                };
+                schoolStats.set(dist.schoolId, sStat);
+            }
+            sStat.affectedLessonsCount += 1;
+
+            const fork = dist.schoolLessonTemplate;
+            if (!fork || fork.isDeleted) {
+                unforkedCount += 1;
+                lStat.unforkedCount += 1;
+                sStat.unforkedCount += 1;
+            } else if (
+                fork.contentModifiedLocally ||
+                fork.questionsModifiedLocally
+            ) {
+                customizedForksCount += 1;
+                lStat.customizedForksCount += 1;
+                sStat.customizedForksCount += 1;
+            } else {
+                cleanForksCount += 1;
+                lStat.cleanForksCount += 1;
+                sStat.cleanForksCount += 1;
+            }
+        }
+
+        const lessonsList = Array.from(lessonStats.values());
+        const schoolsList = Array.from(schoolStats.values()).map((s) => {
+            const activeTypes =
+                (s.cleanForksCount > 0 ? 1 : 0) +
+                (s.customizedForksCount > 0 ? 1 : 0) +
+                (s.unforkedCount > 0 ? 1 : 0);
+            let category:
+                | 'CLEAN_FORK'
+                | 'CUSTOMIZED_FORK'
+                | 'UNFORKED'
+                | 'MIXED' = 'MIXED';
+            if (activeTypes === 1) {
+                if (s.cleanForksCount > 0) category = 'CLEAN_FORK';
+                else if (s.customizedForksCount > 0)
+                    category = 'CUSTOMIZED_FORK';
+                else category = 'UNFORKED';
+            }
+            return { ...s, category };
+        });
+
+        return {
+            lessons: lessonsList,
+            summary: {
+                totalLessons: lessonsList.length,
+                readyLessons: lessonsList.filter((l) => l.canPushUpdate).length,
+                draftLessons: lessonsList.filter((l) => !l.canPushUpdate)
+                    .length,
+                totalSchools: schoolsList.length,
+                totalDistributions,
+                cleanForksCount,
+                customizedForksCount,
+                unforkedCount,
+            },
+            schools: schoolsList,
+        };
+    }
+
+    // ═══════════════════════════════════════════════════════════
+    //  POST /platform/distributions/push-update
+    //  إرسال التحديث للمدارس (Smart Hybrid + معاملات مستقلة لكل مدرسة)
+    // ═══════════════════════════════════════════════════════════
+    async pushUpdate(platformUserUuid: string, dto: PushUpdateDto) {
+        const platformUser = await this.assertPlatformAdmin(platformUserUuid);
+
+        const templates = await this.prisma.lessonTemplate.findMany({
+            where: {
+                uuid: { in: dto.lessonTemplateUuids },
+                ownerType: 'PLATFORM',
+                isDeleted: false,
+            },
+            select: {
+                id: true,
+                uuid: true,
+                title: true,
+                status: true,
+                coverMediaAssetId: true,
+                templateVersion: true,
+                contentRevision: true,
+                questionsRevision: true,
+                metadataRevision: true,
+            },
+        });
+
+        if (templates.length === 0) {
+            throw new NotFoundException('لم يتم العثور على الدروس المحددة');
+        }
+
+        const draftLessons = templates.filter(
+            (t) => !['READY', 'PUBLISHED'].includes(t.status),
+        );
+        if (draftLessons.length > 0) {
+            throw new BadRequestException(
+                `لا يمكن إرسال تحديث لدروس بحالة مسودة (${draftLessons.map((d) => d.title).join('، ')}). يرجى تحويلها إلى جاهز أولاً.`,
+            );
+        }
+
+        const distWhere: any = {
+            sourceLessonTemplateId: { in: templates.map((t) => t.id) },
+            isDeleted: false,
+            status: 'ACTIVE',
+            school: { isActive: true, isDeleted: false },
+        };
+
+        if (dto.schoolUuids?.length) {
+            distWhere.school = {
+                uuid: { in: dto.schoolUuids },
+                isActive: true,
+                isDeleted: false,
+            };
+        }
+
+        const candidateDistributions =
+            await this.prisma.contentDistribution.findMany({
+                where: distWhere,
+                select: {
+                    id: true,
+                    schoolId: true,
+                    sourceLessonTemplateId: true,
+                    distributedVersion: true,
+                    school: { select: { uuid: true, name: true } },
+                },
+            });
+
+        const templateMap = new Map(templates.map((t) => [t.id, t]));
+        const trimmedNote = dto.updateNote?.trim() || null;
+        const now = new Date();
+
+        let updatedAuto = 0;
+        let notifiedPending = 0;
+        let unforkedUpdated = 0;
+        let skipped = 0;
+        let failed = 0;
+
+        const affectedSchoolIds = new Set<number>();
+        const affectedLessonIds = new Set<number>();
+        const details: Array<{
+            lessonUuid: string;
+            lessonTitle: string;
+            schoolUuid: string;
+            schoolName: string;
+            result:
+                | 'updated_auto'
+                | 'notified_pending'
+                | 'unforked_updated'
+                | 'skipped'
+                | 'failed';
+            error?: string;
+        }> = [];
+
+        for (const candidate of candidateDistributions) {
+            const source = templateMap.get(candidate.sourceLessonTemplateId);
+            if (!source) continue;
+
+            if (source.templateVersion <= candidate.distributedVersion) {
+                skipped += 1;
+                details.push({
+                    lessonUuid: source.uuid,
+                    lessonTitle: source.title,
+                    schoolUuid: candidate.school.uuid,
+                    schoolName: candidate.school.name,
+                    result: 'skipped',
+                });
+                continue;
+            }
+
+            try {
+                const outcome = await this.prisma.$transaction(async (tx) => {
+                    // Advisory lock per (schoolId, sourceLessonTemplateId) to prevent race with teacher edits/fork
+                    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${candidate.schoolId}::int, ${source.id}::int)`;
+
+                    const dist = await tx.contentDistribution.findUnique({
+                        where: { id: candidate.id },
+                        include: {
+                            schoolLessonTemplate: {
+                                select: {
+                                    id: true,
+                                    isDeleted: true,
+                                    coverMediaAssetId: true,
+                                    sourceVersion: true,
+                                    sourceContentRevision: true,
+                                    sourceQuestionsRevision: true,
+                                    sourceMetadataRevision: true,
+                                    contentModifiedLocally: true,
+                                    questionsModifiedLocally: true,
+                                },
+                            },
+                        },
+                    });
+
+                    if (
+                        !dist ||
+                        dist.isDeleted ||
+                        dist.status !== 'ACTIVE' ||
+                        dist.distributedVersion >= source.templateVersion
+                    ) {
+                        return 'skipped' as const;
+                    }
+
+                    const fork = dist.schoolLessonTemplate;
+                    const hasActiveFork = fork && !fork.isDeleted;
+
+                    if (!hasActiveFork) {
+                        // Unforked: update distributed markers; school will get latest READY on first fork
+                        await tx.contentDistribution.update({
+                            where: { id: dist.id },
+                            data: {
+                                distributedVersion: source.templateVersion,
+                                distributedContentRevision:
+                                    source.contentRevision,
+                                distributedQuestionsRevision:
+                                    source.questionsRevision,
+                                distributedMetadataRevision:
+                                    source.metadataRevision,
+                                lastUpdateSentAt: now,
+                                lastUpdateNote: trimmedNote,
+                                dismissedVersion: null,
+                            },
+                        });
+                        return 'unforked_updated' as const;
+                    }
+
+                    const isCleanFork =
+                        !fork.contentModifiedLocally &&
+                        !fork.questionsModifiedLocally;
+
+                    if (isCleanFork) {
+                        // Smart Hybrid (Decision 1-أ): Clean Fork -> auto-update immediately
+                        await applyPlatformUpdateToSchoolTemplateTx(tx, {
+                            sourceTemplate: source,
+                            schoolTemplate: fork,
+                            scope: 'ALL',
+                            mediaLifecycle: this.mediaLifecycle,
+                        });
+
+                        await tx.contentDistribution.update({
+                            where: { id: dist.id },
+                            data: {
+                                distributedVersion: source.templateVersion,
+                                distributedContentRevision:
+                                    source.contentRevision,
+                                distributedQuestionsRevision:
+                                    source.questionsRevision,
+                                distributedMetadataRevision:
+                                    source.metadataRevision,
+                                lastUpdateSentAt: now,
+                                lastUpdateNote: trimmedNote,
+                                dismissedVersion: null,
+                            },
+                        });
+                        return 'updated_auto' as const;
+                    }
+
+                    // Customized Fork -> never overwrite teacher edits; notify teacher
+                    await tx.contentDistribution.update({
+                        where: { id: dist.id },
+                        data: {
+                            distributedVersion: source.templateVersion,
+                            distributedContentRevision: source.contentRevision,
+                            distributedQuestionsRevision:
+                                source.questionsRevision,
+                            distributedMetadataRevision:
+                                source.metadataRevision,
+                            lastUpdateSentAt: now,
+                            lastUpdateNote: trimmedNote,
+                            dismissedVersion: null,
+                        },
+                    });
+                    return 'notified_pending' as const;
+                });
+
+                if (outcome === 'updated_auto') {
+                    updatedAuto += 1;
+                    affectedSchoolIds.add(candidate.schoolId);
+                    affectedLessonIds.add(source.id);
+                } else if (outcome === 'notified_pending') {
+                    notifiedPending += 1;
+                    affectedSchoolIds.add(candidate.schoolId);
+                    affectedLessonIds.add(source.id);
+                } else if (outcome === 'unforked_updated') {
+                    unforkedUpdated += 1;
+                    affectedSchoolIds.add(candidate.schoolId);
+                    affectedLessonIds.add(source.id);
+                } else {
+                    skipped += 1;
+                }
+
+                details.push({
+                    lessonUuid: source.uuid,
+                    lessonTitle: source.title,
+                    schoolUuid: candidate.school.uuid,
+                    schoolName: candidate.school.name,
+                    result: outcome,
+                });
+            } catch (err: any) {
+                failed += 1;
+                this.logger.error(
+                    `Failed to push update for lesson=${source.uuid} school=${candidate.school.uuid}: ${err?.message ?? err}`,
+                );
+                details.push({
+                    lessonUuid: source.uuid,
+                    lessonTitle: source.title,
+                    schoolUuid: candidate.school.uuid,
+                    schoolName: candidate.school.name,
+                    result: 'failed',
+                    error: err?.message ?? 'حدث خطأ أثناء إرسال التحديث',
+                });
+            }
+        }
+
+        const totalProcessed = updatedAuto + notifiedPending + unforkedUpdated;
+
+        if (totalProcessed === 0 && failed === 0) {
+            return {
+                batchUuid: null,
+                batchType: 'UPDATE',
+                totalSchools: 0,
+                totalLessons: templates.length,
+                distributed: 0,
+                updatedAuto: 0,
+                notifiedPending: 0,
+                unforkedUpdated: 0,
+                skipped,
+                failed: 0,
+                message: 'جميع المدارس المختارة محدّثة بالفعل على آخر إصدار',
+                details,
+            };
+        }
+
+        const batch = await this.prisma.distributionBatch.create({
+            data: {
+                platformUserId: platformUser.id,
+                batchType: 'UPDATE',
+                totalSchools: affectedSchoolIds.size,
+                totalLessons: affectedLessonIds.size || templates.length,
+                distributed: totalProcessed,
+                updatedAuto,
+                notifiedPending,
+                skipped,
+                failed,
+                description: trimmedNote,
+            },
+        });
+
+        return {
+            batchUuid: batch.uuid,
+            batchType: 'UPDATE',
+            totalSchools: affectedSchoolIds.size,
+            totalLessons: affectedLessonIds.size || templates.length,
+            distributed: totalProcessed,
+            updatedAuto,
+            notifiedPending,
+            unforkedUpdated,
+            skipped,
+            failed,
+            message: null,
+            details,
         };
     }
 }

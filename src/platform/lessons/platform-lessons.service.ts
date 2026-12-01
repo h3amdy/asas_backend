@@ -20,6 +20,11 @@ import { UpdateBlockItemDto } from './dto/update-block-item.dto';
 import { ReorderBlocksDto } from './dto/reorder-blocks.dto';
 import { ReorderBlockItemsDto } from './dto/reorder-block-items.dto';
 import { MoveBlockItemDto } from './dto/move-block-item.dto';
+import {
+    bumpPlatformContentRevision,
+    bumpPlatformMetadataRevision,
+} from '../common/helpers/platform-revision.helper';
+import { computeDistributionPendingParts } from '../../school/shared/platform-content/platform-lesson-sync.helper';
 
 @Injectable()
 export class PlatformLessonsService {
@@ -73,18 +78,6 @@ export class PlatformLessonsService {
     }
 
     // ─────────────────────────────────────────────────────────
-    // Helper: زيادة إصدار القالب عند أي تعديل على المحتوى
-    // ─────────────────────────────────────────────────────────
-    private async bumpVersion(lessonTemplateId: number): Promise<number> {
-        const updated = await this.prisma.lessonTemplate.update({
-            where: { id: lessonTemplateId },
-            data: { templateVersion: { increment: 1 } },
-        });
-        return updated.templateVersion;
-    }
-
-
-    // ─────────────────────────────────────────────────────────
     // Helper: التحقق أن المستخدم يملك هذه المادة
     // ─────────────────────────────────────────────────────────
     private async assertOwnsSubject(
@@ -120,7 +113,11 @@ export class PlatformLessonsService {
             }
         }
 
-        return { platformUserId: platformUser.id, subjectDictionaryId: subjectDict.id };
+        return {
+            platformUserId: platformUser.id,
+            platformUserRole: platformUser.role,
+            subjectDictionaryId: subjectDict.id,
+        };
     }
 
     // ─────────────────────────────────────────────────────────
@@ -180,10 +177,11 @@ export class PlatformLessonsService {
         subjectDictUuid: string,
         readyOnly = false,
     ) {
-        const { subjectDictionaryId } = await this.assertOwnsSubject(
+        const { subjectDictionaryId, platformUserRole } = await this.assertOwnsSubject(
             platformUserUuid,
             subjectDictUuid,
         );
+        const isPlatformAdmin = platformUserRole === 'PLATFORM_ADMIN';
 
         const units = await this.prisma.unit.findMany({
             where: {
@@ -219,6 +217,26 @@ export class PlatformLessonsService {
                                 },
                             },
                         },
+                        ...(isPlatformAdmin
+                            ? {
+                                  distributionsAsSource: {
+                                      where: {
+                                          isDeleted: false,
+                                          status: 'ACTIVE',
+                                          school: {
+                                              isActive: true,
+                                              isDeleted: false,
+                                          },
+                                      },
+                                      select: {
+                                          distributedVersion: true,
+                                          distributedContentRevision: true,
+                                          distributedQuestionsRevision: true,
+                                          distributedMetadataRevision: true,
+                                      },
+                                  },
+                              }
+                            : {}),
                     },
                 },
             },
@@ -232,19 +250,50 @@ export class PlatformLessonsService {
                 title: u.title,
                 orderIndex: u.orderIndex,
                 description: u.description,
-                lessons: u.lessonTemplates.map((lt) => {
+                lessons: u.lessonTemplates.map((lt: any) => {
                     const itemsCount = lt.contentBlocks.reduce(
-                        (sum, b) => sum + b._count.items, 0,
+                        (sum: number, b: any) => sum + b._count.items, 0,
                     );
+
+                    let distributedSchoolsCount = 0;
+                    let pendingUpdateSchoolsCount = 0;
+                    const pendingUpdateParts = {
+                        content: false,
+                        questions: false,
+                        metadata: false,
+                    };
+
+                    if (isPlatformAdmin && Array.isArray(lt.distributionsAsSource)) {
+                        distributedSchoolsCount = lt.distributionsAsSource.length;
+                        for (const dist of lt.distributionsAsSource) {
+                            const { hasPendingUpdate, parts } =
+                                computeDistributionPendingParts(lt, dist);
+                            if (hasPendingUpdate) {
+                                pendingUpdateSchoolsCount += 1;
+                                if (parts.content) pendingUpdateParts.content = true;
+                                if (parts.questions) pendingUpdateParts.questions = true;
+                                if (parts.metadata) pendingUpdateParts.metadata = true;
+                            }
+                        }
+                    }
+
                     return {
                         uuid: lt.uuid,
                         title: lt.title,
                         orderIndex: lt.orderIndex,
                         status: lt.status,
                         coverMediaAssetId: lt.coverMediaAssetId,
+                        templateVersion: lt.templateVersion,
+                        contentRevision: lt.contentRevision,
+                        questionsRevision: lt.questionsRevision,
+                        metadataRevision: lt.metadataRevision,
                         blocksCount: lt._count.contentBlocks,
                         itemsCount,
                         questionsCount: lt._count.questions,
+                        distributedSchoolsCount,
+                        pendingUpdateSchoolsCount,
+                        hasPendingUpdateToSend: pendingUpdateSchoolsCount > 0,
+                        pendingUpdateParts,
                     };
                 }),
             }));
@@ -365,19 +414,30 @@ export class PlatformLessonsService {
 
         await this.assertValidCoverMediaAssetId(dto.coverMediaAssetId);
 
-        const updated = await this.prisma.lessonTemplate.update({
-            where: { id: lesson.id },
-            data: {
-                ...(dto.title !== undefined && { title: dto.title }),
-                ...(targetUnitId !== lesson.unitId && { unitId: targetUnitId }),
-                ...(dto.orderIndex !== undefined && { orderIndex: dto.orderIndex }),
-                ...(dto.coverMediaAssetId !== undefined && {
-                    coverMediaAssetId: dto.coverMediaAssetId,
-                }),
-            },
-        });
+        const metadataChanged =
+            (dto.title !== undefined && dto.title !== lesson.title) ||
+            (dto.coverMediaAssetId !== undefined &&
+                dto.coverMediaAssetId !== lesson.coverMediaAssetId);
 
-        await this.bumpVersion(lesson.id);
+        const updated = await this.prisma.$transaction(async (tx) => {
+            const row = await tx.lessonTemplate.update({
+                where: { id: lesson.id },
+                data: {
+                    ...(dto.title !== undefined && { title: dto.title }),
+                    ...(targetUnitId !== lesson.unitId && { unitId: targetUnitId }),
+                    ...(dto.orderIndex !== undefined && { orderIndex: dto.orderIndex }),
+                    ...(dto.coverMediaAssetId !== undefined && {
+                        coverMediaAssetId: dto.coverMediaAssetId,
+                    }),
+                },
+            });
+
+            if (metadataChanged) {
+                await bumpPlatformMetadataRevision(tx, lesson.id);
+            }
+
+            return row;
+        });
 
         return {
             uuid: updated.uuid,
@@ -563,11 +623,14 @@ export class PlatformLessonsService {
             finalOrderIndex = (maxOrder._max.orderIndex ?? 0) + 1;
         }
 
-        const block = await this.prisma.lessonContentBlock.create({
-            data: { templateId: lesson.id, title: dto.title ?? null, orderIndex: finalOrderIndex },
+        const block = await this.prisma.$transaction(async (tx) => {
+            const created = await tx.lessonContentBlock.create({
+                data: { templateId: lesson.id, title: dto.title ?? null, orderIndex: finalOrderIndex },
+            });
+            await bumpPlatformContentRevision(tx, lesson.id);
+            return created;
         });
 
-        await this.bumpVersion(lesson.id);
         return { uuid: block.uuid, title: block.title, orderIndex: block.orderIndex, items: [] };
     }
 
@@ -578,11 +641,14 @@ export class PlatformLessonsService {
         });
         if (!block) throw new NotFoundException('الفقرة غير موجودة');
 
-        const updated = await this.prisma.lessonContentBlock.update({
-            where: { id: block.id },
-            data: { ...(dto.title !== undefined && { title: dto.title }) },
+        const updated = await this.prisma.$transaction(async (tx) => {
+            const row = await tx.lessonContentBlock.update({
+                where: { id: block.id },
+                data: { ...(dto.title !== undefined && { title: dto.title }) },
+            });
+            await bumpPlatformContentRevision(tx, lesson.id);
+            return row;
         });
-        await this.bumpVersion(lesson.id);
         return { uuid: updated.uuid, title: updated.title, orderIndex: updated.orderIndex };
     }
 
@@ -625,8 +691,9 @@ export class PlatformLessonsService {
                     assetIds,
                 );
             }
+
+            await bumpPlatformContentRevision(tx, lesson.id);
         });
-        await this.bumpVersion(lesson.id);
         return { message: 'تم حذف الفقرة بنجاح' };
     }
 
@@ -645,13 +712,13 @@ export class PlatformLessonsService {
         const blocks = allBlocks.filter((b) => dto.orderedUuids.includes(b.uuid));
         if (blocks.length !== dto.orderedUuids.length) throw new NotFoundException('بعض الفقرات غير موجودة');
 
-        await this.prisma.$transaction(
-            dto.orderedUuids.map((uuid, i) => {
-                const block = blocks.find((b) => b.uuid === uuid)!;
-                return this.prisma.lessonContentBlock.update({ where: { id: block.id }, data: { orderIndex: i + 1 } });
-            }),
-        );
-        await this.bumpVersion(lesson.id);
+        await this.prisma.$transaction(async (tx) => {
+            for (let i = 0; i < dto.orderedUuids.length; i++) {
+                const block = blocks.find((b) => b.uuid === dto.orderedUuids[i])!;
+                await tx.lessonContentBlock.update({ where: { id: block.id }, data: { orderIndex: i + 1 } });
+            }
+            await bumpPlatformContentRevision(tx, lesson.id);
+        });
         return { message: 'تم إعادة ترتيب الفقرات بنجاح' };
     }
 
@@ -688,7 +755,7 @@ export class PlatformLessonsService {
                 mediaAssetId = lockedAsset.id;
             }
 
-            return tx.lessonBlockItem.create({
+            const created = await tx.lessonBlockItem.create({
                 data: {
                     blockId: block.id,
                     itemType: dto.itemType,
@@ -699,9 +766,10 @@ export class PlatformLessonsService {
                 },
                 include: { mediaAsset: { select: { uuid: true, kind: true } } },
             });
-        });
 
-        await this.bumpVersion(lesson.id);
+            await bumpPlatformContentRevision(tx, lesson.id);
+            return created;
+        });
 
         return {
             uuid: item.uuid, itemType: item.itemType, orderIndex: item.orderIndex,
@@ -753,10 +821,9 @@ export class PlatformLessonsService {
                 ]);
             }
 
+            await bumpPlatformContentRevision(tx, lesson.id);
             return result;
         });
-
-        await this.bumpVersion(lesson.id);
 
         return {
             uuid: updated.uuid, itemType: updated.itemType, orderIndex: updated.orderIndex,
@@ -794,8 +861,9 @@ export class PlatformLessonsService {
                     assetIds,
                 );
             }
+
+            await bumpPlatformContentRevision(tx, lesson.id);
         });
-        await this.bumpVersion(lesson.id);
         return { message: 'تم حذف العنصر بنجاح' };
     }
 
@@ -814,13 +882,13 @@ export class PlatformLessonsService {
         const items = allItems.filter((it) => dto.orderedUuids.includes(it.uuid));
         if (items.length !== dto.orderedUuids.length) throw new NotFoundException('بعض العناصر غير موجودة');
 
-        await this.prisma.$transaction(
-            dto.orderedUuids.map((uuid, i) => {
-                const item = items.find((it) => it.uuid === uuid)!;
-                return this.prisma.lessonBlockItem.update({ where: { id: item.id }, data: { orderIndex: i + 1 } });
-            }),
-        );
-        await this.bumpVersion(lesson.id);
+        await this.prisma.$transaction(async (tx) => {
+            for (let i = 0; i < dto.orderedUuids.length; i++) {
+                const item = items.find((it) => it.uuid === dto.orderedUuids[i])!;
+                await tx.lessonBlockItem.update({ where: { id: item.id }, data: { orderIndex: i + 1 } });
+            }
+            await bumpPlatformContentRevision(tx, lesson.id);
+        });
         return { message: 'تم إعادة ترتيب العناصر بنجاح' };
     }
 
@@ -850,13 +918,15 @@ export class PlatformLessonsService {
         if (!item) throw new NotFoundException('العنصر غير موجود');
 
         if (sourceBlock.id === targetBlock.id) {
-            await this.prisma.lessonBlockItem.update({ where: { id: item.id }, data: { orderIndex: dto.targetOrderIndex } });
-            const items = await this.prisma.lessonBlockItem.findMany({ where: { blockId: sourceBlock.id, isDeleted: false }, orderBy: { orderIndex: 'asc' } });
-            await this.prisma.$transaction(
-                items.map((it, i) => this.prisma.lessonBlockItem.update({ where: { id: it.id }, data: { orderIndex: i + 1 } })),
-            );
-            await this.bumpVersion(lesson.id);
-        return { message: 'تم نقل العنصر بنجاح' };
+            await this.prisma.$transaction(async (tx) => {
+                await tx.lessonBlockItem.update({ where: { id: item.id }, data: { orderIndex: dto.targetOrderIndex } });
+                const items = await tx.lessonBlockItem.findMany({ where: { blockId: sourceBlock.id, isDeleted: false }, orderBy: { orderIndex: 'asc' } });
+                for (let i = 0; i < items.length; i++) {
+                    await tx.lessonBlockItem.update({ where: { id: items[i].id }, data: { orderIndex: i + 1 } });
+                }
+                await bumpPlatformContentRevision(tx, lesson.id);
+            });
+            return { message: 'تم نقل العنصر بنجاح' };
         }
 
         await this.prisma.$transaction(async (tx) => {
@@ -871,9 +941,10 @@ export class PlatformLessonsService {
             for (let i = 0; i < targetItems.length; i++) {
                 await tx.lessonBlockItem.update({ where: { id: targetItems[i].id }, data: { orderIndex: i + 1 } });
             }
+
+            await bumpPlatformContentRevision(tx, lesson.id);
         });
 
-        await this.bumpVersion(lesson.id);
         return { message: 'تم نقل العنصر بنجاح' };
     }
 }

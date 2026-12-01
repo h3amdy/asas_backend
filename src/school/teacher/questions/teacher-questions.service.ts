@@ -403,7 +403,7 @@ export class TeacherQuestionsService {
             await this.createSubItems(tx, question.id, dto, schoolId);
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, lesson.id);
+            await bumpQuestionsRevision(tx, lesson.id, { markLocallyModified: true });
 
             // 3. جلب السؤال كاملاً
             return tx.question.findUnique({
@@ -519,7 +519,7 @@ export class TeacherQuestionsService {
             }
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, question.template.id);
+            await bumpQuestionsRevision(tx, question.template.id, { markLocallyModified: true });
 
             // 3. جلب السؤال المحدّث
             return tx.question.findUnique({
@@ -573,7 +573,7 @@ export class TeacherQuestionsService {
             });
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, question.template.id);
+            await bumpQuestionsRevision(tx, question.template.id, { markLocallyModified: true });
         });
 
         return { message: 'تم حذف السؤال بنجاح' };
@@ -623,7 +623,7 @@ export class TeacherQuestionsService {
             }
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, lesson.id);
+            await bumpQuestionsRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
         return { message: 'تم تحديث ترتيب الأسئلة' };

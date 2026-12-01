@@ -59,14 +59,26 @@ export async function touchRelatedLessons(
  * @param tx         — Prisma transaction client
  * @param templateId — ID الـ LessonTemplate المتأثر
  */
+export interface BumpRevisionOptions {
+    /**
+     * When true, marks the corresponding local modification flag on LessonTemplate
+     * so Platform update distribution knows this forked lesson was customized locally.
+     */
+    markLocallyModified?: boolean;
+}
+
 export async function bumpContentRevision(
     tx: PrismaTransaction,
     templateId: number,
+    options?: BumpRevisionOptions,
 ): Promise<void> {
     await tx.lessonTemplate.update({
         where: { id: templateId },
         data: {
             contentRevision: { increment: 1 },
+            ...(options?.markLocallyModified && {
+                contentModifiedLocally: true,
+            }),
         },
     });
     await touchRelatedLessons(tx, templateId);
@@ -88,11 +100,15 @@ export async function bumpContentRevision(
 export async function bumpQuestionsRevision(
     tx: PrismaTransaction,
     templateId: number,
+    options?: BumpRevisionOptions,
 ): Promise<void> {
     await tx.lessonTemplate.update({
         where: { id: templateId },
         data: {
             questionsRevision: { increment: 1 },
+            ...(options?.markLocallyModified && {
+                questionsModifiedLocally: true,
+            }),
         },
     });
     await touchRelatedLessons(tx, templateId);

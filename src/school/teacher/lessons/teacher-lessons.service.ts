@@ -22,6 +22,7 @@ import { UpdateBlockItemDto } from './dto/update-block-item.dto';
 import { ReorderBlocksDto } from './dto/reorder-blocks.dto';
 import { ReorderBlockItemsDto } from './dto/reorder-block-items.dto';
 import { bumpContentRevision, touchRelatedLessons } from '../../common/helpers/lesson-revision.helper';
+import { computeSchoolForkPendingUpdate } from '../../shared/platform-content/platform-lesson-sync.helper';
 
 @Injectable()
 export class TeacherLessonsService {
@@ -333,6 +334,30 @@ export class TeacherLessonsService {
                                 },
                             },
                         },
+                        distributionsAsTarget: {
+                            where: {
+                                schoolId,
+                                status: 'ACTIVE',
+                                isDeleted: false,
+                            },
+                            select: {
+                                distributedVersion: true,
+                                distributedContentRevision: true,
+                                distributedQuestionsRevision: true,
+                                distributedMetadataRevision: true,
+                                lastUpdateNote: true,
+                                lastUpdateSentAt: true,
+                                dismissedVersion: true,
+                                sourceLessonTemplate: {
+                                    select: {
+                                        uuid: true,
+                                        status: true,
+                                        isDeleted: true,
+                                    },
+                                },
+                            },
+                            take: 1,
+                        },
                     },
                 },
             },
@@ -358,6 +383,44 @@ export class TeacherLessonsService {
                             derivedStatus = lessonStatus;
                         }
                     }
+
+                    let platformUpdate: Record<string, any> | null = null;
+                    const activeDist = lt.distributionsAsTarget?.[0];
+                    if (
+                        lt.sourceTemplateId != null &&
+                        activeDist &&
+                        activeDist.sourceLessonTemplate &&
+                        !activeDist.sourceLessonTemplate.isDeleted
+                    ) {
+                        const pending = computeSchoolForkPendingUpdate(
+                            activeDist,
+                            lt,
+                        );
+                        if (pending.hasUpdate) {
+                            platformUpdate = {
+                                hasUpdate: true,
+                                platformLessonUuid:
+                                    activeDist.sourceLessonTemplate.uuid,
+                                distributedVersion:
+                                    activeDist.distributedVersion,
+                                sourceVersion: lt.sourceVersion ?? 1,
+                                updateNote: activeDist.lastUpdateNote ?? null,
+                                lastUpdateSentAt:
+                                    activeDist.lastUpdateSentAt ?? null,
+                                contentUpdated: pending.parts.content,
+                                questionsUpdated: pending.parts.questions,
+                                metadataUpdated: pending.parts.metadata,
+                                contentModifiedLocally:
+                                    lt.contentModifiedLocally,
+                                questionsModifiedLocally:
+                                    lt.questionsModifiedLocally,
+                                canApply: ['READY', 'PUBLISHED'].includes(
+                                    activeDist.sourceLessonTemplate.status,
+                                ),
+                            };
+                        }
+                    }
+
                     return {
                         id: lt.id,
                         uuid: lt.uuid,
@@ -368,6 +431,7 @@ export class TeacherLessonsService {
                         blocksCount: lt._count.contentBlocks,
                         itemsCount,
                         questionsCount: lt._count.questions,
+                        platformUpdate,
                     };
                 }),
             })),
@@ -907,7 +971,7 @@ export class TeacherLessonsService {
                 },
             });
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
 
             return {
                 uuid: block.uuid,
@@ -948,7 +1012,7 @@ export class TeacherLessonsService {
                 },
             });
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
 
             return {
                 uuid: updated.uuid,
@@ -1015,7 +1079,7 @@ export class TeacherLessonsService {
                 );
             }
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
         return { message: 'تم حذف الفقرة بنجاح' };
@@ -1060,7 +1124,7 @@ export class TeacherLessonsService {
                 });
             }
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
         return { message: 'تم إعادة ترتيب الفقرات بنجاح' };
@@ -1143,7 +1207,7 @@ export class TeacherLessonsService {
                 },
             });
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
 
             return {
                 uuid: item.uuid,
@@ -1247,7 +1311,7 @@ export class TeacherLessonsService {
                 ]);
             }
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
 
             return {
                 uuid: updated.uuid,
@@ -1318,7 +1382,7 @@ export class TeacherLessonsService {
                 );
             }
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
         return { message: 'تم حذف العنصر بنجاح' };
@@ -1371,7 +1435,7 @@ export class TeacherLessonsService {
                 });
             }
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
         return { message: 'تم إعادة ترتيب العناصر بنجاح' };
@@ -1435,7 +1499,7 @@ export class TeacherLessonsService {
                     });
                 }
 
-                await bumpContentRevision(tx, lesson.id);
+                await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
             });
             return { message: 'تم نقل العنصر بنجاح' };
         }
@@ -1475,7 +1539,7 @@ export class TeacherLessonsService {
                 });
             }
 
-            await bumpContentRevision(tx, lesson.id);
+            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
         return { message: 'تم نقل العنصر بنجاح' };
