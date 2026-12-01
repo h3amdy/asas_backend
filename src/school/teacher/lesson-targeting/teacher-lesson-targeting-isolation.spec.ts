@@ -170,7 +170,7 @@ describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & own
     expect(deliveryService.cancelSchedule).not.toHaveBeenCalled();
   });
 
-  it('filters lessonTimetableSlots by schoolId in getTimetableSlotsForSection', async () => {
+  it('filters lessonTimetableSlots by schoolId and excludes ARCHIVED in getTimetableSlotsForSection', async () => {
     const { service, prisma } = createSetup();
 
     await service.getTimetableSlotsForSection(1, 'teacher-user-1', 'subj-uuid', 'sec-20');
@@ -179,10 +179,64 @@ describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & own
       expect.objectContaining({
         include: expect.objectContaining({
           lessonTimetableSlots: expect.objectContaining({
-            where: { lesson: { schoolId: 1, isDeleted: false } },
+            where: {
+              lesson: {
+                schoolId: 1,
+                isDeleted: false,
+                status: { not: 'ARCHIVED' },
+              },
+            },
           }),
         }),
       }),
     );
+  });
+
+  it('excludes ARCHIVED lessons returned in slot.lessonTimetableSlots from coverage', async () => {
+    const { service, prisma } = createSetup();
+    const weekDate = new Date('2026-09-06T00:00:00.000Z');
+    prisma.timetableSlot.findMany.mockResolvedValue([
+      {
+        uuid: 'slot-1',
+        weekday: 1,
+        lessonNumber: 1,
+        lessonTimetableSlots: [
+          {
+            weekDate,
+            lesson: {
+              uuid: 'lesson-archived',
+              isDeleted: false,
+              status: 'ARCHIVED',
+              template: { title: 'درس مؤرشف' },
+            },
+          },
+          {
+            weekDate,
+            lesson: {
+              uuid: 'lesson-active',
+              isDeleted: false,
+              status: 'PUBLISHED',
+              template: { title: 'درس نشط' },
+            },
+          },
+        ],
+      },
+    ]);
+
+    const result = await service.getTimetableSlotsForSection(
+      1,
+      'teacher-user-1',
+      'subj-uuid',
+      'sec-20',
+    );
+
+    expect(result.coverage).toEqual([
+      {
+        slotUuid: 'slot-1',
+        weekDate,
+        coveredByLessonTitle: 'درس نشط',
+        coveredByLessonUuid: 'lesson-active',
+      },
+    ]);
   });
 });

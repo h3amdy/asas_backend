@@ -188,7 +188,7 @@ export class TeacherLessonTargetingService {
             orderBy: [{ weekday: 'asc' }, { lessonNumber: 'asc' }],
             include: {
                 lessonTimetableSlots: {
-                    where: { lesson: { schoolId, isDeleted: false } },
+                    where: { lesson: { schoolId, isDeleted: false, status: { not: 'ARCHIVED' } } },
                     include: {
                         lesson: { include: { template: { select: { title: true } } } },
                     },
@@ -207,7 +207,7 @@ export class TeacherLessonTargetingService {
 
         for (const slot of slots) {
             for (const lts of slot.lessonTimetableSlots) {
-                if (lts.lesson.isDeleted) continue;
+                if (lts.lesson.isDeleted || lts.lesson.status === 'ARCHIVED') continue;
                 coverage.push({
                     slotUuid: slot.uuid,
                     weekDate: lts.weekDate,
