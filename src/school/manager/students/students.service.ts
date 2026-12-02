@@ -15,6 +15,7 @@ import {
 import { SubscriptionTrialService } from '../../common/subscription/subscription-trial.service';
 import { UserCodeGeneratorService } from '../../../common/user-code/user-code-generator.service';
 import { generateReadablePassword } from '../common/password-generator.util';
+import { normalizePasswordInput } from '../../../common/security/password-policy.util';
 
 export type StudentDeleteTier =
     | 'BLOCKED_ACTIVE_PAID'
@@ -228,7 +229,8 @@ export class StudentsService {
             select: { schoolCode: true },
         });
 
-        const passwordHash = await bcrypt.hash(dto.password, 10);
+        const normalizedPassword = normalizePasswordInput(dto.password);
+        const passwordHash = await bcrypt.hash(normalizedPassword, 10);
 
         const result = await this.prisma.$transaction(async (tx) => {
             // Step 1: الرقم المدرسي الموحد (SRS-SCH-NUM-001)
@@ -248,6 +250,7 @@ export class StudentsService {
                     district: dto.district,
                     addressArea: dto.addressArea,
                     passwordHash,
+                    mustChangePassword: true,
                     isActive: true,
                 },
             });
@@ -301,7 +304,7 @@ export class StudentsService {
             credentials: {
                 schoolCode: school.schoolCode,
                 studentCode: result.code,
-                password: dto.password,
+                password: normalizedPassword,
             },
         };
     }
@@ -586,14 +589,16 @@ export class StudentsService {
 
     async resetPassword(uuid: string, schoolId: number, dto?: ResetPasswordDto) {
         const student = await this.findStudentByUuid(uuid, schoolId);
-        const trimmed = dto?.newPassword?.trim();
+        const trimmed = dto?.newPassword
+            ? normalizePasswordInput(dto.newPassword)
+            : undefined;
         const password = trimmed && trimmed.length > 0 ? trimmed : generateReadablePassword();
         const passwordHash = await bcrypt.hash(password, 10);
 
         await this.prisma.$transaction(async (tx) => {
             await tx.user.update({
                 where: { id: student.id },
-                data: { passwordHash },
+                data: { passwordHash, mustChangePassword: true },
             });
             await tx.authSession.updateMany({
                 where: { userId: student.id, revokedAt: null },

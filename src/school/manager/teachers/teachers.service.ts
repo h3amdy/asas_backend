@@ -5,6 +5,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { UserCodeGeneratorService } from '../../../common/user-code/user-code-generator.service';
 import { CreateTeacherDto, UpdateTeacherDto } from './dto/teachers.dto';
 import { generateReadablePassword } from '../common/password-generator.util';
+import { normalizePasswordInput } from '../../../common/security/password-policy.util';
 
 /**
  * 🧑‍🏫 خدمة إدارة المعلمين — SRS-TCH
@@ -69,8 +70,9 @@ export class TeachersService {
     // ─── SRS-TCH-02: Create Teacher ─────────────────────────
 
     async createTeacher(schoolId: number, dto: CreateTeacherDto) {
-        // توليد كلمة المرور إذا لم تُرسل
-        const password = dto.password ?? generateReadablePassword();
+        // توليد كلمة المرور إذا لم تُرسل، مع تطبيع الأرقام العربية إن أُدخلت يدوياً
+        const rawPassword = dto.password ? normalizePasswordInput(dto.password) : '';
+        const password = rawPassword.length > 0 ? rawPassword : generateReadablePassword();
         const passwordHash = await bcrypt.hash(password, 10);
 
         // ✅ كل شيء داخل Transaction واحدة
@@ -97,6 +99,7 @@ export class TeachersService {
                     district: dto.district ?? null,
                     addressArea: dto.addressArea ?? null,
                     passwordHash,
+                    mustChangePassword: true,
                     isActive: true,
                 },
             });
@@ -218,13 +221,13 @@ export class TeachersService {
         });
         if (!user) throw new NotFoundException('TEACHER_NOT_FOUND');
 
-        const trimmed = newPassword?.trim();
+        const trimmed = newPassword ? normalizePasswordInput(newPassword) : undefined;
         const password = trimmed && trimmed.length > 0 ? trimmed : generateReadablePassword();
         const passwordHash = await bcrypt.hash(password, 10);
         await this.prisma.$transaction(async (tx) => {
             await tx.user.update({
                 where: { id: user.id },
-                data: { passwordHash },
+                data: { passwordHash, mustChangePassword: true },
             });
             await tx.authSession.updateMany({
                 where: { userId: user.id, revokedAt: null },

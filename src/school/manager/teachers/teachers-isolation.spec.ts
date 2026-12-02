@@ -112,11 +112,11 @@ describe('SEC-ISO-01: TeachersService multi-tenant isolation', () => {
 
     const res = await service.resetPassword(teacherInSchool2.uuid, 2);
 
-    expect(res.credentials.password).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/);
+    expect(res.credentials.password).toMatch(/^[1-9]\d{7}$/);
     expect(prisma.user.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: teacherInSchool2.id },
-        data: { passwordHash: expect.any(String) },
+        data: { passwordHash: expect.any(String), mustChangePassword: true },
       }),
     );
     expect(prisma.authSession.updateMany).toHaveBeenCalledWith({

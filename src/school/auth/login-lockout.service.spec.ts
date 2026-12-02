@@ -168,19 +168,21 @@ describe('SEC-NUM-01 — Unit Security Controls (HKDF/HMAC, UTF-8 Byte Validatio
         studentPasswords.add(s);
 
         const t = (importsService as any).generateImportPassword('TEACHER');
-        expect(t).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{12}$/);
-        expect(t).not.toMatch(/[01ILO]/);
+        expect(t).toMatch(/^[1-9]\d{7}$/);
+        expect(Number(t)).toBeGreaterThanOrEqual(10_000_000);
+        expect(Number(t)).toBeLessThanOrEqual(99_999_999);
         teacherPasswords.add(t);
 
         const p = (importsService as any).generateImportPassword('PARENT');
-        expect(p).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{12}$/);
-        expect(p).not.toMatch(/[01ILO]/);
+        expect(p).toMatch(/^[1-9]\d{7}$/);
+        expect(Number(p)).toBeGreaterThanOrEqual(10_000_000);
+        expect(Number(p)).toBeLessThanOrEqual(99_999_999);
         parentPasswords.add(p);
       }
 
       expect(studentPasswords.size).toBeGreaterThan(55);
-      expect(teacherPasswords.size).toBe(60);
-      expect(parentPasswords.size).toBe(60);
+      expect(teacherPasswords.size).toBeGreaterThan(55);
+      expect(parentPasswords.size).toBeGreaterThan(55);
       expect(mathRandomSpy).not.toHaveBeenCalled();
     });
   });

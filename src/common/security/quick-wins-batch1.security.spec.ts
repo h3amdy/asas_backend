@@ -385,15 +385,15 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         expect(studentPwd).toMatch(/^[1-9]\d{7}$/);
 
         const teacherPwd = importsService.generateImportPassword('TEACHER');
-        expect(teacherPwd).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{12}$/);
+        expect(teacherPwd).toMatch(/^[1-9]\d{7}$/);
 
         const parentPwd = importsService.generateImportPassword('PARENT');
-        expect(parentPwd).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{12}$/);
+        expect(parentPwd).toMatch(/^[1-9]\d{7}$/);
       }
 
       for (let i = 0; i < 20; i++) {
         const pwd = generateReadablePassword();
-        expect(pwd).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/);
+        expect(pwd).toMatch(/^[1-9]\d{7}$/);
       }
 
       const teacherTxMock = {
@@ -420,9 +420,7 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         'teacher-uuid-1',
         1,
       );
-      expect(teacherReset.credentials.password).toMatch(
-        /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/,
-      );
+      expect(teacherReset.credentials.password).toMatch(/^[1-9]\d{7}$/);
 
       const parentTxMock = {
         user: { update: jest.fn().mockResolvedValue({}) },
@@ -453,9 +451,7 @@ describe('Quick Wins Batch 1 (SEC-AUTH-01, SEC-OTP-03, SEC-PLT-01, SEC-IMP-02)',
         'parent-uuid-1',
         1,
       );
-      expect(parentReset.password).toMatch(
-        /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/,
-      );
+      expect(parentReset.password).toMatch(/^[1-9]\d{7}$/);
 
       const platformUserUpdate = jest.fn().mockResolvedValue({});
       const platformUsersPrismaMock = {

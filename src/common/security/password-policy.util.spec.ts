@@ -1,0 +1,255 @@
+import * as bcrypt from 'bcrypt';
+import { BadRequestException } from '@nestjs/common';
+import { UserType } from '@prisma/client';
+import {
+  generateNumericTempPassword,
+  getMinPasswordLengthForRole,
+  normalizeArabicDigits,
+  normalizePasswordInput,
+  validatePasswordStrength,
+} from './password-policy.util';
+import { ProfileService } from '../../school/profile/profile.service';
+import { SchoolsService } from '../../owner/schools/schools.service';
+import { PrismaService } from '../../prisma/prisma.service';
+import { UserCodeGeneratorService } from '../user-code/user-code-generator.service';
+
+describe('Password Policy & Unified Numeric Generator (Phase 1)', () => {
+  describe('normalizeArabicDigits & normalizePasswordInput', () => {
+    it('converts Arabic-Indic and Persian digits to ASCII digits', () => {
+      expect(normalizeArabicDigits('٢٢٦١٤٣١')).toBe('2261431');
+      expect(normalizeArabicDigits('۴۸۲۹۱۷۵۳')).toBe('48291753');
+      expect(normalizeArabicDigits('abc١٢٣')).toBe('abc123');
+    });
+
+    it('strips separators only for grouped 8-digit temp or spaced numeric passwords', () => {
+      expect(normalizePasswordInput('4829 1753')).toBe('48291753');
+      expect(normalizePasswordInput('4829-1753')).toBe('48291753');
+      expect(normalizePasswordInput(' ٤٨٢٩-١٧٥٣ ')).toBe('48291753');
+      // Preserves intentional hyphens in legacy/custom passwords
+      expect(normalizePasswordInput('123-456')).toBe('123-456');
+      expect(normalizePasswordInput('my-pass-26')).toBe('my-pass-26');
+    });
+  });
+
+  describe('generateNumericTempPassword', () => {
+    it('generates 8-digit non-weak numeric passwords without Math.random()', () => {
+      const mathRandomSpy = jest.spyOn(Math, 'random');
+      const generated = new Set<string>();
+
+      for (let i = 0; i < 100; i++) {
+        const pwd = generateNumericTempPassword();
+        expect(pwd).toMatch(/^[1-9]\d{7}$/);
+        expect(validatePasswordStrength(pwd, { minLength: 8 })).toEqual({
+          valid: true,
+        });
+        generated.add(pwd);
+      }
+
+      expect(generated.size).toBeGreaterThan(95);
+      expect(mathRandomSpy).not.toHaveBeenCalled();
+      mathRandomSpy.mockRestore();
+    });
+  });
+
+  describe('validatePasswordStrength', () => {
+    it('enforces 8-char minimum for ADMIN and 6-char minimum for other roles', () => {
+      expect(getMinPasswordLengthForRole('ADMIN')).toBe(8);
+      expect(getMinPasswordLengthForRole('TEACHER')).toBe(6);
+      expect(getMinPasswordLengthForRole('STUDENT')).toBe(6);
+      expect(getMinPasswordLengthForRole('PARENT')).toBe(6);
+
+      // 6 non-weak digits: valid for student/teacher, too short for admin
+      expect(
+        validatePasswordStrength('492715', { role: 'STUDENT' }),
+      ).toEqual({ valid: true });
+      expect(
+        validatePasswordStrength('492715', { role: 'TEACHER' }),
+      ).toEqual({ valid: true });
+      expect(validatePasswordStrength('492715', { role: 'ADMIN' })).toEqual({
+        valid: false,
+        reason: 'TOO_SHORT',
+        minLength: 8,
+      });
+
+      // 8 non-weak digits or letters: valid for admin too
+      expect(
+        validatePasswordStrength('49271583', { role: 'ADMIN' }),
+      ).toEqual({ valid: true });
+      expect(
+        validatePasswordStrength('khalidhome', { role: 'ADMIN' }),
+      ).toEqual({ valid: true });
+    });
+
+    it('allows numeric-only, letters-only, or mixed passwords when not weak', () => {
+      expect(validatePasswordStrength('739184', { role: 'STUDENT' })).toEqual({
+        valid: true,
+      });
+      expect(validatePasswordStrength('madrasa', { role: 'TEACHER' })).toEqual({
+        valid: true,
+      });
+      expect(validatePasswordStrength('ali2026', { role: 'PARENT' })).toEqual({
+        valid: true,
+      });
+    });
+
+    it.each([
+      ['123456', 'COMMON_PASSWORD'],
+      ['12345678', 'COMMON_PASSWORD'],
+      ['87654321', 'COMMON_PASSWORD'],
+      ['000000', 'COMMON_PASSWORD'],
+      ['11111111', 'COMMON_PASSWORD'],
+      ['112233', 'COMMON_PASSWORD'],
+      ['123123', 'COMMON_PASSWORD'],
+      ['password', 'COMMON_PASSWORD'],
+      ['qwerty123', 'COMMON_PASSWORD'],
+      ['55555555', 'REPEATED_OR_LOW_ENTROPY'],
+      ['48484848', 'REPEATED_OR_LOW_ENTROPY'],
+      ['789789', 'REPEATED_OR_LOW_ENTROPY'],
+      ['445566', 'REPEATED_OR_LOW_ENTROPY'],
+      ['234567', 'SEQUENTIAL_PATTERN'],
+      ['765432', 'SEQUENTIAL_PATTERN'],
+      ['bcdefg', 'SEQUENTIAL_PATTERN'],
+    ])('rejects weak password %s (%s)', (weakPwd, expectedReason) => {
+      const res = validatePasswordStrength(weakPwd, { role: 'STUDENT' });
+      expect(res.valid).toBe(false);
+      if (!res.valid) {
+        expect(res.reason).toBe(expectedReason);
+      }
+    });
+
+    it('rejects passwords matching or containing school code or phone', () => {
+      expect(
+        validatePasswordStrength('2261431', {
+          role: 'STUDENT',
+          userCode: 2261431,
+        }),
+      ).toMatchObject({ valid: false, reason: 'CONTAINS_PERSONAL_INFO' });
+
+      expect(
+        validatePasswordStrength('771234567', {
+          role: 'PARENT',
+          phone: '+967 771 234 567',
+        }),
+      ).toMatchObject({ valid: false, reason: 'CONTAINS_PERSONAL_INFO' });
+
+      // Last 6 digits of phone
+      expect(
+        validatePasswordStrength('234567', {
+          role: 'PARENT',
+          phone: '771234567',
+        }),
+      ).toMatchObject({ valid: false, reason: 'CONTAINS_PERSONAL_INFO' });
+    });
+  });
+
+  describe('ProfileService.changePassword', () => {
+    it('rejects weak newPassword with WEAK_PASSWORD and enforces 8 chars for ADMIN', async () => {
+      const oldHash = await bcrypt.hash('48291753', 10);
+      const prismaMock = {
+        user: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 5,
+            userType: UserType.ADMIN,
+            code: 2261431,
+            phone: '771234567',
+            passwordHash: oldHash,
+          }),
+          update: jest.fn().mockResolvedValue({}),
+        },
+      };
+      const service = new ProfileService(prismaMock as unknown as PrismaService);
+
+      // 7-char password rejected for ADMIN (requires 8)
+      await expect(
+        service.changePassword('admin-uuid', {
+          oldPassword: '48291753',
+          newPassword: '4927158',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      // Weak 8-digit password rejected
+      await expect(
+        service.changePassword('admin-uuid', {
+          oldPassword: '48291753',
+          newPassword: '12345678',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      // Valid 8-digit password accepted & clears mustChangePassword
+      const ok = await service.changePassword('admin-uuid', {
+        oldPassword: '٤٨٢٩-١٧٥٣',
+        newPassword: '49271583',
+      });
+      expect(ok).toEqual({ success: true });
+      expect(prismaMock.user.update).toHaveBeenCalledWith({
+        where: { id: 5 },
+        data: {
+          passwordHash: expect.stringMatching(/^\$2[aby]\$/),
+          mustChangePassword: false,
+          passwordChangedAt: expect.any(Date),
+        },
+      });
+    });
+  });
+
+  describe('SchoolsService.resetManagerPasswordForSchool', () => {
+    it('generates 8-digit password, sets mustChangePassword=true, and revokes active sessions', async () => {
+      const txMock = {
+        user: {
+          update: jest.fn().mockResolvedValue({
+            code: 2261431,
+            name: 'مدير المدرسة',
+          }),
+        },
+        authSession: {
+          updateMany: jest.fn().mockResolvedValue({ count: 2 }),
+        },
+      };
+      const prismaMock = {
+        school: {
+          findUnique: jest.fn().mockResolvedValue({
+            id: 1,
+            uuid: 'school-uuid-1',
+            name: 'مدرسة النور',
+            schoolCode: 1001,
+            appType: 'PUBLIC',
+            isDeleted: false,
+          }),
+        },
+        user: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 99,
+            code: 2261431,
+            name: 'مدير المدرسة',
+          }),
+        },
+        $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<any>) =>
+          cb(txMock),
+        ),
+      };
+
+      const service = new SchoolsService(
+        prismaMock as unknown as PrismaService,
+        {} as unknown as UserCodeGeneratorService,
+      );
+
+      const res = await service.resetManagerPasswordForSchool('school-uuid-1');
+
+      expect(res.newPassword).toMatch(/^[1-9]\d{7}$/);
+      expect(txMock.user.update).toHaveBeenCalledWith({
+        where: { id: 99 },
+        data: {
+          passwordHash: expect.stringMatching(/^\$2[aby]\$/),
+          mustChangePassword: true,
+        },
+      });
+      expect(txMock.authSession.updateMany).toHaveBeenCalledWith({
+        where: { userId: 99, revokedAt: null },
+        data: {
+          revokedAt: expect.any(Date),
+          revokeReason: 'PASSWORD_CHANGED',
+        },
+      });
+    });
+  });
+});

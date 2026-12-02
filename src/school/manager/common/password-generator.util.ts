@@ -1,13 +1,14 @@
-import { randomInt } from 'node:crypto';
-
-const READABLE_CHARS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+import {
+    generateNumericTempPassword,
+    TEMP_NUMERIC_PASSWORD_LENGTH,
+} from '../../../common/security/password-policy.util';
 
 /**
- * توليد كلمة مرور عشوائية واضحة وسهلة القراءة (بدون أحرف ملتبسة مثل 0/O/1/I/L).
+ * توليد كلمة مرور مؤقتة رقمية عشوائية (8 أرقام) باستخدام CSPRNG.
+ * تُستخدم موحّدةً لجميع الأدوار (طلاب / معلمين / أولياء أمور) عند الإنشاء أو إعادة التعيين.
  */
-export function generateReadablePassword(length = 8): string {
-    return Array.from({ length }, () =>
-        READABLE_CHARS.charAt(randomInt(0, READABLE_CHARS.length)),
-    ).join('');
+export function generateReadablePassword(
+    length = TEMP_NUMERIC_PASSWORD_LENGTH,
+): string {
+    return generateNumericTempPassword(length);
 }
-

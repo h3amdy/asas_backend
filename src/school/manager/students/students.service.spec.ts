@@ -338,10 +338,10 @@ describe('StudentsService resetPassword & login tracking', () => {
     const res = await service.resetPassword(studentRow.uuid, 7, {});
 
     expect(res.credentials.studentCode).toBe(studentRow.code);
-    expect(res.credentials.password).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/);
+    expect(res.credentials.password).toMatch(/^[1-9]\d{7}$/);
     expect(prisma.user.update).toHaveBeenCalledWith({
       where: { id: studentRow.id },
-      data: { passwordHash: expect.any(String) },
+      data: { passwordHash: expect.any(String), mustChangePassword: true },
     });
     expect(prisma.authSession.updateMany).toHaveBeenCalledWith({
       where: { userId: studentRow.id, revokedAt: null },

@@ -64,10 +64,10 @@ describe('ParentsService resetPassword & login tracking', () => {
     const res = await service.resetPassword(parentUser.uuid, 3);
 
     expect(res.code).toBe(parentUser.code);
-    expect(res.password).toMatch(/^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$/);
+    expect(res.password).toMatch(/^[1-9]\d{7}$/);
     expect(prisma.user.update).toHaveBeenCalledWith({
       where: { id: parentUser.id },
-      data: { passwordHash: expect.any(String) },
+      data: { passwordHash: expect.any(String), mustChangePassword: true },
     });
     expect(prisma.authSession.updateMany).toHaveBeenCalledWith({
       where: { userId: parentUser.id, revokedAt: null },
