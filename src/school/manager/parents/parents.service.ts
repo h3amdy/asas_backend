@@ -44,7 +44,15 @@ export class ParentsService {
             select: {
                 uuid: true, code: true, name: true, phone: true, gender: true, isActive: true, updatedAt: true,
                 parent: {
-                    select: { _count: { select: { childLinks: { where: { isDeleted: false } } } } },
+                    select: {
+                        _count: {
+                            select: {
+                                childLinks: {
+                                    where: { isDeleted: false, student: { user: { isDeleted: false } } },
+                                },
+                            },
+                        },
+                    },
                 },
             },
             orderBy: { name: 'asc' },
@@ -114,7 +122,7 @@ export class ParentsService {
                 parent: {
                     select: {
                         childLinks: {
-                            where: { isDeleted: false, student: { user: { schoolId } } },
+                            where: { isDeleted: false, student: { user: { schoolId, isDeleted: false } } },
                             include: {
                                 student: {
                                     include: {

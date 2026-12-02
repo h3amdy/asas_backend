@@ -14,6 +14,7 @@ export class DashboardService {
                         section: { grade: { schoolId } },
                         isDeleted: false,
                         isCurrent: true,
+                        student: { user: { isDeleted: false } },
                     },
                 }),
                 this.prisma.user.count({

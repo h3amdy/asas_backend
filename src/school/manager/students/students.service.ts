@@ -3,16 +3,43 @@ import {
     Injectable, NotFoundException, BadRequestException,
     ForbiddenException, ConflictException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../../prisma/prisma.service';
 import {
     CreateStudentDto, UpdateStudentDto,
     SectionTransferDto, GradeTransferDto,
     DropEnrollmentDto, ReEnrollDto, ResetPasswordDto,
+    DeleteStudentDto,
 } from './dto/students.dto';
 import { SubscriptionTrialService } from '../../common/subscription/subscription-trial.service';
 import { UserCodeGeneratorService } from '../../../common/user-code/user-code-generator.service';
 import { generateReadablePassword } from '../common/password-generator.util';
+
+export type StudentDeleteTier =
+    | 'BLOCKED_ACTIVE_PAID'
+    | 'REQUIRES_CONFIRMATION'
+    | 'SAFE_DIRECT';
+
+export interface StudentDeletePreview {
+    tier: StudentDeleteTier;
+    canDelete: boolean;
+    requiresConfirmation: boolean;
+    blockReason: string | null;
+    studentUuid: string;
+    studentName: string;
+    studentCode: number | null;
+    hasLoggedIn: boolean;
+    lastLoginAt: Date | null;
+    completedLessonsCount: number;
+    quizResultsCount: number;
+    answersCount: number;
+    linkedParentsCount: number;
+    hasActivePaidSubscription: boolean;
+    activePaidExpiresAt: Date | null;
+    hasPastPaidCode: boolean;
+    activeTrialExpiresAt: Date | null;
+}
 
 @Injectable()
 export class StudentsService {
@@ -469,21 +496,50 @@ export class StudentsService {
         });
         if (existing) throw new BadRequestException('ALREADY_ENROLLED');
 
-        // Scenario A: Restore same year enrollment
+        // Scenario A: Reuse existing non-current enrollment in current year (dropped or soft-deleted with deleted section)
         const previousInYear = await this.prisma.studentEnrollment.findFirst({
             where: {
                 studentId: student.id,
                 yearId: currentYear.id,
                 isCurrent: false,
-                isDeleted: false,
+            },
+            include: {
+                grade: { select: { isActive: true, isDeleted: true } },
+                section: { select: { isActive: true, isDeleted: true } },
             },
         });
 
         if (previousInYear) {
-            await this.prisma.studentEnrollment.update({
-                where: { id: previousInYear.id },
-                data: { status: 'ACTIVE', isCurrent: true, leftAt: null },
-            });
+            const previousTargetValid =
+                !previousInYear.isDeleted &&
+                previousInYear.grade.isActive &&
+                !previousInYear.grade.isDeleted &&
+                previousInYear.section.isActive &&
+                !previousInYear.section.isDeleted;
+
+            if (dto.gradeId && dto.sectionId) {
+                await this.validateGradeSection(dto.gradeId, dto.sectionId, schoolId);
+                await this.prisma.studentEnrollment.update({
+                    where: { id: previousInYear.id },
+                    data: {
+                        gradeId: dto.gradeId,
+                        sectionId: dto.sectionId,
+                        status: 'ACTIVE',
+                        isCurrent: true,
+                        isDeleted: false,
+                        deletedAt: null,
+                        leftAt: null,
+                    },
+                });
+            } else if (previousTargetValid) {
+                await this.prisma.studentEnrollment.update({
+                    where: { id: previousInYear.id },
+                    data: { status: 'ACTIVE', isCurrent: true, leftAt: null },
+                });
+            } else {
+                // الصف أو الشعبة السابقة محذوفة أو موقوفة → يجب تحديد صف وشعبة جديدين
+                throw new BadRequestException('GRADE_OR_SECTION_REQUIRED');
+            }
         } else {
             // Scenario B: Create new enrollment
             if (!dto.gradeId || !dto.sectionId) {
@@ -582,5 +638,564 @@ export class StudentsService {
             studentCode: user.code,
             note: 'Password is not stored in plain text. Use reset-password to generate a new one.',
         };
+    }
+
+    // ─── Safe Student Soft Delete & Restore ──────────────────
+
+    private async computeDeletePreview(
+        db: PrismaService | Prisma.TransactionClient,
+        student: {
+            id: number;
+            uuid: string;
+            name: string;
+            code: number | null;
+            lastLoginAt: Date | null;
+        },
+        schoolId: number,
+        now: Date,
+    ): Promise<StudentDeletePreview> {
+        const [
+            activePaidPeriod,
+            activeTrialPeriod,
+            consumedCodesCount,
+            quizResultsCount,
+            completedLessonsCount,
+            answersCount,
+            linkedParentsCount,
+        ] = await Promise.all([
+            db.studentAccessPeriod.findFirst({
+                where: {
+                    schoolId,
+                    studentUserId: student.id,
+                    periodType: 'PAID',
+                    endedEarlyAt: null,
+                    expiresAt: { gt: now },
+                },
+                select: { id: true, expiresAt: true },
+                orderBy: { expiresAt: 'desc' },
+            }),
+            db.studentAccessPeriod.findFirst({
+                where: {
+                    schoolId,
+                    studentUserId: student.id,
+                    periodType: 'TRIAL',
+                    endedEarlyAt: null,
+                    expiresAt: { gt: now },
+                },
+                select: { id: true, expiresAt: true },
+                orderBy: { expiresAt: 'desc' },
+            }),
+            db.activationCode.count({
+                where: { schoolId, consumedByUserId: student.id },
+            }),
+            db.studentLessonResult.count({
+                where: { studentId: student.id, isDeleted: false },
+            }),
+            db.studentLessonProgress.count({
+                where: { studentId: student.id, isDeleted: false },
+            }),
+            db.studentAnswer.count({
+                where: { studentId: student.id, isDeleted: false },
+            }),
+            db.parentStudent.count({
+                where: {
+                    studentId: student.id,
+                    isDeleted: false,
+                    parent: { user: { isDeleted: false } },
+                },
+            }),
+        ]);
+
+        const hasActivePaidSubscription = activePaidPeriod !== null;
+        const hasLoggedIn = student.lastLoginAt !== null;
+        const hasPastPaidCode = consumedCodesCount > 0;
+        const hasActivity =
+            hasLoggedIn ||
+            quizResultsCount > 0 ||
+            completedLessonsCount > 0 ||
+            answersCount > 0 ||
+            hasPastPaidCode;
+
+        let tier: StudentDeleteTier;
+        if (hasActivePaidSubscription) {
+            tier = 'BLOCKED_ACTIVE_PAID';
+        } else if (hasActivity) {
+            tier = 'REQUIRES_CONFIRMATION';
+        } else {
+            tier = 'SAFE_DIRECT';
+        }
+
+        return {
+            tier,
+            canDelete: tier !== 'BLOCKED_ACTIVE_PAID',
+            requiresConfirmation: tier === 'REQUIRES_CONFIRMATION',
+            blockReason:
+                tier === 'BLOCKED_ACTIVE_PAID'
+                    ? 'STUDENT_HAS_ACTIVE_PAID_SUBSCRIPTION'
+                    : null,
+            studentUuid: student.uuid,
+            studentName: student.name,
+            studentCode: student.code,
+            hasLoggedIn,
+            lastLoginAt: student.lastLoginAt,
+            completedLessonsCount,
+            quizResultsCount,
+            answersCount,
+            linkedParentsCount,
+            hasActivePaidSubscription,
+            activePaidExpiresAt: activePaidPeriod?.expiresAt ?? null,
+            hasPastPaidCode,
+            activeTrialExpiresAt: activeTrialPeriod?.expiresAt ?? null,
+        };
+    }
+
+    async getDeletePreview(uuid: string, schoolId: number): Promise<StudentDeletePreview> {
+        const student = await this.prisma.user.findFirst({
+            where: { uuid, userType: 'STUDENT', isDeleted: false, schoolId },
+            select: { id: true, uuid: true, name: true, code: true, lastLoginAt: true },
+        });
+        if (!student) throw new NotFoundException('STUDENT_NOT_FOUND');
+
+        return this.computeDeletePreview(this.prisma, student, schoolId, new Date());
+    }
+
+    async deleteStudent(
+        uuid: string,
+        schoolId: number,
+        actorUserUuid: string,
+        dto: DeleteStudentDto = {},
+    ) {
+        if (!actorUserUuid) {
+            throw new ForbiddenException('ACTOR_NOT_FOUND');
+        }
+
+        return this.prisma.$transaction(
+            async (tx) => {
+                const actor = await tx.user.findFirst({
+                    where: { uuid: actorUserUuid, schoolId, isDeleted: false },
+                    select: { id: true },
+                });
+                if (!actor) throw new ForbiddenException('ACTOR_NOT_FOUND');
+
+                const initialStudent = await tx.user.findFirst({
+                    where: { uuid, userType: 'STUDENT', isDeleted: false, schoolId },
+                    select: { id: true },
+                });
+                if (!initialStudent) throw new NotFoundException('STUDENT_NOT_FOUND');
+
+                // قفل تزامني مطابق لقفل الاشتراكات (schoolId, student.id)
+                await tx.$executeRawUnsafe(
+                    `SELECT pg_advisory_xact_lock($1::int4, $2::int4)`,
+                    schoolId,
+                    initialStudent.id,
+                );
+
+                // إعادة قراءة الطالب تحت القفل لمنع السباق (TOCTOU)
+                const student = await tx.user.findFirst({
+                    where: {
+                        id: initialStudent.id,
+                        userType: 'STUDENT',
+                        isDeleted: false,
+                        schoolId,
+                    },
+                    select: {
+                        id: true,
+                        uuid: true,
+                        name: true,
+                        code: true,
+                        isActive: true,
+                        lastLoginAt: true,
+                    },
+                });
+                if (!student) throw new NotFoundException('STUDENT_NOT_FOUND');
+
+                const now = new Date();
+                const preview = await this.computeDeletePreview(tx, student, schoolId, now);
+
+                if (preview.tier === 'BLOCKED_ACTIVE_PAID') {
+                    throw new ConflictException('STUDENT_HAS_ACTIVE_PAID_SUBSCRIPTION');
+                }
+                if (preview.tier === 'REQUIRES_CONFIRMATION' && !dto.confirmWithActivity) {
+                    throw new BadRequestException('DELETE_CONFIRMATION_REQUIRED');
+                }
+
+                // 1) جمع القيود وروابط أولياء الأمور والفترات التجريبية والأجهزة النشطة قبل التحديث لتسجيلها بدقة في AuditLog
+                const [activeEnrollments, activeParentLinks, activeTrialPeriods, activeDevices] =
+                    await Promise.all([
+                        tx.studentEnrollment.findMany({
+                            where: { studentId: student.id, isDeleted: false },
+                            select: { id: true },
+                        }),
+                        tx.parentStudent.findMany({
+                            where: { studentId: student.id, isDeleted: false },
+                            select: { id: true },
+                        }),
+                        tx.studentAccessPeriod.findMany({
+                            where: {
+                                schoolId,
+                                studentUserId: student.id,
+                                periodType: 'TRIAL',
+                                endedEarlyAt: null,
+                                expiresAt: { gt: now },
+                            },
+                            select: { id: true },
+                        }),
+                        tx.userDevice.findMany({
+                            where: { userId: student.id, isActive: true },
+                            select: { id: true },
+                        }),
+                    ]);
+
+                const deletedEnrollmentIds = activeEnrollments.map((e) => e.id);
+                const deletedParentLinkIds = activeParentLinks.map((p) => p.id);
+                const endedTrialPeriodIds = activeTrialPeriods.map((t) => t.id);
+                const deactivatedDeviceIds = activeDevices.map((d) => d.id);
+
+                // 2) الحذف المنطقي الذرّي للطالب والقيود والروابط مع الحفاظ على avatarMediaAssetId للاستعادة
+                await tx.user.update({
+                    where: { id: student.id },
+                    data: {
+                        isDeleted: true,
+                        deletedAt: now,
+                        isActive: false,
+                    },
+                });
+
+                if (deletedEnrollmentIds.length > 0) {
+                    await tx.studentEnrollment.updateMany({
+                        where: { id: { in: deletedEnrollmentIds } },
+                        data: {
+                            isDeleted: true,
+                            isCurrent: false,
+                            deletedAt: now,
+                        },
+                    });
+                }
+
+                if (deletedParentLinkIds.length > 0) {
+                    await tx.parentStudent.updateMany({
+                        where: { id: { in: deletedParentLinkIds } },
+                        data: {
+                            isDeleted: true,
+                            deletedAt: now,
+                        },
+                    });
+                }
+
+                // 3) إنهاء الجلسات وتعطيل الأجهزة النشطة فقط فوراً (مع حفظ IDs لاستعادتها لاحقاً دون فتح جهاز محظور مسبقاً)
+                const revokedSessions = await tx.authSession.updateMany({
+                    where: { userId: student.id, revokedAt: null },
+                    data: {
+                        revokedAt: now,
+                        revokeReason: 'ADMIN_REVOKE',
+                    },
+                });
+
+                if (deactivatedDeviceIds.length > 0) {
+                    await tx.userDevice.updateMany({
+                        where: { id: { in: deactivatedDeviceIds } },
+                        data: { isActive: false },
+                    });
+                }
+
+                // 4) إنهاء أي فترة تجريبية (TRIAL) نشطة مبكراً
+                if (endedTrialPeriodIds.length > 0) {
+                    await tx.studentAccessPeriod.updateMany({
+                        where: { id: { in: endedTrialPeriodIds } },
+                        data: { endedEarlyAt: now },
+                    });
+                }
+
+                // 5) تسجيل العملية كاملة في سجل التدقيق AuditLog
+                const trimmedReason = dto.reason?.trim() || null;
+                await tx.auditLog.create({
+                    data: {
+                        actorUserId: actor.id,
+                        schoolId,
+                        entityType: 'STUDENT',
+                        entityId: student.uuid,
+                        action: 'STUDENT_SOFT_DELETE',
+                        oldValues: {
+                            name: student.name,
+                            code: student.code,
+                            isActive: student.isActive,
+                            lastLoginAt: student.lastLoginAt?.toISOString() ?? null,
+                        },
+                        newValues: {
+                            isDeleted: true,
+                            isActive: false,
+                            deletedAt: now.toISOString(),
+                        },
+                        metadata: {
+                            tier: preview.tier,
+                            reason: trimmedReason,
+                            confirmWithActivity: Boolean(dto.confirmWithActivity),
+                            deletedEnrollmentIds,
+                            deletedParentLinkIds,
+                            endedTrialPeriodIds,
+                            deactivatedDeviceIds,
+                            revokedSessionsCount: revokedSessions.count,
+                            deactivatedDevicesCount: deactivatedDeviceIds.length,
+                            impactSummary: {
+                                completedLessonsCount: preview.completedLessonsCount,
+                                quizResultsCount: preview.quizResultsCount,
+                                answersCount: preview.answersCount,
+                                linkedParentsCount: preview.linkedParentsCount,
+                                hasPastPaidCode: preview.hasPastPaidCode,
+                            },
+                        },
+                    },
+                });
+
+                return {
+                    success: true,
+                    uuid: student.uuid,
+                    tier: preview.tier,
+                    deletedAt: now,
+                    revokedSessionsCount: revokedSessions.count,
+                    unlinkedParentsCount: deletedParentLinkIds.length,
+                };
+            },
+            { timeout: 15000 },
+        );
+    }
+
+    async restoreStudent(uuid: string, schoolId: number, actorUserUuid: string) {
+        if (!actorUserUuid) {
+            throw new ForbiddenException('ACTOR_NOT_FOUND');
+        }
+
+        return this.prisma.$transaction(
+            async (tx) => {
+                const actor = await tx.user.findFirst({
+                    where: { uuid: actorUserUuid, schoolId, isDeleted: false },
+                    select: { id: true },
+                });
+                if (!actor) throw new ForbiddenException('ACTOR_NOT_FOUND');
+
+                const initialStudent = await tx.user.findFirst({
+                    where: { uuid, userType: 'STUDENT', isDeleted: true, schoolId },
+                    select: { id: true },
+                });
+                if (!initialStudent) throw new NotFoundException('DELETED_STUDENT_NOT_FOUND');
+
+                await tx.$executeRawUnsafe(
+                    `SELECT pg_advisory_xact_lock($1::int4, $2::int4)`,
+                    schoolId,
+                    initialStudent.id,
+                );
+
+                const student = await tx.user.findFirst({
+                    where: {
+                        id: initialStudent.id,
+                        userType: 'STUDENT',
+                        isDeleted: true,
+                        schoolId,
+                    },
+                    select: {
+                        id: true,
+                        uuid: true,
+                        name: true,
+                        code: true,
+                        deletedAt: true,
+                    },
+                });
+                if (!student) throw new NotFoundException('DELETED_STUDENT_NOT_FOUND');
+
+                const deletedAt = student.deletedAt;
+                const restoreNow = new Date();
+
+                // 1) استعادة حساب الطالب
+                await tx.user.update({
+                    where: { id: student.id },
+                    data: {
+                        isDeleted: false,
+                        deletedAt: null,
+                        isActive: true,
+                    },
+                });
+
+                // 2) استعادة القيود التي حُذفت في نفس لحظة الحذف فقط (مع تجاهل قيد العام الحالي إن حُذفت شعبته/صفه ليُعاد قيده لاحقاً)
+                const restoredEnrollmentIds: number[] = [];
+                const skippedDeletedTargetEnrollmentIds: number[] = [];
+                let restoredCurrentEnrollmentId: number | null = null;
+                if (deletedAt) {
+                    const deletedEnrollments = await tx.studentEnrollment.findMany({
+                        where: {
+                            studentId: student.id,
+                            isDeleted: true,
+                            deletedAt,
+                        },
+                        include: {
+                            year: { select: { isCurrent: true, isDeleted: true } },
+                            grade: { select: { isActive: true, isDeleted: true } },
+                            section: { select: { isActive: true, isDeleted: true } },
+                        },
+                    });
+
+                    for (const enrollment of deletedEnrollments) {
+                        const targetExists =
+                            !enrollment.grade.isDeleted && !enrollment.section.isDeleted;
+
+                        // إذا حُذف الصف أو الشعبة بعد حذف الطالب في العام الحالي، نُبقي القيد محذوفاً حتى لا يظهر بشعبة محذوفة ويُعاد قيده بأمان عبر reEnroll
+                        if (!targetExists && enrollment.year.isCurrent && !enrollment.year.isDeleted) {
+                            skippedDeletedTargetEnrollmentIds.push(enrollment.id);
+                            continue;
+                        }
+
+                        const canBeCurrent =
+                            enrollment.status === 'ACTIVE' &&
+                            enrollment.year.isCurrent &&
+                            !enrollment.year.isDeleted &&
+                            enrollment.grade.isActive &&
+                            !enrollment.grade.isDeleted &&
+                            enrollment.section.isActive &&
+                            !enrollment.section.isDeleted;
+
+                        await tx.studentEnrollment.update({
+                            where: { id: enrollment.id },
+                            data: {
+                                isDeleted: false,
+                                deletedAt: null,
+                                isCurrent: canBeCurrent,
+                            },
+                        });
+                        restoredEnrollmentIds.push(enrollment.id);
+                        if (canBeCurrent) {
+                            restoredCurrentEnrollmentId = enrollment.id;
+                        }
+                    }
+                }
+
+                // 3) استعادة روابط أولياء الأمور غير المحذوفين التي حُذفت في نفس اللحظة فقط
+                const restoredParentLinkIds: number[] = [];
+                if (deletedAt) {
+                    const deletedParentLinks = await tx.parentStudent.findMany({
+                        where: {
+                            studentId: student.id,
+                            isDeleted: true,
+                            deletedAt,
+                            parent: { user: { isDeleted: false } },
+                        },
+                        select: { id: true },
+                    });
+
+                    if (deletedParentLinks.length > 0) {
+                        const ids = deletedParentLinks.map((l) => l.id);
+                        await tx.parentStudent.updateMany({
+                            where: { id: { in: ids } },
+                            data: {
+                                isDeleted: false,
+                                deletedAt: null,
+                            },
+                        });
+                        restoredParentLinkIds.push(...ids);
+                    }
+                }
+
+                // 4) إعادة تفعيل الأجهزة التي عُطّلت بسبب الحذف فقط (احتراماً لـ SEC-AUTH-06 دون فتح جهاز محظور مسبقاً)
+                const restoredDeviceIds: number[] = [];
+                const lastDeleteLog = await tx.auditLog.findFirst({
+                    where: {
+                        schoolId,
+                        entityType: 'STUDENT',
+                        entityId: student.uuid,
+                        action: 'STUDENT_SOFT_DELETE',
+                    },
+                    orderBy: { createdAt: 'desc' },
+                    select: { metadata: true },
+                });
+                const rawDeviceIds = (
+                    lastDeleteLog?.metadata as Record<string, unknown> | null
+                )?.deactivatedDeviceIds;
+                const candidateDeviceIds = Array.isArray(rawDeviceIds)
+                    ? rawDeviceIds.filter(
+                        (id): id is number =>
+                            typeof id === 'number' && Number.isInteger(id) && id > 0,
+                    )
+                    : [];
+
+                if (candidateDeviceIds.length > 0) {
+                    const devicesToRestore = await tx.userDevice.findMany({
+                        where: {
+                            id: { in: candidateDeviceIds },
+                            userId: student.id,
+                            isActive: false,
+                        },
+                        select: { id: true },
+                    });
+                    if (devicesToRestore.length > 0) {
+                        const ids = devicesToRestore.map((d) => d.id);
+                        await tx.userDevice.updateMany({
+                            where: { id: { in: ids } },
+                            data: { isActive: true },
+                        });
+                        restoredDeviceIds.push(...ids);
+                    }
+                }
+
+                // 5) استعادة ما تبقّى من الفترة التجريبية (TRIAL) التي أُنهيت لحظة الحذف إذا لم تنتهِ مدتها بعد
+                const restoredTrialPeriodIds: number[] = [];
+                if (deletedAt) {
+                    const endedTrials = await tx.studentAccessPeriod.findMany({
+                        where: {
+                            schoolId,
+                            studentUserId: student.id,
+                            periodType: 'TRIAL',
+                            endedEarlyAt: deletedAt,
+                            expiresAt: { gt: restoreNow },
+                        },
+                        select: { id: true },
+                    });
+                    if (endedTrials.length > 0) {
+                        const ids = endedTrials.map((t) => t.id);
+                        await tx.studentAccessPeriod.updateMany({
+                            where: { id: { in: ids } },
+                            data: { endedEarlyAt: null },
+                        });
+                        restoredTrialPeriodIds.push(...ids);
+                    }
+                }
+
+                // 6) تسجيل الاستعادة في سجل التدقيق AuditLog
+                await tx.auditLog.create({
+                    data: {
+                        actorUserId: actor.id,
+                        schoolId,
+                        entityType: 'STUDENT',
+                        entityId: student.uuid,
+                        action: 'STUDENT_RESTORE',
+                        oldValues: {
+                            isDeleted: true,
+                            deletedAt: deletedAt?.toISOString() ?? null,
+                        },
+                        newValues: {
+                            isDeleted: false,
+                            isActive: true,
+                            deletedAt: null,
+                        },
+                        metadata: {
+                            restoredEnrollmentIds,
+                            skippedDeletedTargetEnrollmentIds,
+                            restoredCurrentEnrollmentId,
+                            restoredParentLinkIds,
+                            restoredDeviceIds,
+                            restoredTrialPeriodIds,
+                        },
+                    },
+                });
+
+                return {
+                    success: true,
+                    uuid: student.uuid,
+                    restoredEnrollmentsCount: restoredEnrollmentIds.length,
+                    restoredCurrentEnrollment: restoredCurrentEnrollmentId !== null,
+                    restoredParentLinksCount: restoredParentLinkIds.length,
+                    restoredDevicesCount: restoredDeviceIds.length,
+                    restoredTrialPeriodsCount: restoredTrialPeriodIds.length,
+                };
+            },
+            { timeout: 15000 },
+        );
     }
 }

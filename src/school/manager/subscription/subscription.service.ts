@@ -76,6 +76,7 @@ export class SubscriptionService {
                         periodType: 'TRIAL',
                         endedEarlyAt: null,
                         expiresAt: { gt: now },
+                        student: { isDeleted: false },
                     },
                 }),
                 this.prisma.studentAccessPeriod.count({
@@ -84,6 +85,7 @@ export class SubscriptionService {
                         periodType: 'PAID',
                         endedEarlyAt: null,
                         expiresAt: { gt: now },
+                        student: { isDeleted: false },
                     },
                 }),
             ])

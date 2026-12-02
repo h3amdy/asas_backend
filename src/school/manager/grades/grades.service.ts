@@ -30,7 +30,17 @@ export class GradesService {
                     where: { isDeleted: false },
                     select: {
                         id: true, name: true, orderIndex: true,
-                        _count: { select: { enrollments: { where: { isDeleted: false, isCurrent: true } } } },
+                        _count: {
+                            select: {
+                                enrollments: {
+                                    where: {
+                                        isDeleted: false,
+                                        isCurrent: true,
+                                        student: { user: { isDeleted: false } },
+                                    },
+                                },
+                            },
+                        },
                     },
                 },
             },
@@ -203,7 +213,11 @@ export class GradesService {
         if (!grade) throw new NotFoundException('GRADE_NOT_FOUND');
 
         const hasSections = await this.prisma.section.count({
-            where: { gradeId, isDeleted: false, enrollments: { some: { isDeleted: false } } },
+            where: {
+                gradeId,
+                isDeleted: false,
+                enrollments: { some: { isDeleted: false, student: { user: { isDeleted: false } } } },
+            },
         });
         if (hasSections > 0) throw new BadRequestException('GRADE_HAS_STUDENTS');
 
@@ -232,7 +246,17 @@ export class GradesService {
             where: { gradeId, isDeleted: false },
             orderBy: { orderIndex: 'asc' },
             include: {
-                _count: { select: { enrollments: { where: { isDeleted: false, isCurrent: true } } } },
+                _count: {
+                    select: {
+                        enrollments: {
+                            where: {
+                                isDeleted: false,
+                                isCurrent: true,
+                                student: { user: { isDeleted: false } },
+                            },
+                        },
+                    },
+                },
             },
         });
     }
@@ -302,7 +326,12 @@ export class GradesService {
         if (!section) throw new NotFoundException('SECTION_NOT_FOUND');
 
         const hasStudents = await this.prisma.studentEnrollment.count({
-            where: { sectionId, isDeleted: false, isCurrent: true },
+            where: {
+                sectionId,
+                isDeleted: false,
+                isCurrent: true,
+                student: { user: { isDeleted: false } },
+            },
         });
         if (hasStudents > 0) throw new BadRequestException('SECTION_HAS_STUDENTS');
 
@@ -327,7 +356,17 @@ export class GradesService {
         return this.prisma.section.findFirst({
             where: { id: sectionId },
             include: {
-                _count: { select: { enrollments: { where: { isDeleted: false, isCurrent: true } } } },
+                _count: {
+                    select: {
+                        enrollments: {
+                            where: {
+                                isDeleted: false,
+                                isCurrent: true,
+                                student: { user: { isDeleted: false } },
+                            },
+                        },
+                    },
+                },
             },
         });
     }

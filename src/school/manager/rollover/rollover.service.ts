@@ -86,7 +86,12 @@ export class RolloverService {
                 _count: {
                     select: {
                         enrollments: {
-                            where: { yearId: currentYear.id, isCurrent: true, isDeleted: false },
+                            where: {
+                                yearId: currentYear.id,
+                                isCurrent: true,
+                                isDeleted: false,
+                                student: { user: { isDeleted: false } },
+                            },
                         },
                     },
                 },
@@ -142,7 +147,12 @@ export class RolloverService {
                     orderBy: { orderIndex: 'asc' },
                     include: {
                         enrollments: {
-                            where: { yearId: currentYear.id, isCurrent: true, isDeleted: false },
+                            where: {
+                                yearId: currentYear.id,
+                                isCurrent: true,
+                                isDeleted: false,
+                                student: { user: { isDeleted: false } },
+                            },
                             include: {
                                 student: {
                                     include: { user: true },
@@ -217,6 +227,7 @@ export class RolloverService {
                     isCurrent: true,
                     isDeleted: false,
                     grade: { schoolId },
+                    student: { user: { isDeleted: false } },
                 },
             });
 
@@ -463,6 +474,7 @@ export class RolloverService {
                         isCurrent: true,
                         isDeleted: false,
                         grade: { schoolId },
+                        student: { user: { isDeleted: false } },
                     },
                     include: {
                         section: { select: { orderIndex: true } },

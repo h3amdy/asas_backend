@@ -164,3 +164,16 @@ export class ToggleActiveDto {
     @IsBoolean()
     isActive!: boolean;
 }
+
+// ─── Safe Student Soft Delete ─────────────────────────────────
+
+export class DeleteStudentDto {
+    @IsOptional()
+    @IsBoolean()
+    confirmWithActivity?: boolean;
+
+    @IsOptional()
+    @IsString()
+    @MaxLength(300)
+    reason?: string;
+}

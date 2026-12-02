@@ -1,12 +1,13 @@
 // src/school/manager/students/students.controller.ts
 import {
-    Body, Controller, Get, Param, Patch, Post, Query, Req, UseGuards,
+    Body, Controller, Delete, Get, Param, Patch, Post, Query, Req, UseGuards,
 } from '@nestjs/common';
 import { StudentsService } from './students.service';
 import {
     CreateStudentDto, UpdateStudentDto,
     SectionTransferDto, GradeTransferDto,
     DropEnrollmentDto, ReEnrollDto, ResetPasswordDto, ToggleActiveDto,
+    DeleteStudentDto,
 } from './dto/students.dto';
 import { SchoolJwtAuthGuard } from '../../auth/guards/school-jwt-auth.guard';
 import { SchoolContextGuard } from '../../common/guards/school-context.guard';
@@ -144,5 +145,35 @@ export class StudentsController {
     @Get(':uuid/credentials')
     getCredentials(@Req() req: any, @Param('uuid') uuid: string) {
         return this.service.getCredentials(uuid, req.schoolContext.id);
+    }
+
+    // ─── Safe Student Soft Delete & Restore ──────────────────
+
+    @Get(':uuid/delete-preview')
+    getDeletePreview(@Req() req: any, @Param('uuid') uuid: string) {
+        return this.service.getDeletePreview(uuid, req.schoolContext.id);
+    }
+
+    @Delete(':uuid')
+    deleteStudent(
+        @Req() req: any,
+        @Param('uuid') uuid: string,
+        @Body() dto?: DeleteStudentDto,
+    ) {
+        return this.service.deleteStudent(
+            uuid,
+            req.schoolContext.id,
+            req.user?.sub,
+            dto ?? {},
+        );
+    }
+
+    @Post(':uuid/restore')
+    restoreStudent(@Req() req: any, @Param('uuid') uuid: string) {
+        return this.service.restoreStudent(
+            uuid,
+            req.schoolContext.id,
+            req.user?.sub,
+        );
     }
 }

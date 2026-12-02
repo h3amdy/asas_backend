@@ -409,6 +409,7 @@ export class ImportsService {
                             yearId: currentYear.id,
                             gradeId: grade.id,
                             sectionId: sectionId,
+                            isDeleted: false,
                             student: {
                                 user: {
                                     name: studentName,
