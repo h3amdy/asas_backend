@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { StudentsController } from './students.controller';
 import { StudentsService } from './students.service';
+import { StudentSubscriptionService } from '../../student/subscription/student-subscription.service';
 
 interface MockStudentState {
     id?: number;
@@ -28,6 +29,7 @@ interface MockStudentState {
     trialPeriods?: { id: number }[];
     activeDevices?: { id: number }[];
     lastDeleteLogMetadata?: Record<string, unknown> | null;
+    lastDeleteLogOldValues?: Record<string, unknown> | null;
     revokedSessionsCount?: number;
     deactivatedDevicesCount?: number;
     actorFound?: boolean;
@@ -137,8 +139,12 @@ function createDeleteTestHarness(state: MockStudentState = {}) {
             findFirst: jest
                 .fn()
                 .mockResolvedValue(
-                    state.lastDeleteLogMetadata !== undefined
-                        ? { metadata: state.lastDeleteLogMetadata }
+                    state.lastDeleteLogMetadata !== undefined ||
+                        state.lastDeleteLogOldValues !== undefined
+                        ? {
+                            oldValues: state.lastDeleteLogOldValues ?? null,
+                            metadata: state.lastDeleteLogMetadata ?? null,
+                        }
                         : null,
                 ),
             create: jest.fn().mockResolvedValue({ id: 1 }),
@@ -292,6 +298,10 @@ describe('StudentsService Safe Soft Delete & Restore', () => {
                 where: { id: { in: [700] } },
                 data: { isActive: false },
             });
+            // Lock-hierarchy guarantee (user_devices before auth_sessions)
+            expect(tx.userDevice.updateMany.mock.invocationCallOrder[0]).toBeLessThan(
+                tx.authSession.updateMany.mock.invocationCallOrder[0],
+            );
 
             // Active trial ended early
             expect(tx.studentAccessPeriod.updateMany).toHaveBeenCalledWith({
@@ -436,6 +446,7 @@ describe('StudentsService Safe Soft Delete & Restore', () => {
                 uuid: 'stu-uuid-42',
                 restoredEnrollmentsCount: 3,
                 restoredCurrentEnrollment: true,
+                needsReEnrollment: false,
                 restoredParentLinksCount: 1,
                 restoredDevicesCount: 1,
                 restoredTrialPeriodsCount: 1,
@@ -500,6 +511,106 @@ describe('StudentsService Safe Soft Delete & Restore', () => {
             await expect(
                 service.restoreStudent('stu-uuid-42', 10, 'admin-uuid-1'),
             ).rejects.toThrow(NotFoundException);
+        });
+
+        it('preserves oldValues.isActive=false and reports needsReEnrollment when current section was deleted or deactivated', async () => {
+            const deletedAt = new Date('2026-12-01T12:00:00.000Z');
+            const { service, tx } = createDeleteTestHarness({
+                deletedAt,
+                lastDeleteLogOldValues: { isActive: false },
+                lastDeleteLogMetadata: { deactivatedDeviceIds: [] },
+            });
+
+            tx.studentEnrollment.findMany.mockResolvedValue([
+                {
+                    id: 21,
+                    status: 'ACTIVE',
+                    year: { isCurrent: true, isDeleted: false },
+                    grade: { isActive: true, isDeleted: false },
+                    section: { isActive: false, isDeleted: false },
+                },
+            ]);
+
+            const res = await service.restoreStudent('stu-uuid-42', 10, 'admin-uuid-1');
+
+            expect(res).toEqual({
+                success: true,
+                uuid: 'stu-uuid-42',
+                restoredEnrollmentsCount: 0,
+                restoredCurrentEnrollment: false,
+                needsReEnrollment: true,
+                restoredParentLinksCount: 0,
+                restoredDevicesCount: 0,
+                restoredTrialPeriodsCount: 0,
+            });
+
+            expect(tx.user.update).toHaveBeenCalledWith({
+                where: { id: 42 },
+                data: { isDeleted: false, deletedAt: null, isActive: false },
+            });
+            expect(tx.studentEnrollment.update).not.toHaveBeenCalled();
+            expect(tx.auditLog.create).toHaveBeenCalledWith({
+                data: expect.objectContaining({
+                    action: 'STUDENT_RESTORE',
+                    newValues: { isDeleted: false, deletedAt: null, isActive: false },
+                    metadata: expect.objectContaining({
+                        skippedDeletedTargetEnrollmentIds: [21],
+                        restoredCurrentEnrollmentId: null,
+                    }),
+                }),
+            });
+        });
+    });
+
+    describe('StudentSubscriptionService.activateCode TOCTOU guard', () => {
+        it('rejects with NotFoundException and does not touch ActivationCode when student was soft-deleted before lock acquisition', async () => {
+            const txMock: any = {
+                $executeRawUnsafe: jest.fn().mockResolvedValue(1),
+                user: {
+                    findFirst: jest.fn().mockResolvedValue(null),
+                },
+                studentAccessPeriod: { findFirst: jest.fn() },
+                activationCode: { findFirst: jest.fn() },
+            };
+            const prismaMock: any = {
+                user: {
+                    findFirst: jest.fn().mockResolvedValue({ id: 42, uuid: 'stu-uuid-42' }),
+                },
+                $transaction: jest.fn().mockImplementation(async (cb: any) => cb(txMock)),
+            };
+
+            const subService = new StudentSubscriptionService(
+                prismaMock,
+                {
+                    computeRequestHash: jest.fn(),
+                    acquireOrReturn: jest.fn().mockResolvedValue(null),
+                    markCompletedTx: jest.fn(),
+                    markFailedBusiness: jest.fn(),
+                    markFailedTransient: jest.fn(),
+                } as any,
+                { computeAllVersionHashes: jest.fn() } as any,
+            );
+
+            await expect(
+                subService.activateCode(10, 'stu-uuid-42', { code: 'ABCD-EFGH' }),
+            ).rejects.toThrow(NotFoundException);
+
+            expect(txMock.$executeRawUnsafe).toHaveBeenCalledWith(
+                'SELECT pg_advisory_xact_lock($1::int4, $2::int4)',
+                10,
+                42,
+            );
+            expect(txMock.user.findFirst).toHaveBeenCalledWith({
+                where: {
+                    id: 42,
+                    schoolId: 10,
+                    userType: 'STUDENT',
+                    isDeleted: false,
+                    isActive: true,
+                },
+                select: { id: true },
+            });
+            expect(txMock.activationCode.findFirst).not.toHaveBeenCalled();
         });
     });
 

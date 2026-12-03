@@ -329,7 +329,10 @@ export class StudentsService {
                             },
                         },
                         parentLinks: {
-                            where: { isDeleted: false },
+                            where: {
+                                isDeleted: false,
+                                parent: { user: { isDeleted: false } },
+                            },
                             include: {
                                 parent: {
                                     include: {
@@ -882,7 +885,14 @@ export class StudentsService {
                     });
                 }
 
-                // 3) إنهاء الجلسات وتعطيل الأجهزة النشطة فقط فوراً (مع حفظ IDs لاستعادتها لاحقاً دون فتح جهاز محظور مسبقاً)
+                // 3) تعطيل الأجهزة النشطة أولاً ثم إنهاء الجلسات (موافقةً لترتيب الأقفال user_devices -> auth_sessions في SessionsService)
+                if (deactivatedDeviceIds.length > 0) {
+                    await tx.userDevice.updateMany({
+                        where: { id: { in: deactivatedDeviceIds } },
+                        data: { isActive: false },
+                    });
+                }
+
                 const revokedSessions = await tx.authSession.updateMany({
                     where: { userId: student.id, revokedAt: null },
                     data: {
@@ -890,13 +900,6 @@ export class StudentsService {
                         revokeReason: 'ADMIN_REVOKE',
                     },
                 });
-
-                if (deactivatedDeviceIds.length > 0) {
-                    await tx.userDevice.updateMany({
-                        where: { id: { in: deactivatedDeviceIds } },
-                        data: { isActive: false },
-                    });
-                }
 
                 // 4) إنهاء أي فترة تجريبية (TRIAL) نشطة مبكراً
                 if (endedTrialPeriodIds.length > 0) {
@@ -1005,17 +1008,34 @@ export class StudentsService {
                 const deletedAt = student.deletedAt;
                 const restoreNow = new Date();
 
-                // 1) استعادة حساب الطالب
+                // جلب آخر سجل حذف لاستعادة حالة isActive الأصلية وقائمة الأجهزة المعطّلة بسبب الحذف فقط
+                const lastDeleteLog = await tx.auditLog.findFirst({
+                    where: {
+                        schoolId,
+                        entityType: 'STUDENT',
+                        entityId: student.uuid,
+                        action: 'STUDENT_SOFT_DELETE',
+                    },
+                    orderBy: { createdAt: 'desc' },
+                    select: { oldValues: true, metadata: true },
+                });
+                const oldIsActive = (
+                    lastDeleteLog?.oldValues as Record<string, unknown> | null
+                )?.isActive;
+                const restoredIsActive =
+                    typeof oldIsActive === 'boolean' ? oldIsActive : true;
+
+                // 1) استعادة حساب الطالب بالحالة النشطة التي كان عليها قبل الحذف
                 await tx.user.update({
                     where: { id: student.id },
                     data: {
                         isDeleted: false,
                         deletedAt: null,
-                        isActive: true,
+                        isActive: restoredIsActive,
                     },
                 });
 
-                // 2) استعادة القيود التي حُذفت في نفس لحظة الحذف فقط (مع تجاهل قيد العام الحالي إن حُذفت شعبته/صفه ليُعاد قيده لاحقاً)
+                // 2) استعادة القيود التي حُذفت في نفس لحظة الحذف فقط (مع تجاهل قيد العام الحالي إن حُذفت أو عُطّلت شعبته/صفه ليُعاد قيده لاحقاً)
                 const restoredEnrollmentIds: number[] = [];
                 const skippedDeletedTargetEnrollmentIds: number[] = [];
                 let restoredCurrentEnrollmentId: number | null = null;
@@ -1036,21 +1056,25 @@ export class StudentsService {
                     for (const enrollment of deletedEnrollments) {
                         const targetExists =
                             !enrollment.grade.isDeleted && !enrollment.section.isDeleted;
+                        const targetActive =
+                            enrollment.grade.isActive && enrollment.section.isActive;
+                        const isCurrentYear =
+                            enrollment.year.isCurrent && !enrollment.year.isDeleted;
 
-                        // إذا حُذف الصف أو الشعبة بعد حذف الطالب في العام الحالي، نُبقي القيد محذوفاً حتى لا يظهر بشعبة محذوفة ويُعاد قيده بأمان عبر reEnroll
-                        if (!targetExists && enrollment.year.isCurrent && !enrollment.year.isDeleted) {
+                        // إذا حُذف الصف/الشعبة أو عُطّل لقيد العام الحالي ACTIVE، نُبقيه محذوفاً حتى لا يظهر ACTIVE بشعبة غير صالحة أو isCurrent=false
+                        if (
+                            isCurrentYear &&
+                            (!targetExists || (enrollment.status === 'ACTIVE' && !targetActive))
+                        ) {
                             skippedDeletedTargetEnrollmentIds.push(enrollment.id);
                             continue;
                         }
 
                         const canBeCurrent =
                             enrollment.status === 'ACTIVE' &&
-                            enrollment.year.isCurrent &&
-                            !enrollment.year.isDeleted &&
-                            enrollment.grade.isActive &&
-                            !enrollment.grade.isDeleted &&
-                            enrollment.section.isActive &&
-                            !enrollment.section.isDeleted;
+                            isCurrentYear &&
+                            targetExists &&
+                            targetActive;
 
                         await tx.studentEnrollment.update({
                             where: { id: enrollment.id },
@@ -1095,16 +1119,6 @@ export class StudentsService {
 
                 // 4) إعادة تفعيل الأجهزة التي عُطّلت بسبب الحذف فقط (احتراماً لـ SEC-AUTH-06 دون فتح جهاز محظور مسبقاً)
                 const restoredDeviceIds: number[] = [];
-                const lastDeleteLog = await tx.auditLog.findFirst({
-                    where: {
-                        schoolId,
-                        entityType: 'STUDENT',
-                        entityId: student.uuid,
-                        action: 'STUDENT_SOFT_DELETE',
-                    },
-                    orderBy: { createdAt: 'desc' },
-                    select: { metadata: true },
-                });
                 const rawDeviceIds = (
                     lastDeleteLog?.metadata as Record<string, unknown> | null
                 )?.deactivatedDeviceIds;
@@ -1171,7 +1185,7 @@ export class StudentsService {
                         },
                         newValues: {
                             isDeleted: false,
-                            isActive: true,
+                            isActive: restoredIsActive,
                             deletedAt: null,
                         },
                         metadata: {
@@ -1190,6 +1204,7 @@ export class StudentsService {
                     uuid: student.uuid,
                     restoredEnrollmentsCount: restoredEnrollmentIds.length,
                     restoredCurrentEnrollment: restoredCurrentEnrollmentId !== null,
+                    needsReEnrollment: restoredCurrentEnrollmentId === null,
                     restoredParentLinksCount: restoredParentLinkIds.length,
                     restoredDevicesCount: restoredDeviceIds.length,
                     restoredTrialPeriodsCount: restoredTrialPeriodIds.length,

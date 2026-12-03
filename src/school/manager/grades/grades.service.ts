@@ -209,23 +209,25 @@ export class GradesService {
     }
 
     async deleteGrade(schoolId: number, gradeId: number) {
-        const grade = await this.prisma.schoolGrade.findFirst({ where: { id: gradeId, schoolId, isDeleted: false } });
-        if (!grade) throw new NotFoundException('GRADE_NOT_FOUND');
+        return this.prisma.$transaction(async (tx) => {
+            const grade = await tx.schoolGrade.findFirst({ where: { id: gradeId, schoolId, isDeleted: false } });
+            if (!grade) throw new NotFoundException('GRADE_NOT_FOUND');
 
-        const hasSections = await this.prisma.section.count({
-            where: {
-                gradeId,
-                isDeleted: false,
-                enrollments: { some: { isDeleted: false, student: { user: { isDeleted: false } } } },
-            },
-        });
-        if (hasSections > 0) throw new BadRequestException('GRADE_HAS_STUDENTS');
+            const hasSections = await tx.section.count({
+                where: {
+                    gradeId,
+                    isDeleted: false,
+                    enrollments: { some: { isDeleted: false, student: { user: { isDeleted: false } } } },
+                },
+            });
+            if (hasSections > 0) throw new BadRequestException('GRADE_HAS_STUDENTS');
 
-        await this.prisma.schoolGrade.update({
-            where: { id: gradeId },
-            data: { isDeleted: true, deletedAt: new Date() },
+            await tx.schoolGrade.update({
+                where: { id: gradeId },
+                data: { isDeleted: true, deletedAt: new Date() },
+            });
+            return { success: true };
         });
-        return { success: true };
     }
 
     async toggleGradeActive(schoolId: number, gradeId: number, isActive: boolean) {
@@ -320,26 +322,28 @@ export class GradesService {
     }
 
     async deleteSection(schoolId: number, sectionId: number) {
-        const section = await this.prisma.section.findFirst({
-            where: { id: sectionId, isDeleted: false, grade: { schoolId, isDeleted: false } },
-        });
-        if (!section) throw new NotFoundException('SECTION_NOT_FOUND');
+        return this.prisma.$transaction(async (tx) => {
+            const section = await tx.section.findFirst({
+                where: { id: sectionId, isDeleted: false, grade: { schoolId, isDeleted: false } },
+            });
+            if (!section) throw new NotFoundException('SECTION_NOT_FOUND');
 
-        const hasStudents = await this.prisma.studentEnrollment.count({
-            where: {
-                sectionId,
-                isDeleted: false,
-                isCurrent: true,
-                student: { user: { isDeleted: false } },
-            },
-        });
-        if (hasStudents > 0) throw new BadRequestException('SECTION_HAS_STUDENTS');
+            const hasStudents = await tx.studentEnrollment.count({
+                where: {
+                    sectionId,
+                    isDeleted: false,
+                    isCurrent: true,
+                    student: { user: { isDeleted: false } },
+                },
+            });
+            if (hasStudents > 0) throw new BadRequestException('SECTION_HAS_STUDENTS');
 
-        await this.prisma.section.update({
-            where: { id: sectionId },
-            data: { isDeleted: true, deletedAt: new Date() },
+            await tx.section.update({
+                where: { id: sectionId },
+                data: { isDeleted: true, deletedAt: new Date() },
+            });
+            return { success: true };
         });
-        return { success: true };
     }
 
     async toggleSectionActive(schoolId: number, sectionId: number, isActive: boolean) {

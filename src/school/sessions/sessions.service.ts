@@ -2,7 +2,7 @@
 
 
 
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -243,6 +243,20 @@ export class SessionsService {
         refreshTokenPlain: string;
     }) {
         const runInTx = async (tx?: Prisma.TransactionClient) => {
+            const db = tx ?? this.prisma;
+            if (typeof db.user?.findFirst === 'function') {
+                const freshUser = await db.user.findFirst({
+                    where: { id: params.userId, isDeleted: false },
+                    select: { id: true, isActive: true },
+                });
+                if (!freshUser) {
+                    throw new UnauthorizedException(SCHOOL_AUTH_ERRORS.INVALID_CREDENTIALS);
+                }
+                if (!freshUser.isActive) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.USER_INACTIVE);
+                }
+            }
+
             const device = await this.upsertDevice(
                 {
                     userId: params.userId,

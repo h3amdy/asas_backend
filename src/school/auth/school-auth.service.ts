@@ -177,8 +177,8 @@ export class SchoolAuthService {
       refreshTokenPlain: refreshPlain,
     });
 
-    await this.prisma.user.update({
-      where: { id: user.id },
+    await this.prisma.user.updateMany({
+      where: { id: user.id, isDeleted: false },
       data: { lastLoginAt: new Date() },
     });
 

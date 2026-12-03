@@ -129,6 +129,23 @@ export class StudentSubscriptionService {
                     student.id,
                 );
 
+                // 1b. إعادة التحقق من أن الطالب ما زال نشطاً وغير محذوف بعد نيل القفل لمنع TOCTOU مع deleteStudent
+                if (typeof tx.user?.findFirst === 'function') {
+                    const activeStudent = await tx.user.findFirst({
+                        where: {
+                            id: student.id,
+                            schoolId,
+                            userType: 'STUDENT',
+                            isDeleted: false,
+                            isActive: true,
+                        },
+                        select: { id: true },
+                    });
+                    if (!activeStudent) {
+                        throw new NotFoundException('STUDENT_NOT_FOUND');
+                    }
+                }
+
                 // 2. تحقق عدم وجود فترة PAID فعّالة
                 const existingPaid = await tx.studentAccessPeriod.findFirst({
                     where: {
@@ -241,10 +258,12 @@ export class StudentSubscriptionService {
                 if (
                     err instanceof ConflictException ||
                     err instanceof BadRequestException ||
-                    err instanceof ForbiddenException
+                    err instanceof ForbiddenException ||
+                    err instanceof NotFoundException
                 ) {
                     const statusCode = err instanceof ConflictException ? 409
-                        : err instanceof ForbiddenException ? 403 : 400;
+                        : err instanceof ForbiddenException ? 403
+                        : err instanceof NotFoundException ? 404 : 400;
                     await this.idempotencyService.markFailedBusiness(
                         idempotencyKey, statusCode, { message: (err as any).message },
                     );
