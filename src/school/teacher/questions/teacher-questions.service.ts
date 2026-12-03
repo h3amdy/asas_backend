@@ -305,8 +305,21 @@ export class TeacherQuestionsService {
         schoolId: number,
         userUuid: string,
         lessonUuid: string,
+        includeDetails = false,
     ) {
         const { lesson } = await this.assertTeacherOwnsLesson(schoolId, userUuid, lessonUuid);
+
+        if (includeDetails) {
+            const questions = await this.prisma.question.findMany({
+                where: { templateId: lesson.id, isDeleted: false },
+                orderBy: { orderIndex: 'asc' },
+                include: this.questionDetailInclude,
+            });
+
+            return {
+                questions: questions.map((q) => this.formatQuestion(q)),
+            };
+        }
 
         const questions = await this.prisma.question.findMany({
             where: { templateId: lesson.id, isDeleted: false },

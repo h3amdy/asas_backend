@@ -7,6 +7,7 @@ import {
     Param,
     Patch,
     Post,
+    Query,
     Req,
     UseGuards,
 } from '@nestjs/common';
@@ -39,11 +40,15 @@ export class TeacherQuestionsController {
     getQuestions(
         @Req() req: any,
         @Param('lessonUuid') lessonUuid: string,
+        @Query('includeDetails') includeDetails?: string,
     ) {
+        const withDetails =
+            includeDetails === 'true' || includeDetails === '1';
         return this.service.getQuestions(
             req.schoolContext.id,
             req.user.sub,
             lessonUuid,
+            withDetails,
         );
     }
 
