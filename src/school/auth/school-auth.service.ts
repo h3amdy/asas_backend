@@ -10,6 +10,10 @@ import { SCHOOL_AUTH_JWT, SCHOOL_AUTH_ERRORS } from './constants';
 import { randomToken } from './utils/crypto.util';
 import { SCHOOL_LOGIN_ROLES, parseUserCode } from '../../common/user-code/user-code.policy';
 import { LoginLockoutService } from './login-lockout.service';
+import {
+  normalizeArabicDigits,
+  normalizePasswordInput,
+} from '../../common/security/password-policy.util';
 
 /**
  * hash ثابت يُقارن به عند عدم وجود المستخدم، حتى يستغرق الرد نفس زمن bcrypt تقريباً
@@ -118,7 +122,7 @@ export class SchoolAuthService {
     },
     context?: { clientIp?: string },
   ) {
-    const code = parseUserCode(input.identifier);
+    const code = parseUserCode(normalizeArabicDigits(input.identifier ?? ''));
     const clientIp = context?.clientIp ?? 'unknown';
 
     // 🛡️ SEC-NUM-01: فحص القفل المؤقت قبل استعلام user أو bcrypt (مطبّق بالتساوي للموجود وغير الموجود)
@@ -149,7 +153,11 @@ export class SchoolAuthService {
       });
 
     const school = user?.school && !user.school.isDeleted ? user.school : null;
-    const passwordOk = await bcrypt.compare(input.password ?? '', user?.passwordHash ?? TIMING_DUMMY_HASH);
+    const normalizedPassword = normalizePasswordInput(input.password ?? '');
+    const passwordOk = await bcrypt.compare(
+      normalizedPassword,
+      user?.passwordHash ?? TIMING_DUMMY_HASH,
+    );
     const schoolScopeOk = !input.schoolUuid || school?.uuid === input.schoolUuid;
 
     if (!user || !school || !passwordOk || !schoolScopeOk) {

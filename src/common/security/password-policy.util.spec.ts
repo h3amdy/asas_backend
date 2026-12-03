@@ -1,6 +1,8 @@
 import * as bcrypt from 'bcrypt';
 import { BadRequestException } from '@nestjs/common';
 import { UserType } from '@prisma/client';
+import { plainToInstance } from 'class-transformer';
+import { validate } from 'class-validator';
 import {
   generateNumericTempPassword,
   getMinPasswordLengthForRole,
@@ -12,6 +14,9 @@ import { ProfileService } from '../../school/profile/profile.service';
 import { SchoolsService } from '../../owner/schools/schools.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UserCodeGeneratorService } from '../user-code/user-code-generator.service';
+import { CreateStudentDto } from '../../school/manager/students/dto/students.dto';
+import { CompleteRegistrationDto } from '../../public/student-registration/dto/complete-registration.dto';
+import { ChangeMyPasswordDto } from '../../school/profile/dto/change-password.dto';
 
 describe('Password Policy & Unified Numeric Generator (Phase 1)', () => {
   describe('normalizeArabicDigits & normalizePasswordInput', () => {
@@ -250,6 +255,108 @@ describe('Password Policy & Unified Numeric Generator (Phase 1)', () => {
           revokeReason: 'PASSWORD_CHANGED',
         },
       });
+    });
+  });
+
+  describe('ProfileService.getMe & DTO Password Hardening', () => {
+    it('returns mustChangePassword in ProfileService.getMe()', async () => {
+      const prismaMock = {
+        user: {
+          findFirst: jest
+            .fn()
+            .mockResolvedValueOnce({
+              uuid: 'u-1',
+              userType: UserType.STUDENT,
+              code: 2261431,
+              name: 'طالب',
+              displayName: 'طالب',
+              gender: 'MALE',
+              phone: null,
+              email: null,
+              province: null,
+              district: null,
+              addressArea: null,
+              addressDetails: null,
+              mustChangePassword: true,
+              updatedAt: new Date(),
+              avatarMediaAsset: null,
+            })
+            .mockResolvedValueOnce({
+              uuid: 'u-1',
+              userType: UserType.STUDENT,
+              code: 2261431,
+              name: 'طالب',
+              displayName: 'طالب',
+              gender: 'MALE',
+              phone: null,
+              email: null,
+              province: null,
+              district: null,
+              addressArea: null,
+              addressDetails: null,
+              mustChangePassword: false,
+              updatedAt: new Date(),
+              avatarMediaAsset: null,
+            }),
+        },
+      };
+      const service = new ProfileService(prismaMock as unknown as PrismaService);
+
+      const first = await service.getMe('u-1');
+      expect(first.mustChangePassword).toBe(true);
+
+      const second = await service.getMe('u-1');
+      expect(second.mustChangePassword).toBe(false);
+    });
+
+    it('CreateStudentDto rejects whitespace-only/padded-short passwords and normalizes grouped Arabic digits', async () => {
+      const blankDto = plainToInstance(CreateStudentDto, {
+        name: 'طالب تجريبي',
+        password: '      ',
+        gradeId: 1,
+        sectionId: 1,
+      });
+      expect(await validate(blankDto)).not.toHaveLength(0);
+
+      const paddedShortDto = plainToInstance(CreateStudentDto, {
+        name: 'طالب تجريبي',
+        password: '  12  ',
+        gradeId: 1,
+        sectionId: 1,
+      });
+      expect(await validate(paddedShortDto)).not.toHaveLength(0);
+
+      const arabicDto = plainToInstance(CreateStudentDto, {
+        name: 'طالب تجريبي',
+        password: ' ٤٨٢٩-١٧٥٣ ',
+        gradeId: 1,
+        sectionId: 1,
+      });
+      expect(await validate(arabicDto)).toHaveLength(0);
+      expect(arabicDto.password).toBe('48291753');
+    });
+
+    it('CompleteRegistrationDto normalizes Arabic-Indic password digits', async () => {
+      const dto = plainToInstance(CompleteRegistrationDto, {
+        registrationToken: 'tok-123',
+        name: 'طالب',
+        gender: 'MALE',
+        provinceId: 1,
+        districtId: 1,
+        gradeId: 1,
+        password: '٤٩٢٧١٥',
+      });
+      expect(await validate(dto)).toHaveLength(0);
+      expect(dto.password).toBe('492715');
+    });
+
+    it('ChangeMyPasswordDto rejects passwords exceeding 72 UTF-8 bytes', async () => {
+      const dto = plainToInstance(ChangeMyPasswordDto, {
+        oldPassword: '48291753',
+        newPassword: 'أ'.repeat(40), // 80 UTF-8 bytes > 72
+      });
+      const errors = await validate(dto);
+      expect(errors.some((e) => e.property === 'newPassword')).toBe(true);
     });
   });
 });

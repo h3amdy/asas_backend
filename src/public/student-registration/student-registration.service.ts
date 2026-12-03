@@ -23,6 +23,7 @@ import { CompleteWithoutOtpDto } from './dto/complete-without-otp.dto';
 import { PhoneRateLimiterService } from './phone-rate-limiter.service';
 import { SubscriptionTrialService } from '../../school/common/subscription/subscription-trial.service';
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
+import { normalizePasswordInput } from '../../common/security/password-policy.util';
 
 // ─── Internal shared types ────────────────────────────────────
 
@@ -521,7 +522,8 @@ export class StudentRegistrationService {
     });
 
     // ── Step 3: Password hash (CPU intensive — outside transaction) ──
-    const passwordHash = await bcrypt.hash(dto.password, 10);
+    const normalizedPassword = normalizePasswordInput(dto.password);
+    const passwordHash = await bcrypt.hash(normalizedPassword, 10);
 
     // ── Step 4: Atomic transaction ──
     const registrationResult = await this.executeRegistrationTransaction(
@@ -532,7 +534,7 @@ export class StudentRegistrationService {
         provinceId: dto.provinceId,
         districtId: dto.districtId,
         gradeId: dto.gradeId,
-        password: dto.password,
+        password: normalizedPassword,
         externalSchoolName: dto.externalSchoolName,
       },
       preconditions,
@@ -570,7 +572,8 @@ export class StudentRegistrationService {
     });
 
     // ── Password hash (outside transaction) ──
-    const passwordHash = await bcrypt.hash(dto.password, 10);
+    const normalizedPassword = normalizePasswordInput(dto.password);
+    const passwordHash = await bcrypt.hash(normalizedPassword, 10);
 
     // ── Atomic transaction (بدون otpId) ──
     const registrationResult = await this.executeRegistrationTransaction(
@@ -581,7 +584,7 @@ export class StudentRegistrationService {
         provinceId: dto.provinceId,
         districtId: dto.districtId,
         gradeId: dto.gradeId,
-        password: dto.password,
+        password: normalizedPassword,
         externalSchoolName: dto.externalSchoolName,
       },
       preconditions,

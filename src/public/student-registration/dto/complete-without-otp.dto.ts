@@ -1,6 +1,7 @@
 // src/public/student-registration/dto/complete-without-otp.dto.ts
 import { IsString, IsNotEmpty, IsInt, IsIn, MinLength, Matches, MaxLength, IsOptional } from 'class-validator';
 import { Transform } from 'class-transformer';
+import { normalizePasswordInput } from '../../../common/security/password-policy.util';
 
 /**
  * DTO لإكمال التسجيل بدون OTP — يُستخدم فقط عند تعطيل OTP مؤقتاً
@@ -38,6 +39,9 @@ export class CompleteWithoutOtpDto {
   @IsInt()
   gradeId: number;
 
+  @Transform(({ value }) =>
+    typeof value === 'string' ? normalizePasswordInput(value) : value,
+  )
   @IsString()
   @MinLength(4)
   password: string;

@@ -1,6 +1,7 @@
 // src/public/student-registration/dto/complete-registration.dto.ts
 import { IsString, IsNotEmpty, IsInt, IsIn, MinLength, MaxLength, IsOptional } from 'class-validator';
 import { Transform } from 'class-transformer';
+import { normalizePasswordInput } from '../../../common/security/password-policy.util';
 
 export class CompleteRegistrationDto {
   @IsString()
@@ -24,6 +25,9 @@ export class CompleteRegistrationDto {
   @IsInt()
   gradeId: number;
 
+  @Transform(({ value }) =>
+    typeof value === 'string' ? normalizePasswordInput(value) : value,
+  )
   @IsString()
   @MinLength(4)
   password: string;

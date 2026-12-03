@@ -16,6 +16,7 @@ import { SubscriptionTrialService } from '../../common/subscription/subscription
 import { UserCodeGeneratorService } from '../../../common/user-code/user-code-generator.service';
 import { generateReadablePassword } from '../common/password-generator.util';
 import { normalizePasswordInput } from '../../../common/security/password-policy.util';
+import { PERSON } from '../../../shared/validation/person';
 
 export type StudentDeleteTier =
     | 'BLOCKED_ACTIVE_PAID'
@@ -230,6 +231,11 @@ export class StudentsService {
         });
 
         const normalizedPassword = normalizePasswordInput(dto.password);
+        if (normalizedPassword.length < PERSON.PASSWORD_MIN) {
+            throw new BadRequestException(
+                `كلمة المرور يجب أن تتكون من ${PERSON.PASSWORD_MIN} خانات على الأقل`,
+            );
+        }
         const passwordHash = await bcrypt.hash(normalizedPassword, 10);
 
         const result = await this.prisma.$transaction(async (tx) => {

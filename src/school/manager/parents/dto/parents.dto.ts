@@ -1,8 +1,10 @@
 // src/school/manager/parents/dto/parents.dto.ts
 import { IsArray, IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { Transform } from 'class-transformer';
 import {
     PersonName, PersonPhone, PersonGender, PersonEmail, PERSON,
 } from '../../../../shared/validation/person';
+import { normalizePasswordInput } from '../../../../common/security/password-policy.util';
 
 // ─── SRS-PAR-02: Create Parent ────────────────────────────
 
@@ -39,6 +41,11 @@ export class CreateParentDto {
     addressArea?: string;
 
     @IsOptional()
+    @Transform(({ value }) => {
+        if (typeof value !== 'string') return value;
+        const normalized = normalizePasswordInput(value);
+        return normalized.length > 0 ? normalized : undefined;
+    })
     @IsString()
     @MinLength(PERSON.PASSWORD_MIN)
     password?: string;
@@ -91,6 +98,11 @@ export class LinkChildrenDto {
 
 export class ResetPasswordDto {
     @IsOptional()
+    @Transform(({ value }) => {
+        if (typeof value !== 'string') return value;
+        const normalized = normalizePasswordInput(value);
+        return normalized.length > 0 ? normalized : undefined;
+    })
     @IsString()
     @MinLength(PERSON.PASSWORD_MIN)
     password?: string;

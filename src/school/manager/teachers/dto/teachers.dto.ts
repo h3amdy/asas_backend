@@ -1,9 +1,11 @@
 // src/school/manager/teachers/dto/teachers.dto.ts
 import { IsBoolean, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import { Transform } from 'class-transformer';
 import {
     PersonName, OptionalPersonPhone, PersonGender, PersonEmail, PERSON,
 } from '../../../../shared/validation/person';
 import { TEACHER } from '../../../../shared/validation/teacher/teacher.constants';
+import { normalizePasswordInput } from '../../../../common/security/password-policy.util';
 
 // ─── SRS-TCH-02: Create Teacher ───────────────────────────
 
@@ -39,6 +41,11 @@ export class CreateTeacherDto {
     addressArea?: string;
 
     @IsOptional()
+    @Transform(({ value }) => {
+        if (typeof value !== 'string') return value;
+        const normalized = normalizePasswordInput(value);
+        return normalized.length > 0 ? normalized : undefined;
+    })
     @IsString()
     @MinLength(PERSON.PASSWORD_MIN)
     password?: string;
@@ -128,6 +135,11 @@ export class UpdateTeacherDto {
 
 export class ResetPasswordDto {
     @IsOptional()
+    @Transform(({ value }) => {
+        if (typeof value !== 'string') return value;
+        const normalized = normalizePasswordInput(value);
+        return normalized.length > 0 ? normalized : undefined;
+    })
     @IsString()
     @MinLength(PERSON.PASSWORD_MIN)
     newPassword?: string;

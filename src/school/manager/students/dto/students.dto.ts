@@ -3,9 +3,11 @@ import {
     IsDateString, IsEnum, IsInt, IsOptional, IsString,
     MaxLength, Min, MinLength, IsBoolean,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import {
     PersonName, OptionalPersonPhone, PersonGender, PersonEmail, PERSON,
 } from '../../../../shared/validation/person';
+import { normalizePasswordInput } from '../../../../common/security/password-policy.util';
 
 // ─── SRS-STU-02: Create Student ───────────────────────────────
 
@@ -39,6 +41,9 @@ export class CreateStudentDto {
     @MaxLength(PERSON.ADDRESS_AREA_MAX)
     addressArea?: string;
 
+    @Transform(({ value }) =>
+        typeof value === 'string' ? normalizePasswordInput(value) : value,
+    )
     @IsString()
     @MinLength(PERSON.PASSWORD_MIN)
     password!: string;
@@ -153,6 +158,11 @@ export class ReEnrollDto {
 
 export class ResetPasswordDto {
     @IsOptional()
+    @Transform(({ value }) => {
+        if (typeof value !== 'string') return value;
+        const normalized = normalizePasswordInput(value);
+        return normalized.length > 0 ? normalized : undefined;
+    })
     @IsString()
     @MinLength(PERSON.PASSWORD_MIN)
     newPassword?: string;

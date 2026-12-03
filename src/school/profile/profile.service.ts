@@ -31,6 +31,7 @@ const SAFE_USER_SELECT = {
   district: true,
   addressArea: true,
   addressDetails: true,
+  mustChangePassword: true,
   updatedAt: true,
   avatarMediaAsset: { select: { uuid: true } },
 } as const;
@@ -63,6 +64,7 @@ export class ProfileService {
       district: user.district ?? null,
       addressArea: user.addressArea ?? null,
       addressDetails: user.addressDetails ?? null,
+      mustChangePassword: user.mustChangePassword,
       avatarMediaAssetUuid: user.avatarMediaAsset?.uuid ?? null,
       updatedAt: user.updatedAt,
     };
