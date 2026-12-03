@@ -10,6 +10,10 @@ import { MediaUploadStatus, Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SCHOOL_AUTH_ERRORS } from '../auth/constants';
+import {
+  normalizePasswordInput,
+  validatePasswordStrength,
+} from '../../common/security/password-policy.util';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ChangeMyPasswordDto } from './dto/change-password.dto';
 
@@ -241,34 +245,65 @@ export class ProfileService {
 
   /**
    * تغيير كلمة المرور بدون تسجيل خروج
-   * لا يتم إلغاء الجلسات أو الـ refresh tokens
+   * - يسمح بكلمة مرور رقمية أو حرفية بحرية، مع منع الكلمات الضعيفة.
+   * - الحد الأدنى 8 خانات لمدير المدرسة (ADMIN) و6 خانات لباقي الأدوار.
+   * - يُصفّر mustChangePassword ويحدّث passwordChangedAt عند النجاح.
    */
   async changePassword(userUuid: string, dto: ChangeMyPasswordDto) {
     const user = await this.prisma.user.findFirst({
       where: { uuid: userUuid, isDeleted: false },
-      select: { id: true, passwordHash: true },
+      select: {
+        id: true,
+        userType: true,
+        code: true,
+        phone: true,
+        passwordHash: true,
+      },
     });
 
     if (!user) throw new NotFoundException(SCHOOL_AUTH_ERRORS.USER_NOT_FOUND);
 
+    const oldPassword = normalizePasswordInput(dto.oldPassword);
+    const newPassword = normalizePasswordInput(dto.newPassword);
+
     // التحقق من كلمة المرور القديمة
-    const isMatch = await bcrypt.compare(dto.oldPassword, user.passwordHash);
+    const isMatch = await bcrypt.compare(oldPassword, user.passwordHash);
     if (!isMatch) {
       throw new UnauthorizedException(SCHOOL_AUTH_ERRORS.OLD_PASSWORD_WRONG);
     }
 
     // التحقق من أن الجديدة مختلفة عن القديمة
-    if (dto.oldPassword === dto.newPassword) {
+    if (oldPassword === newPassword) {
       throw new BadRequestException(
         SCHOOL_AUTH_ERRORS.NEW_PASSWORD_SAME_AS_OLD,
       );
     }
 
-    // تحديث كلمة المرور
-    const newHash = await bcrypt.hash(dto.newPassword, 10);
+    // التحقق من عدم ضعف كلمة المرور الجديدة (حسب الدور + منع الأنماط الشائعة والبيانات الشخصية)
+    const strength = validatePasswordStrength(newPassword, {
+      role: user.userType,
+      userCode: user.code,
+      phone: user.phone,
+    });
+    if (!strength.valid) {
+      throw new BadRequestException({
+        statusCode: 400,
+        code: SCHOOL_AUTH_ERRORS.WEAK_PASSWORD,
+        message: SCHOOL_AUTH_ERRORS.WEAK_PASSWORD,
+        reason: strength.reason,
+        minLength: strength.minLength,
+      });
+    }
+
+    // تحديث كلمة المرور وتصفير علامة التغيير الإجباري
+    const newHash = await bcrypt.hash(newPassword, 10);
     await this.prisma.user.update({
       where: { id: user.id },
-      data: { passwordHash: newHash },
+      data: {
+        passwordHash: newHash,
+        mustChangePassword: false,
+        passwordChangedAt: new Date(),
+      },
     });
 
     return { success: true };

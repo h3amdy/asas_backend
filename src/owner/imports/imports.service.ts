@@ -9,7 +9,6 @@ import {
     Optional,
 } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
-import { randomInt } from 'node:crypto';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { PreviewStudentsImportDto, PreviewTeachersImportDto } from './dto/import.dto';
@@ -20,6 +19,7 @@ import { PERSON } from '../../shared/validation/person';
 import { SubscriptionTrialService } from '../../school/common/subscription/subscription-trial.service';
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
 import { ImportCredentialsCryptoService } from './import-credentials-crypto.service';
+import { generateNumericTempPassword } from '../../common/security/password-policy.util';
 
 export const DEFAULT_IMPORT_CREDENTIALS_TTL_HOURS = 24;
 export const MIN_IMPORT_CREDENTIALS_TTL_HOURS = 1;
@@ -80,24 +80,13 @@ export class ImportsService {
     }
 
     // ─── Password Generation (SEC-NUM-01 / SEC-IMP-02) ───────────
-    // أبجدية أبجدية-رقمية غير ملتبسة (بدون 0/O/1/I/L) لسهولة القراءة في تقارير PDF المطبوعة
-    private static readonly IMPORT_STAFF_PASSWORD_ALPHABET =
-        'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-    private static readonly IMPORT_STAFF_PASSWORD_LENGTH = 12;
-
     /**
-     * توليد كلمات مرور الاستيراد الجماعي باستخدام CSPRNG حصراً ودون أي اشتقاق من الأكواد/العدادات:
-     * - STUDENT: 8 أرقام عشوائية [10000000..99999999] (كلمات مرور مؤقتة محمية بقفل الحساب).
-     * - TEACHER / PARENT: 12 محرفاً أبجدياً رقمياً عشوائياً.
+     * توليد كلمات مرور مؤقتة للاستيراد الجماعي باستخدام CSPRNG حصراً ودون أي اشتقاق من الأكواد/العدادات:
+     * - جميع الأدوار (STUDENT / TEACHER / PARENT): 8 أرقام عشوائية [10000000..99999999]
+     *   مضمونة ضد الأنماط الضعيفة، ومحمية بقفل الحساب (LoginLockoutService).
      */
-    private generateImportPassword(role: 'STUDENT' | 'PARENT' | 'TEACHER'): string {
-        if (role === 'STUDENT') {
-            return String(randomInt(10_000_000, 100_000_000));
-        }
-        const alphabet = ImportsService.IMPORT_STAFF_PASSWORD_ALPHABET;
-        return Array.from({ length: ImportsService.IMPORT_STAFF_PASSWORD_LENGTH }, () =>
-            alphabet.charAt(randomInt(0, alphabet.length)),
-        ).join('');
+    private generateImportPassword(_role: 'STUDENT' | 'PARENT' | 'TEACHER'): string {
+        return generateNumericTempPassword(8);
     }
 
     // ─── Helpers ────────────────────────────────────────────────
@@ -857,6 +846,7 @@ export class ImportsService {
                     gender: studentData.gender,
                     phone: studentData.phone || null,
                     passwordHash,
+                    mustChangePassword: true,
                     isActive: true,
                 },
             });
@@ -942,6 +932,7 @@ export class ImportsService {
                             gender: studentData.parent.gender || null,
                             phone: studentData.parent.phone,
                             passwordHash: parentHash,
+                            mustChangePassword: true,
                             isActive: true,
                         },
                     });
@@ -1022,6 +1013,7 @@ export class ImportsService {
                         gender: teacherData.gender,
                         phone: teacherData.phone || null,
                         passwordHash: passwordHash!,
+                        mustChangePassword: true,
                         isActive: true,
                     },
                 });

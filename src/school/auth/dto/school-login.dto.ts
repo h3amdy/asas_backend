@@ -2,6 +2,10 @@
 import { Transform } from 'class-transformer';
 import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { MaxUtf8Bytes } from '../../../common/validation/max-utf8-bytes.decorator';
+import {
+  normalizeArabicDigits,
+  normalizePasswordInput,
+} from '../../../common/security/password-policy.util';
 
 /**
  * DTO لتسجيل دخول مستخدمي المدرسة (SRS-SCH-NUM-001 §4.3)
@@ -19,11 +23,17 @@ export class SchoolLoginDto {
   @IsUUID()
   schoolUuid?: string;
 
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : String(value)))
+  @Transform(({ value }) =>
+    normalizeArabicDigits(
+      typeof value === 'string' ? value.trim() : String(value),
+    ),
+  )
   @IsString()
   identifier!: string;
 
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @Transform(({ value }) =>
+    typeof value === 'string' ? normalizePasswordInput(value) : value,
+  )
   @IsString()
   @MaxLength(72)
   @MaxUtf8Bytes(72)

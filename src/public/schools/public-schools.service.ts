@@ -4,6 +4,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { PublicSchoolDto } from './dto/public-school.dto';
 import { SCHOOL_AUTH_ERRORS } from '../../school/auth/constants';
 import { SCHOOL_LOGIN_ROLES, parseUserCode } from '../../common/user-code/user-code.policy';
+import { normalizeArabicDigits } from '../../common/security/password-policy.util';
 
 /** استجابة واحدة لكل حالات الفشل — لا تميّز «صيغة خاطئة» عن «رقم غير موجود» */
 const USER_CODE_SCHOOL_NOT_FOUND = {
@@ -200,7 +201,7 @@ export class PublicSchoolsService {
    * هي Rate Limiting على المتحكم + عدم إرجاع أي بيانات شخصية (قرار SRS §7).
    */
   async getSchoolContactByUserCode(raw: string): Promise<{ uuid: string; name: string; phone: string | null }> {
-    const code = parseUserCode(raw);
+    const code = parseUserCode(normalizeArabicDigits(raw ?? ''));
     if (code === null) throw new NotFoundException(USER_CODE_SCHOOL_NOT_FOUND);
 
     const user = await this.prisma.user.findFirst({

@@ -25,6 +25,8 @@ model User {
   addressArea             String?               @map("address_area")
   addressDetails          String?               @map("address_details")
   passwordHash            String                @map("password_hash")
+  mustChangePassword      Boolean               @default(false) @map("must_change_password")
+  passwordChangedAt       DateTime?             @map("password_changed_at")
   isActive                Boolean               @map("is_active")
   createdAt               DateTime              @default(now()) @map("created_at")
   updatedAt               DateTime              @updatedAt @map("updated_at")

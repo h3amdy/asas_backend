@@ -8,7 +8,12 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
 import { Prisma, AppType, UserType } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
-import { randomBytes } from 'crypto';
+import {
+  ADMIN_MIN_PASSWORD_LENGTH,
+  generateNumericTempPassword,
+  normalizePasswordInput,
+  validatePasswordStrength,
+} from '../../common/security/password-policy.util';
 import { CreateSchoolDto } from './dto/create-school.dto';
 import { UpdateSchoolDto } from './dto/update-school.dto';
 import { CreateSchoolManagerDto } from './dto/create-school-manager.dto';
@@ -193,13 +198,25 @@ export class SchoolsService {
     });
 
     if (!manager) {
-      if (!dto.password || dto.password.trim().length < 6) {
+      const normalizedPassword = dto.password
+        ? normalizePasswordInput(dto.password)
+        : '';
+      if (normalizedPassword.length < ADMIN_MIN_PASSWORD_LENGTH) {
         throw new BadRequestException(
-          'كلمة المرور مطلوبة عند إنشاء مدير جديد وبطول لا يقل عن 6 أحرف',
+          `كلمة المرور مطلوبة عند إنشاء مدير جديد وبطول لا يقل عن ${ADMIN_MIN_PASSWORD_LENGTH} خانات`,
+        );
+      }
+      const strength = validatePasswordStrength(normalizedPassword, {
+        role: UserType.ADMIN,
+        phone: dto.phone,
+      });
+      if (!strength.valid) {
+        throw new BadRequestException(
+          'كلمة المرور ضعيفة وسهلة التخمين، يرجى اختيار كلمة مرور أقوى للمدير',
         );
       }
 
-      const passwordHash = await bcrypt.hash(dto.password, 10);
+      const passwordHash = await bcrypt.hash(normalizedPassword, 10);
 
       // SRS-SCH-NUM-001: حجز الرقم المدرسي الموحد والإنشاء في معاملة واحدة
       manager = await this.prisma.$transaction(async (tx) => {
@@ -213,6 +230,7 @@ export class SchoolsService {
             phone: dto.phone,
             email: null,
             passwordHash,
+            mustChangePassword: true,
             isActive: true,
           },
         });
@@ -223,14 +241,47 @@ export class SchoolsService {
         phone: dto.phone,
       };
 
-      if (dto.password && dto.password.trim().length >= 6) {
-        updateData.passwordHash = await bcrypt.hash(dto.password, 10);
+      const normalizedPassword = dto.password
+        ? normalizePasswordInput(dto.password)
+        : '';
+      let passwordUpdated = false;
+      if (normalizedPassword.length > 0) {
+        const strength = validatePasswordStrength(normalizedPassword, {
+          role: UserType.ADMIN,
+          userCode: manager.code,
+          phone: dto.phone ?? manager.phone,
+        });
+        if (!strength.valid) {
+          throw new BadRequestException(
+            strength.reason === 'TOO_SHORT'
+              ? `يجب أن تتكون كلمة مرور المدير من ${ADMIN_MIN_PASSWORD_LENGTH} خانات على الأقل`
+              : 'كلمة المرور ضعيفة وسهلة التخمين، يرجى اختيار كلمة مرور أقوى للمدير',
+          );
+        }
+        updateData.passwordHash = await bcrypt.hash(normalizedPassword, 10);
+        updateData.mustChangePassword = true;
+        passwordUpdated = true;
       }
 
-      manager = await this.prisma.user.update({
-        where: { id: manager.id },
-        data: updateData,
-      });
+      const existingManagerId = manager.id;
+      if (passwordUpdated) {
+        manager = await this.prisma.$transaction(async (tx) => {
+          const updated = await tx.user.update({
+            where: { id: existingManagerId },
+            data: updateData,
+          });
+          await tx.authSession.updateMany({
+            where: { userId: existingManagerId, revokedAt: null },
+            data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
+          });
+          return updated;
+        });
+      } else {
+        manager = await this.prisma.user.update({
+          where: { id: existingManagerId },
+          data: updateData,
+        });
+      }
     }
 
     return {
@@ -240,16 +291,6 @@ export class SchoolsService {
       managerCode: manager.code,
       managerName: manager.name,
     };
-  }
-
-  private generateRandomPassword(length = 8): string {
-    const chars = '23456789';
-    let result = '';
-    const bytes = randomBytes(length);
-    for (let i = 0; i < length; i++) {
-      result += chars[bytes[i] % chars.length];
-    }
-    return result;
   }
 
   async resetManagerPasswordForSchool(uuid: string) {
@@ -273,14 +314,22 @@ export class SchoolsService {
       throw new NotFoundException('لا يوجد مدير معين لهذه المدرسة');
     }
 
-    const newPassword = this.generateRandomPassword(8);
+    const newPassword = generateNumericTempPassword(8);
     const passwordHash = await bcrypt.hash(newPassword, 10);
 
-    const updated = await this.prisma.user.update({
-      where: { id: manager.id },
-      data: {
-        passwordHash,
-      },
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.update({
+        where: { id: manager.id },
+        data: {
+          passwordHash,
+          mustChangePassword: true,
+        },
+      });
+      await tx.authSession.updateMany({
+        where: { userId: manager.id, revokedAt: null },
+        data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
+      });
+      return user;
     });
 
     return {

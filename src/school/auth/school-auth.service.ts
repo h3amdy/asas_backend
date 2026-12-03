@@ -142,6 +142,7 @@ export class SchoolAuthService {
           displayName: true,
           name: true,
           passwordHash: true,
+          mustChangePassword: true,
           isActive: true,
           school: { select: SCHOOL_PAYLOAD_SELECT },
         },
@@ -201,6 +202,7 @@ export class SchoolAuthService {
         userType: user.userType,
         code: user.code,
         displayName: user.displayName ?? user.name, // ✅ لا نرجّع الاسم الرسمي كحقل مستقل
+        mustChangePassword: user.mustChangePassword,
       },
 
       school: toSchoolPayload(school),
@@ -226,7 +228,7 @@ export class SchoolAuthService {
     const [user, school] = await Promise.all([
       this.prisma.user.findFirst({
         where: { id: rotated.userId, isDeleted: false, isActive: true },
-        select: { uuid: true, userType: true, code: true, displayName: true, name: true, schoolId: true },
+        select: { uuid: true, userType: true, code: true, displayName: true, name: true, schoolId: true, mustChangePassword: true },
       }),
       rotated.schoolId
         ? this.prisma.school.findFirst({
@@ -263,6 +265,7 @@ export class SchoolAuthService {
         userType: user.userType,
         code: user.code,
         displayName: user.displayName ?? user.name,
+        mustChangePassword: user.mustChangePassword,
       },
       school: toSchoolPayload(school),
     };
