@@ -239,10 +239,12 @@ function containsPersonalInfo(
   if (context.phone) {
     const phoneDigits = normalizeArabicDigits(context.phone).replace(/\D/g, '');
     if (phoneDigits.length >= 6 && digitsOnly.length >= 6) {
+      const phoneLast6 = phoneDigits.slice(-6);
       if (
         digitsOnly === phoneDigits ||
         phoneDigits.includes(digitsOnly) ||
-        digitsOnly.includes(phoneDigits)
+        digitsOnly.includes(phoneDigits) ||
+        digitsOnly.includes(phoneLast6)
       ) {
         return true;
       }

@@ -1,5 +1,6 @@
 // src/school/profile/profile.controller.ts
 import { Body, Controller, Get, Patch, Post, UseGuards } from '@nestjs/common';
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { ProfileService } from './profile.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ChangeMyPasswordDto } from './dto/change-password.dto';
@@ -43,6 +44,11 @@ export class ProfileController {
      * تغيير كلمة المرور بدون تسجيل خروج
      */
     @Post('change-password')
+    @UseGuards(ThrottlerGuard)
+    @Throttle({
+        short: { ttl: 60000, limit: 10 },
+        long: { ttl: 3600000, limit: 30 },
+    })
     changePassword(
         @CurrentUser() user: CurrentSchoolUser,
         @Body() dto: ChangeMyPasswordDto,

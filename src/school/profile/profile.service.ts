@@ -259,11 +259,15 @@ export class ProfileService {
         userType: true,
         code: true,
         phone: true,
+        isActive: true,
         passwordHash: true,
       },
     });
 
     if (!user) throw new NotFoundException(SCHOOL_AUTH_ERRORS.USER_NOT_FOUND);
+    if (user.isActive === false) {
+      throw new ForbiddenException(SCHOOL_AUTH_ERRORS.USER_INACTIVE);
+    }
 
     const oldPassword = normalizePasswordInput(dto.oldPassword);
     const newPassword = normalizePasswordInput(dto.newPassword);

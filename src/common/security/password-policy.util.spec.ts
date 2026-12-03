@@ -1,6 +1,7 @@
 import * as bcrypt from 'bcrypt';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { UserType } from '@prisma/client';
+import { ThrottlerGuard } from '@nestjs/throttler';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import {
@@ -10,6 +11,7 @@ import {
   normalizePasswordInput,
   validatePasswordStrength,
 } from './password-policy.util';
+import { ProfileController } from '../../school/profile/profile.controller';
 import { ProfileService } from '../../school/profile/profile.service';
 import { SchoolsService } from '../../owner/schools/schools.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -357,6 +359,57 @@ describe('Password Policy & Unified Numeric Generator (Phase 1)', () => {
       });
       const errors = await validate(dto);
       expect(errors.some((e) => e.property === 'newPassword')).toBe(true);
+    });
+
+    it('containsPersonalInfo rejects passwords embedding last 6 phone digits with extra chars/digits', () => {
+      expect(
+        validatePasswordStrength('7712345679', {
+          role: 'PARENT',
+          phone: '+967 771 234 567',
+        }),
+      ).toMatchObject({ valid: false, reason: 'CONTAINS_PERSONAL_INFO' });
+
+      expect(
+        validatePasswordStrength('ali234567', {
+          role: 'STUDENT',
+          phone: '+967 771 234 567',
+        }),
+      ).toMatchObject({ valid: false, reason: 'CONTAINS_PERSONAL_INFO' });
+    });
+
+    it('ProfileService.changePassword rejects suspended user (isActive=false) with ForbiddenException', async () => {
+      const oldHash = await bcrypt.hash('48291753', 10);
+      const prismaMock = {
+        user: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 7,
+            userType: UserType.STUDENT,
+            code: 2261431,
+            phone: '771234567',
+            isActive: false,
+            passwordHash: oldHash,
+          }),
+          update: jest.fn(),
+        },
+      };
+      const service = new ProfileService(prismaMock as unknown as PrismaService);
+
+      await expect(
+        service.changePassword('suspended-uuid', {
+          oldPassword: '48291753',
+          newPassword: '49271583',
+        }),
+      ).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prismaMock.user.update).not.toHaveBeenCalled();
+    });
+
+    it('ProfileController.changePassword preserves ThrottlerGuard metadata', () => {
+      const guards = Reflect.getMetadata(
+        '__guards__',
+        ProfileController.prototype.changePassword,
+      ) as unknown[];
+      expect(Array.isArray(guards)).toBe(true);
+      expect(guards).toContain(ThrottlerGuard);
     });
   });
 });
