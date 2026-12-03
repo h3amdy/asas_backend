@@ -246,12 +246,16 @@ export class ProfileService {
   }
 
   /**
-   * تغيير كلمة المرور بدون تسجيل خروج
+   * تغيير كلمة المرور مع إبقاء الجلسة الحالية وإلغاء جميع الجلسات الأخرى ذرياً
    * - يسمح بكلمة مرور رقمية أو حرفية بحرية، مع منع الكلمات الضعيفة.
    * - الحد الأدنى 8 خانات لمدير المدرسة (ADMIN) و6 خانات لباقي الأدوار.
-   * - يُصفّر mustChangePassword ويحدّث passwordChangedAt عند النجاح.
+   * - يُصفّر mustChangePassword ويحدّث passwordChangedAt ويلغي الجلسات الأخرى عند النجاح.
    */
-  async changePassword(userUuid: string, dto: ChangeMyPasswordDto) {
+  async changePassword(
+    userUuid: string,
+    dto: ChangeMyPasswordDto,
+    currentSessionUuid?: string,
+  ) {
     const user = await this.prisma.user.findFirst({
       where: { uuid: userUuid, isDeleted: false },
       select: {
@@ -301,16 +305,40 @@ export class ProfileService {
       });
     }
 
-    // تحديث كلمة المرور وتصفير علامة التغيير الإجباري
+    // تحديث كلمة المرور وتصفير علامة التغيير الإجباري وإلغاء الجلسات الأخرى ذرياً
     const newHash = await bcrypt.hash(newPassword, 10);
-    await this.prisma.user.update({
-      where: { id: user.id },
-      data: {
-        passwordHash: newHash,
-        mustChangePassword: false,
-        passwordChangedAt: new Date(),
-      },
-    });
+    const now = new Date();
+    const runInTx = async (tx: Prisma.TransactionClient) => {
+      await tx.user.update({
+        where: { id: user.id },
+        data: {
+          passwordHash: newHash,
+          mustChangePassword: false,
+          passwordChangedAt: now,
+        },
+      });
+      if (tx.authSession) {
+        await tx.authSession.updateMany({
+          where: {
+            userId: user.id,
+            revokedAt: null,
+            ...(currentSessionUuid
+              ? { uuid: { not: currentSessionUuid } }
+              : {}),
+          },
+          data: {
+            revokedAt: now,
+            revokeReason: 'PASSWORD_CHANGED',
+          },
+        });
+      }
+    };
+
+    if (typeof this.prisma.$transaction === 'function') {
+      await this.prisma.$transaction(runInTx);
+    } else {
+      await runInTx(this.prisma as unknown as Prisma.TransactionClient);
+    }
 
     return { success: true };
   }

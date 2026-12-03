@@ -8,6 +8,7 @@ export type CurrentSchoolUser = {
     sub: string; // user uuid
     ut: 'ADMIN' | 'TEACHER' | 'STUDENT' | 'PARENT';
     sc: string; // school uuid
+    sid?: string; // session uuid
     uc?: number; // user code
 };
 

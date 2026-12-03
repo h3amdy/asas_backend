@@ -150,8 +150,12 @@ describe('Password Policy & Unified Numeric Generator (Phase 1)', () => {
   });
 
   describe('ProfileService.changePassword', () => {
-    it('rejects weak newPassword with WEAK_PASSWORD and enforces 8 chars for ADMIN', async () => {
+    it('rejects weak newPassword with WEAK_PASSWORD, enforces 8 chars for ADMIN, and revokes other sessions only', async () => {
       const oldHash = await bcrypt.hash('48291753', 10);
+      const txMock = {
+        user: { update: jest.fn().mockResolvedValue({}) },
+        authSession: { updateMany: jest.fn().mockResolvedValue({ count: 2 }) },
+      };
       const prismaMock = {
         user: {
           findFirst: jest.fn().mockResolvedValue({
@@ -161,39 +165,104 @@ describe('Password Policy & Unified Numeric Generator (Phase 1)', () => {
             phone: '771234567',
             passwordHash: oldHash,
           }),
-          update: jest.fn().mockResolvedValue({}),
         },
+        $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<void>) =>
+          cb(txMock),
+        ),
       };
       const service = new ProfileService(prismaMock as unknown as PrismaService);
 
       // 7-char password rejected for ADMIN (requires 8)
       await expect(
-        service.changePassword('admin-uuid', {
-          oldPassword: '48291753',
-          newPassword: '4927158',
-        }),
+        service.changePassword(
+          'admin-uuid',
+          {
+            oldPassword: '48291753',
+            newPassword: '4927158',
+          },
+          'session-current-uuid',
+        ),
       ).rejects.toBeInstanceOf(BadRequestException);
 
       // Weak 8-digit password rejected
       await expect(
-        service.changePassword('admin-uuid', {
-          oldPassword: '48291753',
-          newPassword: '12345678',
-        }),
+        service.changePassword(
+          'admin-uuid',
+          {
+            oldPassword: '48291753',
+            newPassword: '12345678',
+          },
+          'session-current-uuid',
+        ),
       ).rejects.toBeInstanceOf(BadRequestException);
 
-      // Valid 8-digit password accepted & clears mustChangePassword
-      const ok = await service.changePassword('admin-uuid', {
-        oldPassword: '٤٨٢٩-١٧٥٣',
-        newPassword: '49271583',
-      });
+      // Valid 8-digit password accepted & clears mustChangePassword + revokes other sessions
+      const ok = await service.changePassword(
+        'admin-uuid',
+        {
+          oldPassword: '٤٨٢٩-١٧٥٣',
+          newPassword: '49271583',
+        },
+        'session-current-uuid',
+      );
       expect(ok).toEqual({ success: true });
-      expect(prismaMock.user.update).toHaveBeenCalledWith({
+      expect(txMock.user.update).toHaveBeenCalledWith({
         where: { id: 5 },
         data: {
           passwordHash: expect.stringMatching(/^\$2[aby]\$/),
           mustChangePassword: false,
           passwordChangedAt: expect.any(Date),
+        },
+      });
+      expect(txMock.authSession.updateMany).toHaveBeenCalledWith({
+        where: {
+          userId: 5,
+          revokedAt: null,
+          uuid: { not: 'session-current-uuid' },
+        },
+        data: {
+          revokedAt: expect.any(Date),
+          revokeReason: 'PASSWORD_CHANGED',
+        },
+      });
+    });
+
+    it('revokes all active sessions if currentSessionUuid is omitted', async () => {
+      const oldHash = await bcrypt.hash('48291753', 10);
+      const txMock = {
+        user: { update: jest.fn().mockResolvedValue({}) },
+        authSession: { updateMany: jest.fn().mockResolvedValue({ count: 3 }) },
+      };
+      const prismaMock = {
+        user: {
+          findFirst: jest.fn().mockResolvedValue({
+            id: 6,
+            userType: UserType.STUDENT,
+            code: 2261431,
+            phone: null,
+            passwordHash: oldHash,
+          }),
+        },
+        $transaction: jest.fn(async (cb: (tx: typeof txMock) => Promise<void>) =>
+          cb(txMock),
+        ),
+      };
+      const service = new ProfileService(prismaMock as unknown as PrismaService);
+
+      await expect(
+        service.changePassword('stu-uuid', {
+          oldPassword: '48291753',
+          newPassword: '492715',
+        }),
+      ).resolves.toEqual({ success: true });
+      expect(txMock.authSession.updateMany).toHaveBeenCalledWith({
+        where: {
+          userId: 6,
+          revokedAt: null,
+        },
+        data: {
+          revokedAt: expect.any(Date),
+          revokeReason: 'PASSWORD_CHANGED',
         },
       });
     });

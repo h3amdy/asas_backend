@@ -41,7 +41,7 @@ export class ProfileController {
 
     /**
      * POST /school/profile/change-password
-     * تغيير كلمة المرور بدون تسجيل خروج
+     * تغيير كلمة المرور مع إبقاء الجلسة الحالية وإلغاء الجلسات الأخرى
      */
     @Post('change-password')
     @UseGuards(ThrottlerGuard)
@@ -53,6 +53,6 @@ export class ProfileController {
         @CurrentUser() user: CurrentSchoolUser,
         @Body() dto: ChangeMyPasswordDto,
     ) {
-        return this.profileService.changePassword(user.sub, dto);
+        return this.profileService.changePassword(user.sub, dto, user.sid);
     }
 }
