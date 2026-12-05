@@ -246,10 +246,12 @@ export class ProfileService {
   }
 
   /**
-   * تغيير كلمة المرور مع إبقاء الجلسة الحالية وإلغاء جميع الجلسات الأخرى ذرياً
+   * تغيير كلمة المرور (MULTI-ACCOUNT-ARCH-001 BE-4 / BE-REV-003):
    * - يسمح بكلمة مرور رقمية أو حرفية بحرية، مع منع الكلمات الضعيفة.
    * - الحد الأدنى 8 خانات لمدير المدرسة (ADMIN) و6 خانات لباقي الأدوار.
-   * - يُصفّر mustChangePassword ويحدّث passwordChangedAt ويلغي الجلسات الأخرى عند النجاح.
+   * - يُصفّر mustChangePassword ويحدّث passwordChangedAt عند النجاح.
+   * - يُبقي الجلسة الحالية (currentSessionUuid من JWT الموثّق) نشطة، ويلغي جميع
+   *   جلسات المستخدم نفسه الأخرى ذرياً دون المساس بحسابات المستخدمين الآخرين على الجهاز.
    */
   async changePassword(
     userUuid: string,
@@ -305,26 +307,72 @@ export class ProfileService {
       });
     }
 
-    // تحديث كلمة المرور وتصفير علامة التغيير الإجباري وإلغاء الجلسات الأخرى ذرياً
+    // تحديث كلمة المرور وتصفير علامة التغيير الإجباري + إلغاء جلسات المستخدم الأخرى وتصفير pushToken للأجهزة المطرودة ذرياً (P1-2)
     const newHash = await bcrypt.hash(newPassword, 10);
     const now = new Date();
-    const runInTx = async (tx: Prisma.TransactionClient) => {
-      await tx.user.update({
-        where: { id: user.id },
-        data: {
-          passwordHash: newHash,
-          mustChangePassword: false,
-          passwordChangedAt: now,
-        },
-      });
-      if (tx.authSession) {
-        await tx.authSession.updateMany({
+    const runUpdate = async (db: typeof this.prisma | any) => {
+      // 1) ترتيب قفل صارم خالٍ من الجمود (user_devices → auth_sessions) والتحقق من نشاط الجلسة الحالية
+      let lockedDeviceIds: number[] | null = null;
+      if (typeof db.$queryRaw === 'function') {
+        const devRows = (await db.$queryRaw`
+          SELECT id
+          FROM user_devices
+          WHERE user_id = ${user.id}
+          ORDER BY id ASC
+          FOR UPDATE
+        `) as Array<{ id: number }>;
+        lockedDeviceIds = devRows.map((r) => r.id);
+
+        if (currentSessionUuid) {
+          const curSessRows = (await db.$queryRaw`
+            SELECT uuid, revoked_at AS "revokedAt"
+            FROM auth_sessions
+            WHERE uuid = ${currentSessionUuid} AND user_id = ${user.id}
+            FOR UPDATE
+          `) as Array<{ uuid: string; revokedAt: Date | null }>;
+          const curSess = curSessRows[0];
+          if (!curSess || curSess.revokedAt) {
+            throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SESSION_REVOKED);
+          }
+        }
+      }
+
+      // 2) CAS ذري على passwordHash لمنع سباق changePassword متزامن أو Reset إداري
+      if (typeof db.user?.updateMany === 'function') {
+        const updated = await db.user.updateMany({
+          where: {
+            id: user.id,
+            isDeleted: false,
+            isActive: true,
+            passwordHash: user.passwordHash,
+          },
+          data: {
+            passwordHash: newHash,
+            mustChangePassword: false,
+            passwordChangedAt: now,
+          },
+        });
+        if (updated.count !== 1) {
+          throw new UnauthorizedException(SCHOOL_AUTH_ERRORS.OLD_PASSWORD_WRONG);
+        }
+      } else {
+        await db.user.update({
+          where: { id: user.id },
+          data: {
+            passwordHash: newHash,
+            mustChangePassword: false,
+            passwordChangedAt: now,
+          },
+        });
+      }
+
+      // 3) إلغاء جميع جلسات المستخدم نفسه الأخرى (الإبقاء على الجلسة الحالية نشطة)
+      if (db.authSession && typeof db.authSession.updateMany === 'function') {
+        await db.authSession.updateMany({
           where: {
             userId: user.id,
             revokedAt: null,
-            ...(currentSessionUuid
-              ? { uuid: { not: currentSessionUuid } }
-              : {}),
+            ...(currentSessionUuid ? { uuid: { not: currentSessionUuid } } : {}),
           },
           data: {
             revokedAt: now,
@@ -332,12 +380,33 @@ export class ProfileService {
           },
         });
       }
+
+      // 4) تصفير pushToken للأجهزة المطرودة التي لم تعد لها جلسات نشطة لهذا المستخدم فقط (P1-2)
+      if (db.userDevice && typeof db.userDevice.updateMany === 'function') {
+        if (lockedDeviceIds === null || lockedDeviceIds.length > 0) {
+          await db.userDevice.updateMany({
+            where: {
+              ...(lockedDeviceIds !== null
+                ? { id: { in: lockedDeviceIds } }
+                : { userId: user.id }),
+              pushToken: { not: null },
+              sessions: {
+                none: {
+                  revokedAt: null,
+                  expiresAt: { gt: now },
+                },
+              },
+            },
+            data: { pushToken: null },
+          });
+        }
+      }
     };
 
     if (typeof this.prisma.$transaction === 'function') {
-      await this.prisma.$transaction(runInTx);
+      await this.prisma.$transaction((tx) => runUpdate(tx));
     } else {
-      await runInTx(this.prisma as unknown as Prisma.TransactionClient);
+      await runUpdate(this.prisma);
     }
 
     return { success: true };

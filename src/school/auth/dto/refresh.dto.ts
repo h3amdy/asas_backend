@@ -1,22 +1,25 @@
 // src/school/auth/dto/refresh.dto.ts
 import { Transform } from 'class-transformer';
-import { IsIn, IsOptional, IsString, IsUUID } from 'class-validator';
+import { IsIn, IsNotEmpty, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 
 /**
- * DTO لتجديد التوكن
+ * DTO لتجديد التوكن (Audit L-01: حدود الطول وتطبيع pushToken الفارغ)
  */
-
-
 export class RefreshDto {
   @IsUUID()
   sessionId!: string;
 
   @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
+  @IsNotEmpty()
+  @MaxLength(256)
   refreshToken!: string;
-// لتحديث lastSeen + وربط pushToken
+
+  // لتحديث lastSeen + وربط pushToken
   @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
   deviceFingerprint!: string;
 
   @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
@@ -24,7 +27,12 @@ export class RefreshDto {
   deviceType!: 'ANDROID' | 'IOS' | 'WEB';
 
   @IsOptional()
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @Transform(({ value }) => {
+    if (typeof value !== 'string') return value;
+    const t = value.trim();
+    return t.length > 0 ? t : undefined;
+  })
   @IsString()
+  @MaxLength(512)
   pushToken?: string;
 }

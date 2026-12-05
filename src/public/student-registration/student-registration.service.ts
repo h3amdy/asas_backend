@@ -13,6 +13,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { OtpService } from '../../shared/otp/otp.service';
 import { REGISTRATION_ERRORS, REGISTRATION_CONFIG } from './registration.constants';
 import { SCHOOL_AUTH_JWT } from '../../school/auth/constants';
+import { SCHOOL_PAYLOAD_SELECT, SchoolPayloadRow, toSchoolPayload } from '../../school/auth/school-payload.util';
 import { SessionsService } from '../../school/sessions/sessions.service';
 import { createHmac } from 'crypto';
 import { OTP_DEFAULTS } from '../../shared/otp/otp.constants';
@@ -62,6 +63,7 @@ interface TransactionResult {
   schoolUuid: string;
   schoolDisplayName: string;
   schoolCode: number;
+  schoolPayload?: SchoolPayloadRow;
 }
 
 @Injectable()
@@ -96,6 +98,7 @@ export class StudentRegistrationService {
         isActive: true,
         isDeleted: false,
       },
+      select: SCHOOL_PAYLOAD_SELECT,
     });
 
     if (!mafhoomSchool) {
@@ -213,6 +216,7 @@ export class StudentRegistrationService {
         isActive: true,
         isDeleted: false,
       },
+      select: SCHOOL_PAYLOAD_SELECT,
     });
     if (!mafhoomSchool) {
       throw new InternalServerErrorException(REGISTRATION_ERRORS.MAFHOOM_SCHOOL_NOT_FOUND);
@@ -411,6 +415,7 @@ export class StudentRegistrationService {
         schoolUuid: mafhoomSchool.uuid,
         schoolDisplayName: (mafhoomSchool as any).displayName ?? mafhoomSchool.name,
         schoolCode: mafhoomSchool.schoolCode,
+        schoolPayload: mafhoomSchool as SchoolPayloadRow,
       };
     });
   }
@@ -421,20 +426,27 @@ export class StudentRegistrationService {
    * إنشاء Session وتوليد JWT بعد نجاح التسجيل.
    * مشترك بين المسارين. عند فشل Session لا نُلغي التسجيل.
    */
-  private async buildRegistrationResponse(result: TransactionResult) {
+  private async buildRegistrationResponse(
+    result: TransactionResult,
+    deviceInput?: {
+      deviceFingerprint?: string;
+      deviceType?: 'ANDROID' | 'IOS' | 'WEB';
+      pushToken?: string;
+    },
+  ) {
     try {
       const refreshPlain = randomToken(48);
+      const effectiveFingerprint =
+        deviceInput?.deviceFingerprint?.trim() || `self-reg-${result.userUuid}`;
+      const effectiveDeviceType = deviceInput?.deviceType ?? 'ANDROID';
+      const normalizedPushToken = deviceInput?.pushToken?.trim() || undefined;
 
-      const device = await this.sessions.upsertDevice({
-        userId: result.userId,
-        deviceFingerprint: `self-reg-${result.userUuid}`,
-        deviceType: 'ANDROID',
-      });
-
-      const session = await this.sessions.createSession({
+      const { session } = await this.sessions.upsertDeviceAndCreateSession({
         userId: result.userId,
         schoolId: result.schoolId,
-        deviceId: device.id,
+        deviceFingerprint: effectiveFingerprint,
+        deviceType: effectiveDeviceType,
+        pushToken: normalizedPushToken,
         refreshTokenPlain: refreshPlain,
       });
 
@@ -453,23 +465,31 @@ export class StudentRegistrationService {
         },
       );
 
-      const refreshExpiresAt = new Date(
-        Date.now() + SCHOOL_AUTH_JWT.refreshTokenTtlSec * 1000,
-      );
+      // MULTI-ACCOUNT-ARCH-001 (P1-5): استخدام session.expiresAt الفعلي من DB بدل إعادة الحساب بـ Date.now()
+      const refreshExpiresAt =
+        session.expiresAt instanceof Date
+          ? session.expiresAt
+          : new Date(Date.now() + SCHOOL_AUTH_JWT.refreshTokenTtlSec * 1000);
+
+      const schoolOut = result.schoolPayload
+        ? toSchoolPayload(result.schoolPayload)
+        : {
+            uuid: result.schoolUuid,
+            displayName: result.schoolDisplayName,
+            schoolCode: result.schoolCode,
+          };
 
       return {
         registered: true,
         autoLoginSuccess: true,
         user: {
           uuid: result.userUuid,
+          userType: 'STUDENT',
           code: result.code,
           displayName: result.displayName,
+          mustChangePassword: false,
         },
-        school: {
-          uuid: result.schoolUuid,
-          displayName: result.schoolDisplayName,
-          schoolCode: result.schoolCode,
-        },
+        school: schoolOut,
         accessToken,
         refreshToken: refreshPlain,
         refreshExpiresAt: refreshExpiresAt.toISOString(),
@@ -481,19 +501,25 @@ export class StudentRegistrationService {
         `Registration succeeded but AuthSession failed for ${result.userUuid}: ${error}`,
       );
 
+      const schoolOut = result.schoolPayload
+        ? toSchoolPayload(result.schoolPayload)
+        : {
+            uuid: result.schoolUuid,
+            displayName: result.schoolDisplayName,
+            schoolCode: result.schoolCode,
+          };
+
       return {
         registered: true,
         autoLoginSuccess: false,
         user: {
           uuid: result.userUuid,
+          userType: 'STUDENT',
           code: result.code,
           displayName: result.displayName,
+          mustChangePassword: false,
         },
-        school: {
-          uuid: result.schoolUuid,
-          displayName: result.schoolDisplayName,
-          schoolCode: result.schoolCode,
-        },
+        school: schoolOut,
         message: 'تم إنشاء الحساب بنجاح. يرجى تسجيل الدخول يدويًا.',
       };
     }
@@ -510,6 +536,9 @@ export class StudentRegistrationService {
     gradeId: number;
     password: string;
     externalSchoolName?: string;
+    deviceFingerprint?: string;
+    deviceType?: 'ANDROID' | 'IOS' | 'WEB';
+    pushToken?: string;
   }) {
     // ── Step 1: Validate token (outside transaction) ──
     const { otpId, phone } = await this.validateRegistrationToken(dto.registrationToken);
@@ -543,7 +572,11 @@ export class StudentRegistrationService {
     );
 
     // ── Step 5: Build response with Session ──
-    return this.buildRegistrationResponse(registrationResult);
+    return this.buildRegistrationResponse(registrationResult, {
+      deviceFingerprint: dto.deviceFingerprint,
+      deviceType: dto.deviceType,
+      pushToken: dto.pushToken,
+    });
   }
 
   // ─── Complete Registration Without OTP ───────────────────
@@ -592,6 +625,10 @@ export class StudentRegistrationService {
       null, // لا OTP للاستهلاك
     );
 
-    return this.buildRegistrationResponse(registrationResult);
+    return this.buildRegistrationResponse(registrationResult, {
+      deviceFingerprint: dto.deviceFingerprint,
+      deviceType: dto.deviceType,
+      pushToken: dto.pushToken,
+    });
   }
 }

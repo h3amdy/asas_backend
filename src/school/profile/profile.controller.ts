@@ -41,14 +41,11 @@ export class ProfileController {
 
     /**
      * POST /school/profile/change-password
-     * تغيير كلمة المرور مع إبقاء الجلسة الحالية وإلغاء الجلسات الأخرى
+     * تغيير كلمة المرور مع الإبقاء على الجلسة الحالية وإلغاء جلسات المستخدم الأخرى (BE-4 / BE-REV-003 / Audit H-02)
      */
     @Post('change-password')
     @UseGuards(ThrottlerGuard)
-    @Throttle({
-        short: { ttl: 60000, limit: 10 },
-        long: { ttl: 3600000, limit: 30 },
-    })
+    @Throttle({ short: { ttl: 60000, limit: 5 }, long: { ttl: 3600000, limit: 20 } })
     changePassword(
         @CurrentUser() user: CurrentSchoolUser,
         @Body() dto: ChangeMyPasswordDto,

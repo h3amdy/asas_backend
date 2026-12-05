@@ -6,8 +6,9 @@ import { ForbiddenException, Injectable, NotFoundException, UnauthorizedExceptio
 import { Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
-import { sha256, randomToken } from '../auth/utils/crypto.util';
+import { sha256, randomToken, safeTimingEqualHex } from '../auth/utils/crypto.util';
 import { SCHOOL_AUTH_JWT, SCHOOL_AUTH_ERRORS } from '../auth/constants';
+import { SCHOOL_PAYLOAD_SELECT, SchoolPayloadRow } from '../auth/school-payload.util';
 
 type DeviceUpsertInput = {
     userId: number;
@@ -33,6 +34,11 @@ export class SessionsService {
         tx?: Prisma.TransactionClient,
     ) {
         const now = new Date();
+        // Audit L-01: تطبيع السلاسل الفارغة إلى undefined لمنع كتابة "" في push_token
+        const normalizedPushToken =
+            typeof input.pushToken === 'string'
+                ? input.pushToken.trim() || undefined
+                : input.pushToken;
         const runner = async (db: Prisma.TransactionClient | PrismaService) => {
             // المسار الحقيقي على PostgreSQL: إدراج آمن عند الغياب + قفل FOR UPDATE قبل أي فحص أو تحديث
             if (typeof db.$queryRaw === 'function') {
@@ -52,7 +58,7 @@ export class SessionsService {
                         ${input.userId},
                         ${input.deviceFingerprint},
                         ${input.deviceType}::"DeviceType",
-                        ${input.pushToken ?? null},
+                        ${normalizedPushToken ?? null},
                         ${now},
                         true
                     )
@@ -82,8 +88,8 @@ export class SessionsService {
                     where: { id: locked.id },
                     data: {
                         deviceType: input.deviceType as any,
-                        ...(input.pushToken !== undefined
-                            ? { pushToken: input.pushToken }
+                        ...(normalizedPushToken !== undefined
+                            ? { pushToken: normalizedPushToken }
                             : {}),
                         lastSeenAt: now,
                     },
@@ -152,13 +158,15 @@ export class SessionsService {
                     userId: input.userId,
                     deviceFingerprint: input.deviceFingerprint,
                     deviceType: input.deviceType as any,
-                    pushToken: input.pushToken ?? null,
+                    pushToken: normalizedPushToken ?? null,
                     lastSeenAt: now,
                     isActive: true,
                 },
                 update: {
                     deviceType: input.deviceType as any,
-                    pushToken: input.pushToken ?? undefined,
+                    ...(normalizedPushToken !== undefined
+                        ? { pushToken: normalizedPushToken }
+                        : {}),
                     lastSeenAt: now,
                 },
                 select: {
@@ -241,6 +249,7 @@ export class SessionsService {
         deviceType: 'ANDROID' | 'IOS' | 'WEB';
         pushToken?: string;
         refreshTokenPlain: string;
+        expectedPasswordHash?: string;
     }) {
         const runInTx = async (tx?: Prisma.TransactionClient) => {
             const db = tx ?? this.prisma;
@@ -266,6 +275,22 @@ export class SessionsService {
                 },
                 tx,
             );
+
+            // Audit M-04: التحقق من عدم تغيّر passwordHash أثناء معاملة إنشاء الجلسة (منع سباق login vs changePassword)
+            if (params.expectedPasswordHash && db.user && typeof db.user.findUnique === 'function') {
+                const currentUser = await db.user.findUnique({
+                    where: { id: params.userId },
+                    select: { passwordHash: true, isActive: true },
+                });
+                if (
+                    !currentUser ||
+                    !currentUser.isActive ||
+                    currentUser.passwordHash !== params.expectedPasswordHash
+                ) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.INVALID_SESSION);
+                }
+            }
+
             const session = await this.createSession(
                 {
                     userId: params.userId,
@@ -313,12 +338,14 @@ export class SessionsService {
 
             if (typeof db.$queryRaw === 'function') {
                 // ترتيب قفل صارم خالٍ من الجمود (Deadlock-Free): user_devices أولاً ثم auth_sessions
+                // MULTI-ACCOUNT-ARCH-001 (P1-3): حتى لو كانت deviceId == null نقفل صف user_devices المطابق (إن وُجد) قبل auth_sessions
                 const initialSession = await db.authSession.findUnique({
                     where: { uuid: params.sessionUuid },
-                    select: { deviceId: true },
+                    select: { userId: true, deviceId: true },
                 });
                 if (!initialSession) {
-                    throw new NotFoundException(SCHOOL_AUTH_ERRORS.SESSION_NOT_FOUND);
+                    // Audit H-01: استجابة موحّدة 403 دون 404 ودون كشف وجود الجلسة
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
                 }
 
                 if (initialSession.deviceId != null) {
@@ -331,6 +358,20 @@ export class SessionsService {
                             is_active AS "isActive"
                         FROM user_devices
                         WHERE id = ${initialSession.deviceId}
+                        FOR UPDATE
+                    `;
+                    preLockedDevice = preDeviceRows[0] ?? null;
+                } else {
+                    const preDeviceRows = await db.$queryRaw<
+                        Array<{ id: number; deviceFingerprint: string; isActive: boolean }>
+                    >`
+                        SELECT
+                            id,
+                            device_fingerprint AS "deviceFingerprint",
+                            is_active AS "isActive"
+                        FROM user_devices
+                        WHERE user_id = ${initialSession.userId}
+                          AND device_fingerprint = ${params.deviceFingerprint}
                         FOR UPDATE
                     `;
                     preLockedDevice = preDeviceRows[0] ?? null;
@@ -367,31 +408,112 @@ export class SessionsService {
                 });
             }
 
-            if (!session) throw new NotFoundException(SCHOOL_AUTH_ERRORS.SESSION_NOT_FOUND);
-            if (session.revokedAt) throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SESSION_REVOKED);
+            // Audit H-01: فحص refreshTokenHash قبل كشف SESSION_REVOKED/SESSION_EXPIRED
+            // لمنع استكشاف حالة الجلسة بدون refreshToken صالح، وعدم إرجاع 404.
+            if (!session) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+            }
+            const incomingHash = sha256(params.refreshTokenPlain);
+            if (!safeTimingEqualHex(incomingHash, session.refreshTokenHash)) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+            }
+            if (session.revokedAt) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SESSION_REVOKED);
+            }
             if (new Date(session.expiresAt).getTime() <= Date.now()) {
                 throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SESSION_EXPIRED);
             }
 
-            const incomingHash = sha256(params.refreshTokenPlain);
-            if (incomingHash !== session.refreshTokenHash) {
-                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+            // MULTI-ACCOUNT-ARCH-001 (BE-3 / P1-3 / P1-4):
+            // فحص نشاط المستخدم والمدرسة وتطابق النطاق داخل نفس المعاملة *قبل* أي كتابة على user_devices أو auth_sessions
+            // وإرجاع البيانات الكاملة لـ SchoolAuthService.refresh لمنع الاستعلام المزدوج ونافذة TOCTOU بعد الالتزام.
+            let validatedUser: {
+                uuid: string;
+                userType: string;
+                code: number;
+                displayName: string | null;
+                name: string;
+                schoolId: number | null;
+                mustChangePassword: boolean;
+            } | null = null;
+            let validatedSchool: SchoolPayloadRow | null = null;
+
+            if (
+                db.user &&
+                typeof db.user.findFirst === 'function' &&
+                db.school &&
+                typeof db.school.findFirst === 'function'
+            ) {
+                const [user, school] = await Promise.all([
+                    db.user.findFirst({
+                        where: { id: session.userId, isDeleted: false },
+                        select: {
+                            id: true,
+                            uuid: true,
+                            userType: true,
+                            code: true,
+                            displayName: true,
+                            name: true,
+                            schoolId: true,
+                            mustChangePassword: true,
+                            isActive: true,
+                        },
+                    }),
+                    session.schoolId
+                        ? db.school.findFirst({
+                              where: { id: session.schoolId },
+                              select: SCHOOL_PAYLOAD_SELECT,
+                          })
+                        : null,
+                ]);
+
+                if (!user || !user.isActive) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.USER_INACTIVE);
+                }
+                if (!school || school.isDeleted) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
+                }
+                if (!school.isActive) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_INACTIVE);
+                }
+                if (user.schoolId !== session.schoolId) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.INVALID_SESSION);
+                }
+
+                validatedUser = user;
+                validatedSchool = school;
             }
 
+            const normalizedPushToken = params.pushToken?.trim() || undefined;
             let deviceId = session.deviceId;
 
-            // إذا ما في جهاز مربوط (حالة قديمة/مهاجرة) نعمل upsert ونربط
+            // إذا ما في جهاز مربوط (حالة قديمة/مهاجرة) نعمل upsert ونربط (بعد نجاح كافة الفحوصات)
             if (!deviceId) {
-                const device = await this.upsertDevice(
-                    {
-                        userId: session.userId,
-                        deviceFingerprint: params.deviceFingerprint,
-                        deviceType: params.deviceType,
-                        pushToken: params.pushToken,
-                    },
-                    db === this.prisma ? undefined : (db as Prisma.TransactionClient),
-                );
-                deviceId = device.id;
+                if (preLockedDevice && preLockedDevice.id != null) {
+                    if (!preLockedDevice.isActive) {
+                        throw new ForbiddenException(SCHOOL_AUTH_ERRORS.DEVICE_INACTIVE);
+                    }
+                    deviceId = preLockedDevice.id;
+                    await db.userDevice.update({
+                        where: { id: deviceId },
+                        data: {
+                            lastSeenAt: new Date(),
+                            pushToken: normalizedPushToken,
+                            deviceType: params.deviceType as any,
+                        },
+                    });
+                } else {
+                    const device = await this.upsertDevice(
+                        {
+                            userId: session.userId,
+                            deviceFingerprint: params.deviceFingerprint,
+                            deviceType: params.deviceType,
+                            pushToken: normalizedPushToken,
+                        },
+                        db === this.prisma ? undefined : (db as Prisma.TransactionClient),
+                    );
+                    deviceId = device.id;
+                }
 
                 await db.authSession.update({
                     where: { uuid: session.uuid },
@@ -434,12 +556,12 @@ export class SessionsService {
                     throw new ForbiddenException(SCHOOL_AUTH_ERRORS.DEVICE_MISMATCH);
                 }
 
-                // تحديث معلومات الجهاز الحالي فقط
+                // تحديث معلومات الجهاز الحالي فقط بعد اجتياز كافة الفحوصات
                 await db.userDevice.update({
                     where: { id: deviceId },
                     data: {
                         lastSeenAt: new Date(),
-                        pushToken: params.pushToken ?? undefined,
+                        pushToken: normalizedPushToken,
                         deviceType: params.deviceType as any,
                     },
                 });
@@ -465,6 +587,8 @@ export class SessionsService {
                 schoolId: session.schoolId,
                 refreshToken: newRefreshPlain,
                 refreshExpiresAt: newExpiresAt,
+                user: validatedUser,
+                school: validatedSchool,
             };
         };
 
@@ -477,39 +601,320 @@ export class SessionsService {
         return runInTx(this.prisma);
     }
 
-    async revokeSession(params: { sessionUuid: string; reason: 'LOGOUT' | 'PASSWORD_CHANGED' | 'ADMIN_REVOKE' }) {
-        const session = await this.prisma.authSession.findUnique({
-            where: { uuid: params.sessionUuid },
-            select: { uuid: true, revokedAt: true },
-        });
+    private async clearDevicePushTokenIfNoActiveSessions(
+        db: Prisma.TransactionClient | PrismaService,
+        deviceId: number | null | undefined,
+    ) {
+        if (
+            !deviceId ||
+            !db.userDevice ||
+            typeof db.userDevice.update !== 'function' ||
+            !db.authSession ||
+            typeof db.authSession.count !== 'function'
+        ) {
+            return;
+        }
 
-        if (!session) throw new NotFoundException(SCHOOL_AUTH_ERRORS.SESSION_NOT_FOUND);
-        if (session.revokedAt) return { success: true }; // idempotent
-
-        await this.prisma.authSession.update({
-            where: { uuid: params.sessionUuid },
-            data: {
-                revokedAt: new Date(),
-                revokeReason: params.reason as any,
+        const remainingActive = await db.authSession.count({
+            where: {
+                deviceId,
+                revokedAt: null,
+                expiresAt: { gt: new Date() },
             },
         });
 
-        return { success: true };
+        if (remainingActive === 0) {
+            await db.userDevice.update({
+                where: { id: deviceId },
+                data: { pushToken: null },
+            });
+        }
     }
 
-    async revokeAllUserSessions(params: { userId: number; schoolId: number | null; reason: 'LOGOUT' | 'PASSWORD_CHANGED' | 'ADMIN_REVOKE' }) {
-        await this.prisma.authSession.updateMany({
-            where: {
-                userId: params.userId,
-                schoolId: params.schoolId,
-                revokedAt: null,
-            },
-            data: {
-                revokedAt: new Date(),
-                revokeReason: params.reason as any,
-            },
-        });
+    async revokeSession(params: { sessionUuid: string; reason: 'LOGOUT' | 'PASSWORD_CHANGED' | 'ADMIN_REVOKE' }) {
+        const runInTx = async (db: Prisma.TransactionClient | PrismaService) => {
+            if (typeof db.$queryRaw === 'function') {
+                // MULTI-ACCOUNT-ARCH-001 (P1-1): قفل صارم خالٍ من الجمود: user_devices أولاً ثم auth_sessions
+                const peek = await db.authSession.findUnique({
+                    where: { uuid: params.sessionUuid },
+                    select: { deviceId: true },
+                });
+                if (!peek) throw new NotFoundException(SCHOOL_AUTH_ERRORS.SESSION_NOT_FOUND);
 
-        return { success: true };
+                let lockedDevice: { id: number; pushToken: string | null } | null = null;
+                if (peek.deviceId != null) {
+                    const devRows = await db.$queryRaw<Array<{ id: number; pushToken: string | null }>>`
+                        SELECT id, push_token AS "pushToken"
+                        FROM user_devices
+                        WHERE id = ${peek.deviceId}
+                        FOR UPDATE
+                    `;
+                    lockedDevice = devRows[0] ?? null;
+                }
+
+                const sessRows = await db.$queryRaw<
+                    Array<{ uuid: string; deviceId: number | null; revokedAt: Date | null }>
+                >`
+                    SELECT uuid, device_id AS "deviceId", revoked_at AS "revokedAt"
+                    FROM auth_sessions
+                    WHERE uuid = ${params.sessionUuid}
+                    FOR UPDATE
+                `;
+                const lockedSession = sessRows[0] ?? null;
+                if (!lockedSession) throw new NotFoundException(SCHOOL_AUTH_ERRORS.SESSION_NOT_FOUND);
+
+                // عدم الكتابة فوق revokeReason السابق أبداً عند الإلغاء المتزامن (P1-1)
+                if (!lockedSession.revokedAt) {
+                    await db.authSession.update({
+                        where: { uuid: lockedSession.uuid },
+                        data: {
+                            revokedAt: new Date(),
+                            revokeReason: params.reason as any,
+                        },
+                    });
+                }
+
+                // تصفير pushToken أثناء الاحتفاظ بقفل FOR UPDATE على user_devices (يمنع سباق login)
+                const effectiveDeviceId = lockedSession.deviceId;
+                if (effectiveDeviceId != null && lockedDevice?.id === effectiveDeviceId && lockedDevice.pushToken !== null) {
+                    await this.clearDevicePushTokenIfNoActiveSessions(db, effectiveDeviceId);
+                }
+
+                return { success: true };
+            }
+
+            const session = await db.authSession.findUnique({
+                where: { uuid: params.sessionUuid },
+                select: { uuid: true, deviceId: true, revokedAt: true },
+            });
+
+            if (!session) throw new NotFoundException(SCHOOL_AUTH_ERRORS.SESSION_NOT_FOUND);
+
+            if (!session.revokedAt) {
+                await db.authSession.update({
+                    where: { uuid: params.sessionUuid },
+                    data: {
+                        revokedAt: new Date(),
+                        revokeReason: params.reason as any,
+                    },
+                });
+            }
+
+            await this.clearDevicePushTokenIfNoActiveSessions(db, session.deviceId);
+
+            return { success: true };
+        };
+
+        if (typeof this.prisma.$transaction === 'function') {
+            return this.prisma.$transaction((tx) => runInTx(tx));
+        }
+        return runInTx(this.prisma);
+    }
+
+    /**
+     * MULTI-ACCOUNT-ARCH-001 (BE-2 / BE-REV-001 / BE-REV-002 / P1-1):
+     * إلغاء جلسة باستخدام (sessionId + refreshToken + deviceFingerprint) تحت قفل صارم
+     * (`user_devices` أولاً ثم `auth_sessions` `FOR UPDATE`) لمنع Deadlock وسباق التدوير ومسح `pushToken`.
+     * - Idempotent: إذا كانت الجلسة ملغاة مسبقاً وتطابق الـ Hash والجهاز ← يرجع { success: true } دون تعديل `revokeReason`.
+     * - No Enumeration: عند غياب الجلسة أو عدم تطابق الـ Hash أو الجهاز ← يرمي 403 REFRESH_TOKEN_INVALID موحّداً.
+     */
+    async revokeSessionByRefresh(params: {
+        sessionUuid: string;
+        refreshTokenPlain: string;
+        deviceFingerprint: string;
+    }) {
+        const runInTx = async (db: Prisma.TransactionClient | PrismaService) => {
+            if (typeof db.$queryRaw === 'function') {
+                const peek = await db.authSession.findUnique({
+                    where: { uuid: params.sessionUuid },
+                    select: { deviceId: true },
+                });
+                if (!peek) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+                }
+
+                let lockedDevice: { id: number; deviceFingerprint: string; pushToken: string | null } | null = null;
+                if (peek.deviceId != null) {
+                    const devRows = await db.$queryRaw<
+                        Array<{ id: number; deviceFingerprint: string; pushToken: string | null }>
+                    >`
+                        SELECT
+                            id,
+                            device_fingerprint AS "deviceFingerprint",
+                            push_token AS "pushToken"
+                        FROM user_devices
+                        WHERE id = ${peek.deviceId}
+                        FOR UPDATE
+                    `;
+                    lockedDevice = devRows[0] ?? null;
+                }
+
+                const sessRows = await db.$queryRaw<
+                    Array<{
+                        uuid: string;
+                        deviceId: number | null;
+                        refreshTokenHash: string;
+                        revokedAt: Date | null;
+                    }>
+                >`
+                    SELECT
+                        uuid,
+                        device_id AS "deviceId",
+                        refresh_token_hash AS "refreshTokenHash",
+                        revoked_at AS "revokedAt"
+                    FROM auth_sessions
+                    WHERE uuid = ${params.sessionUuid}
+                    FOR UPDATE
+                `;
+                const lockedSession = sessRows[0] ?? null;
+                if (!lockedSession) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+                }
+
+                // التحقق من الـ Hash والبصمة على الصفوف المقفولة (يمنع قتل جلسة دوّرها refresh متزامن!)
+                const incomingHash = sha256(params.refreshTokenPlain);
+                if (!safeTimingEqualHex(incomingHash, lockedSession.refreshTokenHash)) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+                }
+
+                if (lockedDevice && lockedDevice.deviceFingerprint !== params.deviceFingerprint) {
+                    throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+                }
+
+                if (!lockedSession.revokedAt) {
+                    await db.authSession.update({
+                        where: { uuid: lockedSession.uuid },
+                        data: {
+                            revokedAt: new Date(),
+                            revokeReason: 'LOGOUT',
+                        },
+                    });
+                }
+
+                const effectiveDeviceId = lockedSession.deviceId;
+                if (effectiveDeviceId != null && lockedDevice?.id === effectiveDeviceId && lockedDevice.pushToken !== null) {
+                    await this.clearDevicePushTokenIfNoActiveSessions(db, effectiveDeviceId);
+                }
+
+                return { success: true };
+            }
+
+            const session = await db.authSession.findUnique({
+                where: { uuid: params.sessionUuid },
+                select: {
+                    uuid: true,
+                    deviceId: true,
+                    refreshTokenHash: true,
+                    revokedAt: true,
+                    device: {
+                        select: {
+                            id: true,
+                            deviceFingerprint: true,
+                        },
+                    },
+                },
+            });
+
+            if (!session) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+            }
+
+            const incomingHash = sha256(params.refreshTokenPlain);
+            if (!safeTimingEqualHex(incomingHash, session.refreshTokenHash)) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+            }
+
+            if (session.device && session.device.deviceFingerprint !== params.deviceFingerprint) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
+            }
+
+            if (!session.revokedAt) {
+                await db.authSession.update({
+                    where: { uuid: session.uuid },
+                    data: {
+                        revokedAt: new Date(),
+                        revokeReason: 'LOGOUT',
+                    },
+                });
+            }
+
+            await this.clearDevicePushTokenIfNoActiveSessions(db, session.deviceId);
+
+            return { success: true };
+        };
+
+        if (typeof this.prisma.$transaction === 'function') {
+            return this.prisma.$transaction((tx) => runInTx(tx));
+        }
+        return runInTx(this.prisma);
+    }
+
+    async revokeAllUserSessions(
+        params: {
+            userId: number;
+            schoolId: number | null;
+            reason: 'LOGOUT' | 'PASSWORD_CHANGED' | 'ADMIN_REVOKE';
+        },
+        tx?: Prisma.TransactionClient,
+    ) {
+        const runInTx = async (db: Prisma.TransactionClient | PrismaService) => {
+            const now = new Date();
+            let lockedDeviceIds: number[] | null = null;
+
+            // MULTI-ACCOUNT-ARCH-001 (P1-1): قفل أجهزة المستخدم أولاً بترتيب id تصاعدي لمنع Deadlock وسباق login
+            if (typeof db.$queryRaw === 'function') {
+                const devRows = await db.$queryRaw<Array<{ id: number }>>`
+                    SELECT id
+                    FROM user_devices
+                    WHERE user_id = ${params.userId}
+                    ORDER BY id ASC
+                    FOR UPDATE
+                `;
+                lockedDeviceIds = devRows.map((r) => r.id);
+            }
+
+            await db.authSession.updateMany({
+                where: {
+                    userId: params.userId,
+                    ...(params.schoolId !== null ? { schoolId: params.schoolId } : {}),
+                    revokedAt: null,
+                },
+                data: {
+                    revokedAt: now,
+                    revokeReason: params.reason as any,
+                },
+            });
+
+            // تصفير pushToken لأجهزة هذا المستخدم فقط التي لم تعد لها جلسات نشطة (تحت القفل)
+            if (db.userDevice && typeof db.userDevice.updateMany === 'function') {
+                if (lockedDeviceIds === null || lockedDeviceIds.length > 0) {
+                    await db.userDevice.updateMany({
+                        where: {
+                            ...(lockedDeviceIds !== null
+                                ? { id: { in: lockedDeviceIds } }
+                                : { userId: params.userId }),
+                            pushToken: { not: null },
+                            sessions: {
+                                none: {
+                                    revokedAt: null,
+                                    expiresAt: { gt: now },
+                                },
+                            },
+                        },
+                        data: { pushToken: null },
+                    });
+                }
+            }
+
+            return { success: true };
+        };
+
+        if (tx) {
+            return runInTx(tx);
+        }
+        if (typeof this.prisma.$transaction === 'function') {
+            return this.prisma.$transaction((innerTx) => runInTx(innerTx));
+        }
+        return runInTx(this.prisma);
     }
 }

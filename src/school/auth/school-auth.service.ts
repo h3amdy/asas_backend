@@ -7,6 +7,7 @@ import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SessionsService } from '../sessions/sessions.service';
 import { SCHOOL_AUTH_JWT, SCHOOL_AUTH_ERRORS } from './constants';
+import { SCHOOL_PAYLOAD_SELECT, toSchoolPayload } from './school-payload.util';
 import { randomToken } from './utils/crypto.util';
 import { SCHOOL_LOGIN_ROLES, parseUserCode } from '../../common/user-code/user-code.policy';
 import { LoginLockoutService } from './login-lockout.service';
@@ -20,61 +21,6 @@ import {
  * (SR-NUM-002 — تقليل كشف وجود الرقم عبر التوقيت). نفس cost المستخدم في إنشاء الحسابات (10).
  */
 const TIMING_DUMMY_HASH = bcrypt.hashSync('asas-timing-equalizer', 10);
-
-/**
- * بيانات المدرسة المُرجعة في login/refresh (SRS-SCH-NUM-001 §4.3-3)
- * ليحفظ التطبيق العام المدرسة المستنتجة في Drift فور الدخول.
- * إضافة حقول فقط — متوافق مع النسخ القديمة التي تقرأ uuid/displayName/appType.
- */
-const SCHOOL_PAYLOAD_SELECT = {
-  id: true,
-  uuid: true,
-  name: true,
-  displayName: true,
-  schoolCode: true,
-  appType: true,
-  phone: true,
-  email: true,
-  primaryColor: true,
-  secondaryColor: true,
-  backgroundColor: true,
-  deliveryPolicy: true,
-  educationType: true,
-  logoMediaAssetId: true,
-  logoMediaAsset: { select: { uuid: true } },
-  province: true,
-  district: true,
-  addressArea: true,
-  address: true,
-  isActive: true,
-  isDeleted: true,
-} satisfies Prisma.SchoolSelect;
-
-type SchoolPayloadRow = Prisma.SchoolGetPayload<{ select: typeof SCHOOL_PAYLOAD_SELECT }>;
-
-function toSchoolPayload(school: SchoolPayloadRow) {
-  return {
-    uuid: school.uuid,
-    name: school.name,
-    displayName: school.displayName ?? school.name,
-    schoolCode: school.schoolCode,
-    appType: school.appType,
-    phone: school.phone ?? null,
-    email: school.email ?? null,
-    primaryColor: school.primaryColor ?? null,
-    secondaryColor: school.secondaryColor ?? null,
-    backgroundColor: school.backgroundColor ?? null,
-    deliveryPolicy: school.deliveryPolicy,
-    educationType: school.educationType ?? null,
-    logoMediaAssetId: school.logoMediaAssetId ?? null,
-    logoMediaAssetUuid: school.logoMediaAsset?.uuid ?? null,
-    province: school.province ?? null,
-    district: school.district ?? null,
-    addressArea: school.addressArea ?? null,
-    address: school.address ?? null,
-    isActive: school.isActive,
-  };
-}
 
 type SafeUserPayload = {
   sub: string; // user uuid
@@ -184,6 +130,7 @@ export class SchoolAuthService {
       deviceType: input.deviceType,
       pushToken: input.pushToken,
       refreshTokenPlain: refreshPlain,
+      expectedPasswordHash: user.passwordHash,
     });
 
     await this.prisma.user.updateMany({
@@ -232,27 +179,34 @@ export class SchoolAuthService {
       pushToken: input.pushToken,
     });
 
-    // تأكيد وجود المستخدم + المدرسة (مع حالة active)
-    const [user, school] = await Promise.all([
-      this.prisma.user.findFirst({
-        where: { id: rotated.userId, isDeleted: false, isActive: true },
-        select: { uuid: true, userType: true, code: true, displayName: true, name: true, schoolId: true, mustChangePassword: true },
-      }),
-      rotated.schoolId
-        ? this.prisma.school.findFirst({
-          where: { id: rotated.schoolId },
-          select: SCHOOL_PAYLOAD_SELECT,
-        })
-        : null,
-    ]);
+    // MULTI-ACCOUNT-ARCH-001 (P1-4): استخدام user و school الموثّقَين داخل معاملة التدوير مباشرة
+    // لإزالة الاستعلام المزدوج ونافذة TOCTOU بعد التزام المعاملة.
+    let user = rotated.user ?? null;
+    let school = rotated.school ?? null;
 
-    if (!user) throw new ForbiddenException(SCHOOL_AUTH_ERRORS.USER_INACTIVE);
-    if (!school || school.isDeleted) throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
-    if (!school.isActive) throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_INACTIVE);
+    if (!user || !school) {
+      const [fetchedUser, fetchedSchool] = await Promise.all([
+        this.prisma.user.findFirst({
+          where: { id: rotated.userId, isDeleted: false, isActive: true },
+          select: { uuid: true, userType: true, code: true, displayName: true, name: true, schoolId: true, mustChangePassword: true },
+        }),
+        rotated.schoolId
+          ? this.prisma.school.findFirst({
+              where: { id: rotated.schoolId },
+              select: SCHOOL_PAYLOAD_SELECT,
+            })
+          : null,
+      ]);
 
-    // ✅ التحقق من تطابق المدرسة في الجلسة مع المدرسة الفعلية للمستخدم
-    if (user.schoolId !== rotated.schoolId) {
-      throw new ForbiddenException(SCHOOL_AUTH_ERRORS.INVALID_SESSION);
+      if (!fetchedUser) throw new ForbiddenException(SCHOOL_AUTH_ERRORS.USER_INACTIVE);
+      if (!fetchedSchool || fetchedSchool.isDeleted) throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
+      if (!fetchedSchool.isActive) throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_INACTIVE);
+      if (fetchedUser.schoolId !== rotated.schoolId) {
+        throw new ForbiddenException(SCHOOL_AUTH_ERRORS.INVALID_SESSION);
+      }
+
+      user = fetchedUser;
+      school = fetchedSchool;
     }
 
     const accessToken = this.buildAccessToken({
@@ -304,5 +258,21 @@ export class SchoolAuthService {
 
     await this.sessions.revokeSession({ sessionUuid: session.uuid, reason: 'LOGOUT' });
     return { success: true, logoutAll: false };
+  }
+
+  /**
+   * MULTI-ACCOUNT-ARCH-001 (BE-2 / BE-REV-001):
+   * إلغاء جلسة عبر Refresh Token (دون الحاجة لـ Access JWT سارٍ)
+   */
+  async logoutByRefresh(input: {
+    sessionId: string;
+    refreshToken: string;
+    deviceFingerprint: string;
+  }) {
+    return this.sessions.revokeSessionByRefresh({
+      sessionUuid: input.sessionId,
+      refreshTokenPlain: input.refreshToken,
+      deviceFingerprint: input.deviceFingerprint,
+    });
   }
 }

@@ -11,6 +11,7 @@ import { SchoolAuthService } from './school-auth.service';
 import { SchoolLoginDto } from './dto/school-login.dto';
 import { RefreshDto } from './dto/refresh.dto';
 import { LogoutDto } from './dto/logout.dto';
+import { LogoutByRefreshDto } from './dto/logout-by-refresh.dto';
 import { SchoolJwtAuthGuard } from './guards/school-jwt-auth.guard';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { LoginLockoutException } from './login-lockout.service';
@@ -72,5 +73,20 @@ export class SchoolAuthController {
       logoutAll: dto.logoutAll,
       currentUserUuid: req.user.sub,
     });
+  }
+
+  /**
+   * MULTI-ACCOUNT-ARCH-001 (BE-2 / BE-REV-001):
+   * إلغاء جلسة باستخدام refreshToken عند انتهاء Access Token (حساب خامل أو خروج Offline متأخر).
+   * محمي بـ ThrottlerGuard وإثبات ملكية (sessionId + refreshToken + deviceFingerprint).
+   */
+  @Post('logout-by-refresh')
+  @UseGuards(ThrottlerGuard)
+  @Throttle({
+    short: { ttl: 60000, limit: 20 },
+    long: { ttl: 3600000, limit: 200 },
+  })
+  logoutByRefresh(@Body() dto: LogoutByRefreshDto) {
+    return this.auth.logoutByRefresh(dto);
   }
 }

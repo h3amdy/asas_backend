@@ -613,6 +613,13 @@ export class StudentsService {
                 where: { userId: student.id, revokedAt: null },
                 data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
             });
+            // Audit M-02: تصفير pushToken لأجهزة الطالب فقط بعد سحب جلساته
+            if (tx.userDevice && typeof tx.userDevice.updateMany === 'function') {
+                await tx.userDevice.updateMany({
+                    where: { userId: student.id, pushToken: { not: null } },
+                    data: { pushToken: null },
+                });
+            }
         });
 
         const school = await this.prisma.school.findUniqueOrThrow({

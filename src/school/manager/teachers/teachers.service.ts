@@ -233,6 +233,13 @@ export class TeachersService {
                 where: { userId: user.id, revokedAt: null },
                 data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
             });
+            // Audit M-02: تصفير pushToken لأجهزة المعلم فقط بعد سحب جلساته
+            if (tx.userDevice && typeof tx.userDevice.updateMany === 'function') {
+                await tx.userDevice.updateMany({
+                    where: { userId: user.id, pushToken: { not: null } },
+                    data: { pushToken: null },
+                });
+            }
         });
 
         // جلب كود المدرسة

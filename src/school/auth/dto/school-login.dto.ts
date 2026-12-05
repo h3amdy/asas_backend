@@ -1,6 +1,6 @@
 // src/school/auth/dto/school-login.dto.ts
 import { Transform } from 'class-transformer';
-import { IsIn, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
+import { IsIn, IsNotEmpty, IsOptional, IsString, IsUUID, MaxLength } from 'class-validator';
 import { MaxUtf8Bytes } from '../../../common/validation/max-utf8-bytes.decorator';
 import {
   normalizeArabicDigits,
@@ -41,6 +41,8 @@ export class SchoolLoginDto {
 
   @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
+  @IsNotEmpty()
+  @MaxLength(255)
   deviceFingerprint!: string;
 
   @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
@@ -48,7 +50,12 @@ export class SchoolLoginDto {
   deviceType!: 'ANDROID' | 'IOS' | 'WEB';
 
   @IsOptional()
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @Transform(({ value }) => {
+    if (typeof value !== 'string') return value;
+    const t = value.trim();
+    return t.length > 0 ? t : undefined;
+  })
   @IsString()
+  @MaxLength(512)
   pushToken?: string;
 }
