@@ -21,6 +21,10 @@ import { ReorderBlocksDto } from './dto/reorder-blocks.dto';
 import { ReorderBlockItemsDto } from './dto/reorder-block-items.dto';
 import { MoveBlockItemDto } from './dto/move-block-item.dto';
 import {
+    assertMinimumQuestionsForReady,
+    lockLessonTemplateStatusForUpdate,
+} from '../../common/validation/lesson-questions.rule';
+import {
     bumpPlatformContentRevision,
     bumpPlatformMetadataRevision,
 } from '../common/helpers/platform-revision.helper';
@@ -553,25 +557,38 @@ export class PlatformLessonsService {
     ) {
         const { lesson } = await this.assertOwnsLesson(platformUserUuid, lessonUuid);
 
-        if (dto.status === 'READY' && lesson.status === 'DRAFT') {
-            const blocksCount = await this.prisma.lessonContentBlock.count({
-                where: { templateId: lesson.id, isDeleted: false },
-            });
-            if (blocksCount === 0) {
-                throw new BadRequestException('أضف فقرة واحدة على الأقل قبل تجهيز الدرس.');
+        return await this.prisma.$transaction(async (tx) => {
+            const currentStatus = await lockLessonTemplateStatusForUpdate(
+                tx,
+                lesson.id,
+                lesson.status,
+            );
+
+            if (dto.status === 'READY' && currentStatus === 'DRAFT') {
+                const blocksCount = await tx.lessonContentBlock.count({
+                    where: { templateId: lesson.id, isDeleted: false },
+                });
+                if (blocksCount === 0) {
+                    throw new BadRequestException('أضف فقرة واحدة على الأقل قبل تجهيز الدرس.');
+                }
+
+                const questionsCount = await tx.question.count({
+                    where: { templateId: lesson.id, isDeleted: false },
+                });
+                assertMinimumQuestionsForReady(questionsCount);
             }
-        }
 
-        const updated = await this.prisma.lessonTemplate.update({
-            where: { id: lesson.id },
-            data: { status: dto.status },
+            const updated = await tx.lessonTemplate.update({
+                where: { id: lesson.id },
+                data: { status: dto.status },
+            });
+
+            return {
+                uuid: updated.uuid,
+                status: updated.status,
+                updatedAt: updated.updatedAt,
+            };
         });
-
-        return {
-            uuid: updated.uuid,
-            status: updated.status,
-            updatedAt: updated.updatedAt,
-        };
     }
 
     async getBlocks(platformUserUuid: string, lessonUuid: string) {

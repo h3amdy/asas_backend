@@ -68,6 +68,9 @@ describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & own
           terms: [{ id: 1, startDate: null, endDate: null }],
         }),
       },
+      question: {
+        count: jest.fn().mockResolvedValue(5),
+      },
       timetable: {
         findFirst: jest.fn().mockResolvedValue({ id: 300 }),
       },

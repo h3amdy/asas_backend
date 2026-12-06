@@ -17,6 +17,10 @@ import {
     copyQuestionsTx,
     PlatformUpdateScope,
 } from './platform-lesson-sync.helper';
+import {
+    assertMinimumQuestionsForForkPublish,
+    assertMinimumQuestionsForPlatformUpdate,
+} from '../../../common/validation/lesson-questions.rule';
 
 /**
  * 📖 خدمة محتوى المنصة — مكتبة المنصة للمعلم
@@ -796,6 +800,11 @@ export class PlatformContentService {
                 'هذا الدرس قيد التعديل حالياً من قبل المنصة، يرجى المحاولة لاحقاً',
             );
         }
+
+        const sourceQuestionsCount = await this.prisma.question.count({
+            where: { templateId: source.id, isDeleted: false },
+        });
+        assertMinimumQuestionsForForkPublish(sourceQuestionsCount);
         const dictId = source.subjectDictionaryId;
 
         if (!dictId) {
@@ -870,6 +879,12 @@ export class PlatformContentService {
                 ) {
                     throw new ConflictException('تم نسخ هذا الدرس مسبقاً');
                 }
+
+                // إعادة فحص عدد أسئلة المصدر داخل المعاملة المقفلة لمنع سباق التزامن
+                const liveSourceQuestionsCount = await tx.question.count({
+                    where: { templateId: source.id, isDeleted: false },
+                });
+                assertMinimumQuestionsForForkPublish(liveSourceQuestionsCount);
 
                 // ترتيب آمن
                 const maxOrder = await tx.lessonTemplate.aggregate({
@@ -1060,6 +1075,7 @@ export class PlatformContentService {
                             select: {
                                 id: true,
                                 uuid: true,
+                                status: true,
                                 isDeleted: true,
                                 coverMediaAssetId: true,
                                 sourceVersion: true,
@@ -1111,6 +1127,17 @@ export class PlatformContentService {
                     throw new BadRequestException(
                         'يوجد تعديلات جديدة قيد المراجعة في المنصة لم تُرسل بعد، يرجى المحاولة لاحقاً',
                     );
+                }
+
+                // حماية قاعدة الحد الأدنى للأسئلة: منع استبدال أسئلة درس جاهز/منشور بأقل من 5 أسئلة من المنصة
+                if (
+                    (scope === 'ALL' || scope === 'QUESTIONS') &&
+                    liveFork.status !== 'DRAFT'
+                ) {
+                    const sourceQuestionsCount = await tx.question.count({
+                        where: { templateId: liveSource.id, isDeleted: false },
+                    });
+                    assertMinimumQuestionsForPlatformUpdate(sourceQuestionsCount);
                 }
 
                 const result = await applyPlatformUpdateToSchoolTemplateTx(tx, {

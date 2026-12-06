@@ -13,6 +13,10 @@ import { CreateQuestionDto } from './dto/create-question.dto';
 import { UpdateQuestionDto } from './dto/update-question.dto';
 import { ReorderQuestionsDto } from './dto/reorder-questions.dto';
 import { bumpPlatformQuestionsRevision } from '../common/helpers/platform-revision.helper';
+import {
+    assertCanDeleteQuestionFromTemplate,
+    lockLessonTemplateStatusForUpdate,
+} from '../../common/validation/lesson-questions.rule';
 
 /**
  * ❓ Platform Questions Service
@@ -97,6 +101,7 @@ export class PlatformQuestionsService {
                         subjectDictionaryId: true,
                         ownerType: true,
                         isDeleted: true,
+                        status: true,
                     },
                 },
             },
@@ -535,6 +540,21 @@ export class PlatformQuestionsService {
         const { question } = await this.assertOwnsQuestion(platformUserUuid, questionUuid);
 
         await this.prisma.$transaction(async (tx) => {
+            const currentStatus = await lockLessonTemplateStatusForUpdate(
+                tx,
+                question.template.id,
+                question.template.status,
+            );
+            if (currentStatus !== 'DRAFT') {
+                const activeQuestionsCount = await tx.question.count({
+                    where: { templateId: question.template.id, isDeleted: false },
+                });
+                assertCanDeleteQuestionFromTemplate(
+                    currentStatus,
+                    activeQuestionsCount,
+                );
+            }
+
             const now = new Date();
 
             // Soft-delete البيانات الفرعية

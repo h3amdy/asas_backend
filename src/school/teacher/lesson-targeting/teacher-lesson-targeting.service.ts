@@ -3,6 +3,7 @@ import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundEx
 import { PrismaService } from '../../../prisma/prisma.service';
 import { SaveTargetingDto } from '../lessons/dto/save-targeting.dto';
 import { LessonDeliveryService } from './lesson-delivery.service';
+import { assertMinimumQuestionsForPublish } from '../../../common/validation/lesson-questions.rule';
 
 @Injectable()
 export class TeacherLessonTargetingService {
@@ -286,6 +287,12 @@ export class TeacherLessonTargetingService {
             throw new ForbiddenException('بعض الشُعب المختارة غير مسندة لك في هذه المادة');
         }
 
+        // حماية الدروس القديمة READY بأقل من 5 أسئلة قبل حفظ الاستهداف (بعد اكتمال فحوصات الصلاحية)
+        const questionsCount = await this.prisma.question.count({
+            where: { templateId: template.id, isDeleted: false },
+        });
+        assertMinimumQuestionsForPublish(questionsCount);
+
         const existing = await this.prisma.lesson.findFirst({
             where: { templateId: template.id, isDeleted: false },
         });
@@ -493,6 +500,12 @@ export class TeacherLessonTargetingService {
         if (lesson.status === 'PUBLISHED') throw new BadRequestException('الدرس منشور مسبقاً');
         if (lesson.status === 'SCHEDULED') throw new BadRequestException('الدرس مجدول مسبقاً');
         if (lesson.status === 'ARCHIVED') throw new BadRequestException('الدرس مؤرشف — لا يمكن نشره');
+
+        // حماية إضافية: منع نشر أي درس قديم كان READY بأقل من الحد الأدنى من الأسئلة
+        const questionsCount = await this.prisma.question.count({
+            where: { templateId: template.id, isDeleted: false },
+        });
+        assertMinimumQuestionsForPublish(questionsCount);
 
         // جلب سياسة المدرسة
         const school = await this.prisma.school.findUnique({

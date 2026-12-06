@@ -23,6 +23,10 @@ import { ReorderBlocksDto } from './dto/reorder-blocks.dto';
 import { ReorderBlockItemsDto } from './dto/reorder-block-items.dto';
 import { bumpContentRevision, touchRelatedLessons } from '../../common/helpers/lesson-revision.helper';
 import { computeSchoolForkPendingUpdate } from '../../shared/platform-content/platform-lesson-sync.helper';
+import {
+    assertMinimumQuestionsForReady,
+    lockLessonTemplateStatusForUpdate,
+} from '../../../common/validation/lesson-questions.rule';
 
 @Injectable()
 export class TeacherLessonsService {
@@ -801,41 +805,49 @@ export class TeacherLessonsService {
             lessonUuid,
         );
 
-        // DRAFT → READY: تحقق من الشروط (النظام الجديد: فقرات)
-        if (dto.status === 'READY' && lesson.status === 'DRAFT') {
-            const blocksCount = await this.prisma.lessonContentBlock.count({
-                where: { templateId: lesson.id, isDeleted: false },
-            });
-
-            if (blocksCount === 0) {
-                throw new BadRequestException(
-                    'أضف فقرة واحدة على الأقل قبل تجهيز الدرس.',
-                );
-            }
-
-            // Phase 3: سؤال واحد على الأقل
-            // const questionsCount = await this.prisma.question.count(...)
-        }
-
-        // DEC-020 §10.3: READY → DRAFT — ممنوع إذا يوجد Lesson نشط
-        if (dto.status === 'DRAFT' && lesson.status === 'READY') {
-            const activeLessonCount = await this.prisma.lesson.count({
-                where: {
-                    templateId: lesson.id,
-                    isDeleted: false,
-                    status: { notIn: ['ARCHIVED'] },
-                },
-            });
-
-            if (activeLessonCount > 0) {
-                throw new BadRequestException(
-                    'لا يمكن إرجاع القالب لمسودة — يوجد درس نشط (منشور أو مُجدول). أرشف الدرس أولاً.',
-                );
-            }
-        }
-
         const now = new Date();
         return await this.prisma.$transaction(async (tx) => {
+            const currentStatus = await lockLessonTemplateStatusForUpdate(
+                tx,
+                lesson.id,
+                lesson.status,
+            );
+
+            // DRAFT → READY: تحقق من الشروط تحت قفل الصف لمنع سباقات التزامن مع حذف الأسئلة
+            if (dto.status === 'READY' && currentStatus === 'DRAFT') {
+                const blocksCount = await tx.lessonContentBlock.count({
+                    where: { templateId: lesson.id, isDeleted: false },
+                });
+
+                if (blocksCount === 0) {
+                    throw new BadRequestException(
+                        'أضف فقرة واحدة على الأقل قبل تجهيز الدرس.',
+                    );
+                }
+
+                const questionsCount = await tx.question.count({
+                    where: { templateId: lesson.id, isDeleted: false },
+                });
+                assertMinimumQuestionsForReady(questionsCount);
+            }
+
+            // DEC-020 §10.3: READY → DRAFT — ممنوع إذا يوجد Lesson نشط
+            if (dto.status === 'DRAFT' && currentStatus === 'READY') {
+                const activeLessonCount = await tx.lesson.count({
+                    where: {
+                        templateId: lesson.id,
+                        isDeleted: false,
+                        status: { notIn: ['ARCHIVED'] },
+                    },
+                });
+
+                if (activeLessonCount > 0) {
+                    throw new BadRequestException(
+                        'لا يمكن إرجاع القالب لمسودة — يوجد درس نشط (منشور أو مُجدول). أرشف الدرس أولاً.',
+                    );
+                }
+            }
+
             if (dto.status === 'DRAFT') {
                 await tx.lesson.updateMany({
                     where: { templateId: lesson.id, isDeleted: false },

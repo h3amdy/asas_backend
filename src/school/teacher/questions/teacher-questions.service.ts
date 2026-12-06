@@ -13,6 +13,10 @@ import { CreateQuestionDto } from './dto/create-question.dto';
 import { UpdateQuestionDto } from './dto/update-question.dto';
 import { ReorderQuestionsDto } from './dto/reorder-questions.dto';
 import { bumpQuestionsRevision } from '../../common/helpers/lesson-revision.helper';
+import {
+    assertCanDeleteQuestionFromTemplate,
+    lockLessonTemplateStatusForUpdate,
+} from '../../../common/validation/lesson-questions.rule';
 
 /**
  * ❓ Teacher Questions Service
@@ -93,7 +97,7 @@ export class TeacherQuestionsService {
 
         const question = await this.prisma.question.findFirst({
             where: { uuid: questionUuid, isDeleted: false },
-            include: { template: { select: { id: true, subjectId: true, schoolId: true } } },
+            include: { template: { select: { id: true, subjectId: true, schoolId: true, status: true } } },
         });
 
         if (!question) {
@@ -555,6 +559,21 @@ export class TeacherQuestionsService {
         const { question } = await this.assertTeacherOwnsQuestion(schoolId, userUuid, questionUuid);
 
         await this.prisma.$transaction(async (tx) => {
+            const currentStatus = await lockLessonTemplateStatusForUpdate(
+                tx,
+                question.template.id,
+                question.template.status,
+            );
+            if (currentStatus !== 'DRAFT') {
+                const activeQuestionsCount = await tx.question.count({
+                    where: { templateId: question.template.id, isDeleted: false },
+                });
+                assertCanDeleteQuestionFromTemplate(
+                    currentStatus,
+                    activeQuestionsCount,
+                );
+            }
+
             const now = new Date();
 
             // Soft-delete البيانات الفرعية
