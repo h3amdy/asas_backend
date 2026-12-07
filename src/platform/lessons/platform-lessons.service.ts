@@ -601,7 +601,7 @@ export class PlatformLessonsService {
                 items: {
                     where: { isDeleted: false },
                     orderBy: { orderIndex: 'asc' },
-                    include: { mediaAsset: { select: { uuid: true, kind: true } } },
+                    include: { mediaAsset: { select: { uuid: true, kind: true, isDeleted: true } } },
                 },
             },
         });
@@ -611,7 +611,9 @@ export class PlatformLessonsService {
                 uuid: b.uuid,
                 title: b.title,
                 orderIndex: b.orderIndex,
-                items: b.items.map((item) => ({
+                items: b.items
+                    .filter((item) => item.mediaAsset?.isDeleted !== true)
+                    .map((item) => ({
                     uuid: item.uuid,
                     itemType: item.itemType,
                     orderIndex: item.orderIndex,
@@ -889,17 +891,35 @@ export class PlatformLessonsService {
         const block = await this.prisma.lessonContentBlock.findFirst({ where: { uuid: blockUuid, templateId: lesson.id, isDeleted: false } });
         if (!block) throw new NotFoundException('الفقرة غير موجودة');
 
-        // جلب كل العناصر للتحقق من شمولية القائمة
-        const allItems = await this.prisma.lessonBlockItem.findMany({ where: { blockId: block.id, isDeleted: false } });
-        if (dto.orderedUuids.length !== allItems.length) {
+        // جلب كل العناصر للتحقق من شمولية القائمة (مع عزل أي عناصر يتيمة لأصول محذوفة)
+        const allItems = await this.prisma.lessonBlockItem.findMany({
+            where: { blockId: block.id, isDeleted: false },
+            include: { mediaAsset: { select: { isDeleted: true } } },
+        });
+        const orphanedItems = allItems.filter(
+            (it) => it.mediaAsset?.isDeleted === true,
+        );
+        const activeItems = allItems.filter(
+            (it) => it.mediaAsset?.isDeleted !== true,
+        );
+        if (dto.orderedUuids.length !== activeItems.length) {
             throw new BadRequestException(
-                `يجب إرسال جميع العناصر (${allItems.length}) في قائمة الترتيب`,
+                `يجب إرسال جميع العناصر (${activeItems.length}) في قائمة الترتيب`,
             );
         }
-        const items = allItems.filter((it) => dto.orderedUuids.includes(it.uuid));
+        const items = activeItems.filter((it) => dto.orderedUuids.includes(it.uuid));
         if (items.length !== dto.orderedUuids.length) throw new NotFoundException('بعض العناصر غير موجودة');
 
         await this.prisma.$transaction(async (tx) => {
+            if (orphanedItems.length > 0) {
+                await tx.lessonBlockItem.updateMany({
+                    where: {
+                        id: { in: orphanedItems.map((it) => it.id) },
+                        isDeleted: false,
+                    },
+                    data: { isDeleted: true, deletedAt: new Date() },
+                });
+            }
             for (let i = 0; i < dto.orderedUuids.length; i++) {
                 const item = items.find((it) => it.uuid === dto.orderedUuids[i])!;
                 await tx.lessonBlockItem.update({ where: { id: item.id }, data: { orderIndex: i + 1 } });

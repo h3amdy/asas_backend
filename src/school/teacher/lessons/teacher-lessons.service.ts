@@ -97,13 +97,18 @@ export class TeacherLessonsService {
                     select: {
                         sizeBytes: true,
                         originalSizeBytes: true,
+                        isDeleted: true,
                     },
                 },
             },
         });
 
+        const activeVideoItems = videoItems.filter(
+            (row) => row.mediaAsset?.isDeleted !== true,
+        );
+
         const assetSizes = new Map<number, number>();
-        for (const row of videoItems) {
+        for (const row of activeVideoItems) {
             if (row.mediaAssetId == null) continue;
             if (!assetSizes.has(row.mediaAssetId)) {
                 assetSizes.set(
@@ -120,7 +125,7 @@ export class TeacherLessonsService {
 
         return {
             usedVideoBytes,
-            videoCount: videoItems.length,
+            videoCount: activeVideoItems.length,
             assetIds: new Set(assetSizes.keys()),
         };
     }
@@ -897,6 +902,7 @@ export class TeacherLessonsService {
                                 sizeBytes: true,
                                 originalSizeBytes: true,
                                 durationSec: true,
+                                isDeleted: true,
                             },
                         },
                     },
@@ -908,6 +914,7 @@ export class TeacherLessonsService {
         let videoCount = 0;
         for (const b of blocks) {
             for (const item of b.items) {
+                if (item.mediaAsset?.isDeleted === true) continue;
                 if (item.itemType !== 'VIDEO' || !item.mediaAsset?.uuid) continue;
                 videoCount++;
                 if (!videoAssetSizes.has(item.mediaAsset.uuid)) {
@@ -930,7 +937,9 @@ export class TeacherLessonsService {
                 uuid: b.uuid,
                 title: b.title,
                 orderIndex: b.orderIndex,
-                items: b.items.map((item) => ({
+                items: b.items
+                    .filter((item) => item.mediaAsset?.isDeleted !== true)
+                    .map((item) => ({
                     uuid: item.uuid,
                     itemType: item.itemType,
                     orderIndex: item.orderIndex,
@@ -1435,23 +1444,40 @@ export class TeacherLessonsService {
             throw new NotFoundException('الفقرة غير موجودة');
         }
 
-        // جلب كل العناصر للتحقق من شمولية القائمة
+        // جلب كل العناصر للتحقق من شمولية القائمة (مع عزل أي عناصر يتيمة لأصول محذوفة)
         const allItems = await this.prisma.lessonBlockItem.findMany({
             where: { blockId: block.id, isDeleted: false },
+            include: { mediaAsset: { select: { isDeleted: true } } },
         });
+        const orphanedItems = allItems.filter(
+            (it) => it.mediaAsset?.isDeleted === true,
+        );
+        const activeItems = allItems.filter(
+            (it) => it.mediaAsset?.isDeleted !== true,
+        );
 
-        if (dto.orderedUuids.length !== allItems.length) {
+        if (dto.orderedUuids.length !== activeItems.length) {
             throw new BadRequestException(
-                `يجب إرسال جميع العناصر (${allItems.length}) في قائمة الترتيب، تم إرسال ${dto.orderedUuids.length} فقط`,
+                `يجب إرسال جميع العناصر (${activeItems.length}) في قائمة الترتيب، تم إرسال ${dto.orderedUuids.length} فقط`,
             );
         }
 
-        const items = allItems.filter((it) => dto.orderedUuids.includes(it.uuid));
+        const items = activeItems.filter((it) => dto.orderedUuids.includes(it.uuid));
         if (items.length !== dto.orderedUuids.length) {
             throw new NotFoundException('بعض العناصر غير موجودة أو لا تنتمي لهذه الفقرة');
         }
 
         await this.prisma.$transaction(async (tx) => {
+            if (orphanedItems.length > 0) {
+                await tx.lessonBlockItem.updateMany({
+                    where: {
+                        id: { in: orphanedItems.map((it) => it.id) },
+                        isDeleted: false,
+                    },
+                    data: { isDeleted: true, deletedAt: new Date() },
+                });
+            }
+
             for (let i = 0; i < dto.orderedUuids.length; i++) {
                 const item = items.find((it) => it.uuid === dto.orderedUuids[i])!;
                 await tx.lessonBlockItem.update({

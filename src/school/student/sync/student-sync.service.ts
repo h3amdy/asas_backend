@@ -296,6 +296,7 @@ export class StudentSyncService {
                                                 durationSec: true,
                                                 processingStatus: true,
                                                 variantsJson: true,
+                                                isDeleted: true,
                                             },
                                         },
                                     },
@@ -341,7 +342,9 @@ export class StudentSyncService {
                         uuid: b.uuid,
                         title: b.title,
                         orderIndex: b.orderIndex,
-                        items: b.items.map(item => ({
+                        items: b.items
+                            .filter(item => item.mediaAsset?.isDeleted !== true)
+                            .map(item => ({
                             uuid: item.uuid,
                             itemType: item.itemType,
                             orderIndex: item.orderIndex,
@@ -383,6 +386,7 @@ export class StudentSyncService {
             for (const item of block.items) {
                 if (
                     item.mediaAsset?.uuid &&
+                    item.mediaAsset.isDeleted !== true &&
                     item.mediaAsset.kind !== 'VIDEO' &&
                     item.itemType !== 'VIDEO'
                 ) {

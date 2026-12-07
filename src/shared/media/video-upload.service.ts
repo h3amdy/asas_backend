@@ -34,6 +34,7 @@ import { DiskSpaceGuardService } from './disk-space-guard.service';
 import { FfprobeService } from './ffprobe.service';
 import { StorageService } from './storage.service';
 import { UploadValidationHelper } from './upload-validation.helper';
+import { cleanupOrphanedBlockItemsForDeletedAsset } from './orphan-block-item-cleanup.helper';
 import {
   MAX_VIDEO_CHUNK_SIZE_BYTES,
   MIN_VIDEO_CHUNK_SIZE_BYTES,
@@ -318,6 +319,11 @@ export class VideoUploadService {
               where: { id: s.media_asset_id },
               data: { isDeleted: true, deletedAt: now },
             });
+            await cleanupOrphanedBlockItemsForDeletedAsset(
+              tx,
+              s.media_asset_id,
+              now,
+            );
             return { kind: 'rejected', errors: probe.errors, session: s };
           }
           const info = probe.info;

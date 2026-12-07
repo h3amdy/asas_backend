@@ -38,6 +38,7 @@ import { StorageService } from '../../shared/media/storage.service';
 import { MediaAccessPolicyService } from '../../shared/media/media-access-policy.service';
 import { MediaLifecycleService } from '../../shared/media/media-lifecycle.service';
 import { VideoMediaConfig } from '../../shared/media/video-media.config';
+import { cleanupOrphanedBlockItemsForDeletedAsset } from '../../shared/media/orphan-block-item-cleanup.helper';
 import {
   DELETE_OBJECTS_JOB,
   deleteObjectsIdempotencyKey,
@@ -229,6 +230,11 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
                 },
               });
             }
+            await cleanupOrphanedBlockItemsForDeletedAsset(
+              tx,
+              locked.media_asset_id,
+              now,
+            );
             return {
               canceled: true,
               uploadTransport: locked.upload_transport ?? 'VPS_CHUNKED',
@@ -269,6 +275,11 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
                 deletedAt: now,
               },
             });
+            await cleanupOrphanedBlockItemsForDeletedAsset(
+              tx,
+              session.mediaAsset.id,
+              now,
+            );
           }
           return {
             canceled: true,

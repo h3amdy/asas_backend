@@ -35,6 +35,7 @@ import {
 } from './media-magic-bytes';
 import { StorageService } from './storage.service';
 import { VideoMediaConfig } from './video-media.config';
+import { cleanupOrphanedBlockItemsForDeletedAsset } from './orphan-block-item-cleanup.helper';
 
 export interface LockedChunkSessionRow {
   id: number;
@@ -784,6 +785,11 @@ export class UploadValidationHelper {
           where: { id: locked.mediaAssetId },
           data: { isDeleted: true, deletedAt: now },
         });
+        await cleanupOrphanedBlockItemsForDeletedAsset(
+          tx,
+          locked.mediaAssetId,
+          now,
+        );
       };
 
       if (typeof prisma.$transaction === 'function') {

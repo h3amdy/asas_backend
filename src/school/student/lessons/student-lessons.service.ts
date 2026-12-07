@@ -269,6 +269,7 @@ export class StudentLessonsService {
                                                 durationSec: true,
                                                 processingStatus: true,
                                                 variantsJson: true,
+                                                isDeleted: true,
                                             },
                                         },
                                     },
@@ -297,7 +298,9 @@ export class StudentLessonsService {
             uuid: b.uuid,
             title: b.title,
             orderIndex: b.orderIndex,
-            items: b.items.map((item) => ({
+            items: b.items
+                .filter((item) => item.mediaAsset?.isDeleted !== true)
+                .map((item) => ({
                 uuid: item.uuid,
                 itemType: item.itemType,
                 orderIndex: item.orderIndex,

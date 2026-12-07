@@ -43,6 +43,7 @@ export { isOriginalMimePlayable };
 import { R2StorageProvider } from './r2-storage.provider';
 import { StorageOperationError } from './storage-errors';
 import { StorageService } from './storage.service';
+import { cleanupOrphanedBlockItemsForDeletedAsset } from './orphan-block-item-cleanup.helper';
 import { UploadValidationHelper } from './upload-validation.helper';
 import { VideoMediaConfig } from './video-media.config';
 import {
@@ -1582,6 +1583,7 @@ export class DirectUploadService {
       select: {
         id: true,
         uuid: true,
+        mediaAssetId: true,
         status: true,
         r2TempKey: true,
         r2UploadId: true,
@@ -1611,21 +1613,55 @@ export class DirectUploadService {
       });
     }
 
-    const updated = await this.prisma.mediaUploadSession.updateMany({
-      where: {
-        id: preRead.id,
-        status: {
-          in: [MediaUploadStatus.INITIATED, MediaUploadStatus.UPLOADING],
+    const now = new Date();
+    const runInTx = async (tx: Prisma.TransactionClient) => {
+      const updated = await tx.mediaUploadSession.updateMany({
+        where: {
+          id: preRead.id,
+          status: {
+            in: [MediaUploadStatus.INITIATED, MediaUploadStatus.UPLOADING],
+          },
+          completeRequestStartedAt: null,
         },
-        completeRequestStartedAt: null,
-      },
-      data: {
-        status: MediaUploadStatus.CANCELED,
-        canceledAt: new Date(),
-      },
-    });
-    if (updated.count !== 1) {
-      throw new ConflictException('CONCURRENT_SESSION_STATE_CHANGED');
+        data: {
+          status: MediaUploadStatus.CANCELED,
+          canceledAt: now,
+        },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException('CONCURRENT_SESSION_STATE_CHANGED');
+      }
+
+      if (
+        preRead.mediaAssetId != null &&
+        typeof tx.mediaAsset?.updateMany === 'function'
+      ) {
+        const deletedAsset = await tx.mediaAsset.updateMany({
+          where: {
+            id: preRead.mediaAssetId,
+            isDeleted: false,
+            originalStatus: 'UPLOADING',
+            processingStatus: ProcessingStatus.PENDING,
+          },
+          data: { isDeleted: true, deletedAt: now },
+        });
+        if (deletedAsset.count > 0) {
+          await cleanupOrphanedBlockItemsForDeletedAsset(
+            tx,
+            preRead.mediaAssetId,
+            now,
+          );
+        }
+      }
+    };
+
+    if (typeof this.prisma.$transaction === 'function') {
+      await this.prisma.$transaction(runInTx, {
+        timeout: 15_000,
+        maxWait: 10_000,
+      });
+    } else {
+      await runInTx(this.prisma as unknown as Prisma.TransactionClient);
     }
 
     // بعد التزام CANCELED فقط وضمن PRE_SEND_PHASES: تنظيف R2 أو الإدراج في media_r2_orphan_cleanup
