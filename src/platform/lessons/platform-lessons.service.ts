@@ -24,6 +24,7 @@ import {
     assertMinimumQuestionsForReady,
     lockLessonTemplateStatusForUpdate,
 } from '../../common/validation/lesson-questions.rule';
+import { assertLessonMediaReadyForReady } from '../../common/validation/lesson-media-readiness.rule';
 import {
     bumpPlatformContentRevision,
     bumpPlatformMetadataRevision,
@@ -576,6 +577,7 @@ export class PlatformLessonsService {
                     where: { templateId: lesson.id, isDeleted: false },
                 });
                 assertMinimumQuestionsForReady(questionsCount);
+                await assertLessonMediaReadyForReady(tx, lesson.id);
             }
 
             const updated = await tx.lessonTemplate.update({

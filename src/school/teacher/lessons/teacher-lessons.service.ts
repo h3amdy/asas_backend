@@ -27,6 +27,7 @@ import {
     assertMinimumQuestionsForReady,
     lockLessonTemplateStatusForUpdate,
 } from '../../../common/validation/lesson-questions.rule';
+import { assertLessonMediaReadyForReady } from '../../../common/validation/lesson-media-readiness.rule';
 
 @Injectable()
 export class TeacherLessonsService {
@@ -834,6 +835,7 @@ export class TeacherLessonsService {
                     where: { templateId: lesson.id, isDeleted: false },
                 });
                 assertMinimumQuestionsForReady(questionsCount);
+                await assertLessonMediaReadyForReady(tx, lesson.id);
             }
 
             // DEC-020 §10.3: READY → DRAFT — ممنوع إذا يوجد Lesson نشط

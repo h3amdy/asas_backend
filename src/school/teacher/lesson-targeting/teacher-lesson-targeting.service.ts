@@ -4,6 +4,7 @@ import { PrismaService } from '../../../prisma/prisma.service';
 import { SaveTargetingDto } from '../lessons/dto/save-targeting.dto';
 import { LessonDeliveryService } from './lesson-delivery.service';
 import { assertMinimumQuestionsForPublish } from '../../../common/validation/lesson-questions.rule';
+import { assertLessonMediaReadyForPublish } from '../../../common/validation/lesson-media-readiness.rule';
 
 @Injectable()
 export class TeacherLessonTargetingService {
@@ -506,6 +507,7 @@ export class TeacherLessonTargetingService {
             where: { templateId: template.id, isDeleted: false },
         });
         assertMinimumQuestionsForPublish(questionsCount);
+        await assertLessonMediaReadyForPublish(this.prisma, template.id);
 
         // جلب سياسة المدرسة
         const school = await this.prisma.school.findUnique({
