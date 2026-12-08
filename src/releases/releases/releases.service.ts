@@ -160,6 +160,30 @@ export class ReleasesService {
       );
     }
 
+    // ── Monotonic Version Guard: منع نشر إصدار برقم بناء أقل من أو يساوي أعلى إصدار سبق نشره ──
+    const highestPreviouslyPublished = await this.prisma.release.findFirst({
+      where: {
+        appId: release.appId,
+        isDeleted: false,
+        id: { not: release.id },
+        OR: [
+          { status: { in: ['PUBLISHED', 'DEPRECATED'] } },
+          { publishedAt: { not: null } },
+        ],
+      },
+      orderBy: { versionCode: 'desc' },
+      select: { versionCode: true, versionName: true, status: true },
+    });
+
+    if (
+      highestPreviouslyPublished &&
+      release.versionCode <= highestPreviouslyPublished.versionCode
+    ) {
+      throw new BadRequestException(
+        `لا يمكن نشر إصدار برقم بناء (${release.versionCode}) أقل من أو يساوي أعلى إصدار سبق نشره (${highestPreviouslyPublished.versionName} / ${highestPreviouslyPublished.versionCode}) لنفس التطبيق.`,
+      );
+    }
+
     return this._transition(uuid, ['DRAFT', 'TESTING'], 'PUBLISHED', {
       publishedAt: new Date(),
     });

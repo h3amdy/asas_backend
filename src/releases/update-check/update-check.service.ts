@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CheckUpdateDto } from '../dto/check-update.dto';
+import { normalizeLegacySplitBuildForThreshold } from './build-number.util';
 
 export interface CheckUpdateResponse {
   updateAvailable: boolean;
@@ -84,8 +85,12 @@ export class UpdateCheckService {
     const currentBuild = dto.currentBuild;
     const latestBuild = targetRelease.versionCode;
 
-    // الجهاز محدّث
-    if (currentBuild >= latestBuild) {
+    // الجهاز محدّث (مع تطبيع مقيّد للنطاق التاريخي عند المقارنة بحدّ < 1000 فقط)
+    const effectiveBuildForLatest = normalizeLegacySplitBuildForThreshold(
+      currentBuild,
+      latestBuild,
+    );
+    if (effectiveBuildForLatest >= latestBuild) {
       return this._noUpdate();
     }
 
@@ -93,11 +98,14 @@ export class UpdateCheckService {
     let updatePolicy: 'OPTIONAL' | 'REQUIRED' = targetRelease.updatePolicy as any;
 
     // إذا الإصدار الحالي أقل من الحد الأدنى المدعوم → إجباري بالقوة
-    if (
-      targetRelease.minimumSupportedVersionCode &&
-      currentBuild < targetRelease.minimumSupportedVersionCode
-    ) {
-      updatePolicy = 'REQUIRED';
+    if (targetRelease.minimumSupportedVersionCode) {
+      const effectiveBuildForMin = normalizeLegacySplitBuildForThreshold(
+        currentBuild,
+        targetRelease.minimumSupportedVersionCode,
+      );
+      if (effectiveBuildForMin < targetRelease.minimumSupportedVersionCode) {
+        updatePolicy = 'REQUIRED';
+      }
     }
 
     // البحث عن رابط التحميل
