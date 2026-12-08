@@ -499,6 +499,8 @@ describe('P4-5a — MediaLifecycleService (Symmetric FOR UPDATE & Atomic Soft De
     );
 
     expect(res.softDeletedAssetIds).toEqual([10]);
+    expect(res.softDeletedAssetUuids).toEqual(['video-zero-refs']);
+    expect(res.canceledUploadSessionIds).toEqual([]);
     expect(res.remainingCounts).toEqual({ 10: 0, 20: 1, 30: 0 });
     expect(prismaMock.mediaAsset.update).toHaveBeenCalledTimes(1);
     expect(prismaMock.mediaAsset.update).toHaveBeenCalledWith(
@@ -511,5 +513,74 @@ describe('P4-5a — MediaLifecycleService (Symmetric FOR UPDATE & Atomic Soft De
         }),
       }),
     );
+  });
+
+  it('reconcileUnlinkedAssetsUnderLock يلغي جلسات الأصول المحذوفة فقط (10) ولا يمس المرتبطة (20) أو الصور (30)', async () => {
+    prismaMock.mediaR2OrphanCleanup = { create: jest.fn().mockResolvedValue({}) };
+    prismaMock.$queryRaw
+      .mockResolvedValueOnce([
+        {
+          id: 10,
+          uuid: 'video-zero-refs',
+          kind: 'VIDEO',
+          ownerType: 'SCHOOL',
+          schoolId: 1,
+          storageProvider: 'R2',
+          processingStatus: 'DONE',
+          isDeleted: false,
+          rowVersion: 1,
+        },
+        {
+          id: 20,
+          uuid: 'video-still-linked',
+          kind: 'VIDEO',
+          ownerType: 'SCHOOL',
+          schoolId: 1,
+          storageProvider: 'R2',
+          processingStatus: 'DONE',
+          isDeleted: false,
+          rowVersion: 1,
+        },
+        {
+          id: 30,
+          uuid: 'image-zero-refs',
+          kind: 'IMAGE',
+          ownerType: 'SCHOOL',
+          schoolId: 1,
+          storageProvider: 'LOCAL',
+          processingStatus: 'DONE',
+          isDeleted: false,
+          rowVersion: 1,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          id: 701,
+          uuid: 'sess-701',
+          media_asset_id: 10,
+          upload_transport: 'DIRECT_R2_MULTIPART',
+          r2_temp_key: 'school/10/orig.mp4',
+          r2_upload_id: 'up-701',
+        },
+      ]);
+
+    prismaMock.lessonBlockItem.count
+      .mockResolvedValueOnce(0) // asset 10
+      .mockResolvedValueOnce(1) // asset 20
+      .mockResolvedValueOnce(0); // asset 30
+
+    const res = await lifecycle.reconcileUnlinkedAssetsUnderLock(
+      prismaMock,
+      [30, 10, 20],
+    );
+
+    expect(res.softDeletedAssetIds).toEqual([10]);
+    expect(res.softDeletedAssetUuids).toEqual(['video-zero-refs']);
+    expect(res.canceledUploadSessionIds).toEqual([701]);
+    expect(prismaMock.$queryRaw).toHaveBeenCalledTimes(2);
+    // الثانية يجب أن تمرر [10] فقط في filter الأصول
+    const secondCallValues = prismaMock.$queryRaw.mock.calls[1][0]?.values ?? [];
+    expect(secondCallValues).toContainEqual([10]);
+    expect(prismaMock.mediaR2OrphanCleanup.create).toHaveBeenCalledTimes(1);
   });
 });

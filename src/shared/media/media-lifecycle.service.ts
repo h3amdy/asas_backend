@@ -19,6 +19,10 @@ import {
   AssetAccessSnapshot,
   MediaAccessPolicyService,
 } from './media-access-policy.service';
+import {
+  cancelPreSendSessionsOfDeletedAssets,
+  UPLOAD_CANCEL_REASON_ASSET_UNLINKED,
+} from './stale-upload-session-cancel.helper';
 
 export interface LockedMediaAssetRow extends AssetAccessSnapshot {
   rowVersion: number;
@@ -38,6 +42,8 @@ export interface ResolveAndLockForLinkParams {
 
 export interface ReconcileUnlinkedResult {
   softDeletedAssetIds: number[];
+  softDeletedAssetUuids: string[];
+  canceledUploadSessionIds: number[];
   remainingCounts: Record<number, number>;
 }
 
@@ -264,6 +270,7 @@ export class MediaLifecycleService {
   ): Promise<ReconcileUnlinkedResult> {
     const lockedRows = await this.lockMediaAssetsForUpdate(tx, assetIds);
     const softDeletedAssetIds: number[] = [];
+    const softDeletedAssetUuids: string[] = [];
     const remainingCounts: Record<number, number> = {};
 
     for (const row of lockedRows) {
@@ -280,14 +287,27 @@ export class MediaLifecycleService {
           },
         });
         softDeletedAssetIds.push(row.id);
+        softDeletedAssetUuids.push(row.uuid);
         this.logger.log(
           `🗑️ [AtomicLifecycle] تم الحذف المنطقي لأصل الفيديو uuid=${row.uuid} (id=${row.id}) لوصول مراجعه النشطة إلى صفر.`,
         );
       }
     }
 
+    let canceledUploadSessionIds: number[] = [];
+    if (softDeletedAssetIds.length > 0) {
+      const canceledSessions = await cancelPreSendSessionsOfDeletedAssets(tx, {
+        assetIds: softDeletedAssetIds,
+        now: new Date(),
+        reason: UPLOAD_CANCEL_REASON_ASSET_UNLINKED,
+      });
+      canceledUploadSessionIds = canceledSessions.map((s) => s.id);
+    }
+
     return {
       softDeletedAssetIds,
+      softDeletedAssetUuids,
+      canceledUploadSessionIds,
       remainingCounts,
     };
   }

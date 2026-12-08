@@ -713,6 +713,7 @@ export class TeacherLessonsService {
         }
 
         const now = new Date();
+        let releasedMediaAssetUuids: string[] = [];
 
         await this.prisma.$transaction(async (tx) => {
             const itemsWithMedia = await tx.lessonBlockItem.findMany({
@@ -786,14 +787,19 @@ export class TeacherLessonsService {
             });
 
             if (assetIds.length > 0) {
-                await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(
-                    tx,
-                    assetIds,
-                );
+                const reconcile =
+                    await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(
+                        tx,
+                        assetIds,
+                    );
+                releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
         });
 
-        return { message: 'تم حذف الدرس بنجاح' };
+        return {
+            message: 'تم حذف الدرس بنجاح',
+            releasedMediaAssetUuids,
+        };
     }
 
     // ═════════════════════════════════════════════════════════
@@ -1080,6 +1086,7 @@ export class TeacherLessonsService {
         }
 
         const now = new Date();
+        let releasedMediaAssetUuids: string[] = [];
 
         await this.prisma.$transaction(async (tx) => {
             const itemsWithMedia = await tx.lessonBlockItem.findMany({
@@ -1109,16 +1116,21 @@ export class TeacherLessonsService {
             });
 
             if (assetIds.length > 0) {
-                await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(
-                    tx,
-                    assetIds,
-                );
+                const reconcile =
+                    await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(
+                        tx,
+                        assetIds,
+                    );
+                releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
 
             await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
-        return { message: 'تم حذف الفقرة بنجاح' };
+        return {
+            message: 'تم حذف الفقرة بنجاح',
+            releasedMediaAssetUuids,
+        };
     }
 
     // ─────── إعادة ترتيب الفقرات ─────────────────────────────────
@@ -1337,14 +1349,18 @@ export class TeacherLessonsService {
                 },
             });
 
+            let releasedMediaAssetUuids: string[] = [];
             if (
                 resolvedMediaAssetId !== undefined &&
                 item.mediaAssetId != null &&
                 item.mediaAssetId !== resolvedMediaAssetId
             ) {
-                await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(tx, [
-                    item.mediaAssetId,
-                ]);
+                const reconcile =
+                    await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(
+                        tx,
+                        [item.mediaAssetId],
+                    );
+                releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
 
             await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
@@ -1361,6 +1377,7 @@ export class TeacherLessonsService {
                     : null,
                 durationSec: updated.mediaAsset?.durationSec ?? null,
                 caption: updated.caption,
+                releasedMediaAssetUuids,
             };
         });
     }
@@ -1395,6 +1412,7 @@ export class TeacherLessonsService {
             throw new NotFoundException('العنصر غير موجود');
         }
 
+        let releasedMediaAssetUuids: string[] = [];
         await this.prisma.$transaction(async (tx) => {
             const assetIds = this.mediaLifecycle.normalizeAndSortAssetIds([
                 item.mediaAssetId,
@@ -1412,16 +1430,21 @@ export class TeacherLessonsService {
             });
 
             if (assetIds.length > 0) {
-                await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(
-                    tx,
-                    assetIds,
-                );
+                const reconcile =
+                    await this.mediaLifecycle.reconcileUnlinkedAssetsUnderLock(
+                        tx,
+                        assetIds,
+                    );
+                releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
 
             await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
         });
 
-        return { message: 'تم حذف العنصر بنجاح' };
+        return {
+            message: 'تم حذف العنصر بنجاح',
+            releasedMediaAssetUuids,
+        };
     }
 
     // ─────── إعادة ترتيب العناصر ─────────────────────────────────

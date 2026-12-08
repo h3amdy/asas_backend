@@ -40,6 +40,11 @@ import { MediaLifecycleService } from '../../shared/media/media-lifecycle.servic
 import { VideoMediaConfig } from '../../shared/media/video-media.config';
 import { cleanupOrphanedBlockItemsForDeletedAsset } from '../../shared/media/orphan-block-item-cleanup.helper';
 import {
+  CANCELED_SESSION_R2_CLEANUP_DELAY_SEC,
+  cancelPreSendSessionsOfDeletedAssets,
+  UPLOAD_CANCEL_REASON_STALE_DELETED_ASSET,
+} from '../../shared/media/stale-upload-session-cancel.helper';
+import {
   DELETE_OBJECTS_JOB,
   deleteObjectsIdempotencyKey,
 } from '../../shared/media/worker/delete-objects.processor';
@@ -104,8 +109,14 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
     await this.cleanupExpiredSessions().catch((e: unknown) =>
       this.logger.error('Hourly expired-session cleanup failed:', e),
     );
+    await this.cancelStaleSessionsOfDeletedAssets().catch((e: unknown) =>
+      this.logger.error('Hourly stale-deleted-asset session cancel failed:', e),
+    );
     await this.processOrphanCleanupQueue().catch((e: unknown) =>
       this.logger.error('Hourly orphan-cleanup queue failed:', e),
+    );
+    await this.cleanupCanceledVpsTempFiles().catch((e: unknown) =>
+      this.logger.error('Hourly canceled-VPS temp-file cleanup failed:', e),
     );
     await this.directUpload?.recoverStaleCompletingSessions().catch((e: unknown) =>
       this.logger.error('Hourly stale-completing recovery failed:', e),
@@ -322,6 +333,91 @@ export class MediaCleanupService implements OnModuleInit, OnModuleDestroy {
     }
 
     this.logger.log(`🧹 Cleaned ${cleaned} expired sessions`);
+    return cleaned;
+  }
+
+  /**
+   * ①.أ-2 كنس جلسات الرفع قبل الإرسال لأصول محذوفة منطقياً (ذاتي الإصلاح):
+   * يلتقط الجلسات العالقة التي فاتها الحذف الفوري (مثل القفل المتزامن أثناء SKIP LOCKED).
+   */
+  async cancelStaleSessionsOfDeletedAssets(
+    now: Date = new Date(),
+  ): Promise<number> {
+    if (typeof this.prisma.$transaction !== 'function') {
+      return 0;
+    }
+
+    const batchSize = 200;
+    const maxBatches = 10;
+    let totalCanceled = 0;
+
+    for (let batch = 0; batch < maxBatches; batch++) {
+      const canceled = await this.prisma.$transaction(
+        (tx) =>
+          cancelPreSendSessionsOfDeletedAssets(tx, {
+            now,
+            reason: UPLOAD_CANCEL_REASON_STALE_DELETED_ASSET,
+            limit: batchSize,
+          }),
+        { timeout: 15_000, maxWait: 10_000 },
+      );
+      totalCanceled += canceled.length;
+      if (canceled.length < batchSize) {
+        break;
+      }
+    }
+
+    if (totalCanceled > 0) {
+      this.logger.log(
+        `🧹 [Sweep] ألغيت ${totalCanceled} جلسة رفع قبل الإرسال لأصول محذوفة.`,
+      );
+    }
+
+    return totalCanceled;
+  }
+
+  /**
+   * ①.ج تنظيف ملفات tmp/{sessionUuid}.part لجلسات VPS_CHUNKED الملغاة بعد مهلة الأمان (35 دقيقة .. 48 ساعة).
+   * - لا يمس أبداً tmp/video-staging/ (ملفات المعالجة) ولا الجلسات المكتملة.
+   * - آمن للتكرار (deleteTempFile يتجاهل ENOENT).
+   */
+  async cleanupCanceledVpsTempFiles(now: Date = new Date()): Promise<number> {
+    if (typeof this.prisma.mediaUploadSession?.findMany !== 'function') {
+      return 0;
+    }
+
+    const minCanceledAt = new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    const maxCanceledAt = new Date(
+      now.getTime() - CANCELED_SESSION_R2_CLEANUP_DELAY_SEC * 1000,
+    );
+
+    const sessions = await this.prisma.mediaUploadSession.findMany({
+      where: {
+        status: MediaUploadStatus.CANCELED,
+        uploadTransport: 'VPS_CHUNKED',
+        canceledAt: {
+          gte: minCanceledAt,
+          lte: maxCanceledAt,
+        },
+      },
+      select: { uuid: true },
+      orderBy: { canceledAt: 'asc' },
+      take: 500,
+    });
+
+    let cleaned = 0;
+    for (const s of sessions) {
+      try {
+        await this.storage.deleteTempFile(s.uuid);
+        cleaned++;
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : String(e);
+        this.logger.warn(
+          `Failed to delete temp .part for canceled VPS session ${s.uuid}: ${msg}`,
+        );
+      }
+    }
+
     return cleaned;
   }
 
