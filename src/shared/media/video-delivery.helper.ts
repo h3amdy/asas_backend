@@ -394,6 +394,31 @@ const FLAT_VARIANT_POLICY: Record<
   },
 };
 
+/**
+ * توافق خلفي مقصود مع الإصدارات القديمة غير المحدَّثة من التطبيقات:
+ * تُطبع `'thumbnail'` و`'large'` لنوع IMAGE فقط إلى `'medium'` لأن `'medium'` مضمونة
+ * التوليد في كل الأصول (بما فيها الأصول الأقدم التي قد لا تملك `'thumb'`)، وبذلك
+ * تُرجع استجابة موثقة (`is_original_fallback: false`) يخزنها `DownloadWorker` القديم
+ * تحت اسم النسخة التي طلبها كـ `READY` دون تلويث كاش `'original'` أو فشل `INVALID_VARIANT`.
+ * (في المقابل يطبع العميل الجديد `'thumbnail'` إلى `'thumb'` لتفعيل Smart Fallback المحلي).
+ */
+const LEGACY_IMAGE_VARIANT_ALIASES: Record<string, string> = {
+  thumbnail: 'medium',
+  large: 'medium',
+};
+
+function normalizeFlatRequestedVariant(
+  kind: string,
+  requestedVariant?: string,
+): string {
+  const trimmed = (requestedVariant ?? '').trim();
+  if (!trimmed) return '';
+  if (kind === 'IMAGE') {
+    return LEGACY_IMAGE_VARIANT_ALIASES[trimmed.toLowerCase()] ?? trimmed;
+  }
+  return trimmed;
+}
+
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 
 export interface ResolvedFlatVariant {
@@ -473,7 +498,8 @@ export function resolveFlatR2Variant(
     });
   }
 
-  const target = (requestedVariant ?? '').trim() || policy.defaultVariant;
+  const target =
+    normalizeFlatRequestedVariant(kind, requestedVariant) || policy.defaultVariant;
   if (!policy.allowed.includes(target)) {
     throw new BadRequestException({
       error: 'INVALID_VARIANT',
@@ -646,6 +672,8 @@ export async function generateMediaDownloadUrlResponse(params: {
       });
     }
 
+    const effectiveReq = normalizeFlatRequestedVariant(kindStr, requestedVariant);
+
     if (asset.originalStatus === 'ORIGINAL_FAILED') {
       throw new ConflictException({
         error: 'NOT_READY',
@@ -665,14 +693,14 @@ export async function generateMediaDownloadUrlResponse(params: {
         asset.originalStatus === 'ORIGINAL_STORED' &&
         asset.isOriginalPlayable === true);
 
-    if (trimmedReq && !policy.allowed.includes(trimmedReq)) {
+    if (effectiveReq && !policy.allowed.includes(effectiveReq)) {
       if (canServeFlatVariants && hasVariantsJson) {
-        resolveFlatR2Variant(kindStr, asset.variantsJson!, requestedVariant);
+        resolveFlatR2Variant(kindStr, asset.variantsJson!, effectiveReq);
       }
       throw new BadRequestException({
         error: 'INVALID_VARIANT',
         available_variants: playableOriginal ? ['original'] : [],
-        message: `النسخة المطلوبة (${trimmedReq}) غير مسموحة لهذا النوع من الملفات`,
+        message: `النسخة المطلوبة (${effectiveReq}) غير مسموحة لهذا النوع من الملفات`,
       });
     }
 
@@ -681,7 +709,7 @@ export async function generateMediaDownloadUrlResponse(params: {
         const resolved = resolveFlatR2Variant(
           kindStr,
           asset.variantsJson!,
-          requestedVariant,
+          effectiveReq,
         );
         if (
           resolved.variant === 'original' &&
@@ -696,7 +724,7 @@ export async function generateMediaDownloadUrlResponse(params: {
         }
         const isImplicitOriginalFallback =
           resolved.variant === 'original' &&
-          trimmedReq !== 'original' &&
+          effectiveReq !== 'original' &&
           policy.defaultVariant !== 'original';
         return signAndBuildDownloadUrlResponse({
           r2Storage,
@@ -717,7 +745,7 @@ export async function generateMediaDownloadUrlResponse(params: {
         if (err instanceof BadRequestException) {
           const canFallback =
             playableOriginal !== null &&
-            (trimmedReq === 'original' || policy.fallbackToOriginal);
+            (effectiveReq === 'original' || policy.fallbackToOriginal);
           if (!canFallback) throw err;
         } else if (err instanceof ConflictException) {
           if (
@@ -734,9 +762,9 @@ export async function generateMediaDownloadUrlResponse(params: {
 
     const canServeNonVideoOriginalFallback =
       playableOriginal !== null &&
-      (trimmedReq === '' ||
-        trimmedReq === 'original' ||
-        (policy.fallbackToOriginal && policy.allowed.includes(trimmedReq)));
+      (effectiveReq === '' ||
+        effectiveReq === 'original' ||
+        (policy.fallbackToOriginal && policy.allowed.includes(effectiveReq)));
 
     if (canServeNonVideoOriginalFallback && playableOriginal) {
       return signAndBuildDownloadUrlResponse({

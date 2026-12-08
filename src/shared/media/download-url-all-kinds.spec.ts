@@ -126,6 +126,9 @@ describe('MEDIA-R2 A1 — download-url لكل الأنواع', () => {
       await expect(call(pdfAsset, 'medium')).rejects.toThrow(
         BadRequestException,
       );
+      await expect(call(pdfAsset, 'thumbnail')).rejects.toThrow(
+        BadRequestException,
+      );
     });
   });
 
@@ -160,6 +163,17 @@ describe('MEDIA-R2 A1 — download-url لكل الأنواع', () => {
       await expect(call(imageAsset, 'thumb')).resolves.toMatchObject({
         variant: 'original',
         sha256: SHA_A,
+      });
+    });
+
+    it('يطبع الأسماء القديمة للصور (thumbnail و large) إلى medium لتوافق النسخ القديمة', async () => {
+      await expect(call(imageAsset, 'thumbnail')).resolves.toMatchObject({
+        variant: 'medium',
+        sha256: SHA_B,
+      });
+      await expect(call(imageAsset, 'large')).resolves.toMatchObject({
+        variant: 'medium',
+        sha256: SHA_B,
       });
     });
 
