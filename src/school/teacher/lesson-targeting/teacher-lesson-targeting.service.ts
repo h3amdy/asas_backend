@@ -5,6 +5,7 @@ import { SaveTargetingDto } from '../lessons/dto/save-targeting.dto';
 import { LessonDeliveryService } from './lesson-delivery.service';
 import { assertMinimumQuestionsForPublish } from '../../../common/validation/lesson-questions.rule';
 import { assertLessonMediaReadyForPublish } from '../../../common/validation/lesson-media-readiness.rule';
+import { isTimetableSlotValidForLesson } from '../../common/helpers/lesson-slot-validity.helper';
 
 @Injectable()
 export class TeacherLessonTargetingService {
@@ -425,7 +426,7 @@ export class TeacherLessonTargetingService {
         });
     }
 
-    // جلب الاستهداف الحالي
+    // جلب الاستهداف الحالي (للقراءة فقط — يستبعد الحصص المفرّغة أو غير الصالحة دون حذف أي سجل تاريخي)
     async getTargeting(schoolId: number, userUuid: string, lessonTemplateUuid: string) {
         const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
 
@@ -439,27 +440,78 @@ export class TeacherLessonTargetingService {
             where: { templateId: template.id, isDeleted: false },
             include: {
                 targets: {
-                    include: { section: { select: { uuid: true, name: true } } },
+                    include: { section: { select: { id: true, uuid: true, name: true } } },
                 },
                 timetableSlots: {
-                    where: {
-                        timetableSlot: {
-                            isDeleted: false,
-                            timetable: { section: { grade: { schoolId } } },
-                        },
-                    },
                     include: {
                         timetableSlot: {
-                            select: { uuid: true, weekday: true, lessonNumber: true },
+                            select: {
+                                uuid: true,
+                                weekday: true,
+                                lessonNumber: true,
+                                isDeleted: true,
+                                subjectSectionId: true,
+                                timetable: {
+                                    select: {
+                                        sectionId: true,
+                                        status: true,
+                                        isDeleted: true,
+                                        section: {
+                                            select: {
+                                                isDeleted: true,
+                                                grade: {
+                                                    select: {
+                                                        schoolId: true,
+                                                        isDeleted: true,
+                                                    },
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                                subjectSection: {
+                                    select: {
+                                        subjectId: true,
+                                        sectionId: true,
+                                        isDeleted: true,
+                                    },
+                                },
+                            },
                         },
                         target: {
-                            include: { section: { select: { uuid: true } } },
+                            select: {
+                                sectionId: true,
+                                section: { select: { uuid: true } },
+                            },
                         },
                     },
                 },
             },
         });
         if (!lesson) throw new NotFoundException('لم يتم استهداف هذا الدرس بعد');
+
+        const targetedSectionIds = new Set(
+            lesson.targets
+                .map((t) => t.sectionId ?? t.section?.id)
+                .filter((id): id is number => typeof id === 'number'),
+        );
+
+        // DEC-020 §10.1 / INV-007: الدروس المنشورة والمؤرشفة تبقى قراءتها التاريخية كاملة دون إسقاط حصصها
+        const isHistoricalImmutable =
+            lesson.status === 'PUBLISHED' || lesson.status === 'ARCHIVED';
+        const slotsToReturn = isHistoricalImmutable
+            ? lesson.timetableSlots.filter((l) => l.timetableSlot != null)
+            : lesson.timetableSlots.filter((l) =>
+                  isTimetableSlotValidForLesson(l.timetableSlot, {
+                      schoolId,
+                      subjectId: template.subjectId,
+                      expectedSectionId: l.target?.sectionId ?? null,
+                      targetedSectionIds,
+                  }),
+              );
+        const excludedInvalidSlotsCount = isHistoricalImmutable
+            ? 0
+            : lesson.timetableSlots.length - slotsToReturn.length;
 
         return {
             lessonUuid: lesson.uuid,
@@ -472,13 +524,14 @@ export class TeacherLessonTargetingService {
                 scheduledAt: t.scheduledAt,
                 publishedAt: t.publishedAt,
             })),
-            assignedSlots: lesson.timetableSlots.map((l) => ({
+            assignedSlots: slotsToReturn.map((l) => ({
                 slotUuid: l.timetableSlot.uuid,
                 sectionUuid: l.target?.section?.uuid ?? null,
                 weekday: l.timetableSlot.weekday,
                 lessonNumber: l.timetableSlot.lessonNumber,
                 weekDate: l.weekDate,
             })),
+            excludedInvalidSlotsCount,
         };
     }
 

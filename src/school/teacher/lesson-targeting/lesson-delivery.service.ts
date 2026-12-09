@@ -13,6 +13,7 @@ import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { DeliveryPolicy } from '@prisma/client';
 import { computeEarliestSlotScheduledAtUtc } from '../../common/helpers/lesson-schedule-time.helper';
+import { isTimetableSlotValidForLesson } from '../../common/helpers/lesson-slot-validity.helper';
 
 @Injectable()
 export class LessonDeliveryService {
@@ -168,10 +169,26 @@ export class LessonDeliveryService {
     private async deliverScheduled(lessonId: number, actorUserId: number) {
         const lesson = await this.prisma.lesson.findUnique({
             where: { id: lessonId },
-            select: { id: true, uuid: true, linkType: true },
+            select: {
+                id: true,
+                uuid: true,
+                status: true,
+                linkType: true,
+                schoolId: true,
+                subjectId: true,
+            },
         });
 
         if (!lesson) throw new BadRequestException('الدرس غير موجود');
+        if (lesson.status === 'PUBLISHED') {
+            throw new BadRequestException('الدرس منشور مسبقاً');
+        }
+        if (lesson.status === 'SCHEDULED') {
+            throw new BadRequestException('الدرس مجدول مسبقاً');
+        }
+        if (lesson.status === 'ARCHIVED') {
+            throw new BadRequestException('الدرس مؤرشف — لا يمكن نشره');
+        }
 
         // BR-P4-09: دروس ADDITIONAL تُنشر فوراً مع SCHEDULED
         if (lesson.linkType !== 'SLOT_COVERAGE') {
@@ -184,7 +201,7 @@ export class LessonDeliveryService {
         return this.prisma.$transaction(async (tx) => {
             const now = new Date();
 
-            // جلب targets مع حصصها
+            // جلب targets مع حصصها والتحقق من صلاحيتها حسب حالة الجدول الحالية
             const targets = await tx.lessonTarget.findMany({
                 where: { lessonId },
                 include: {
@@ -192,10 +209,36 @@ export class LessonDeliveryService {
                     timetableSlots: {
                         include: {
                             timetableSlot: {
-                                include: {
+                                select: {
+                                    uuid: true,
+                                    weekday: true,
+                                    lessonNumber: true,
+                                    isDeleted: true,
+                                    subjectSectionId: true,
                                     timetable: {
-                                        include: {
+                                        select: {
+                                            sectionId: true,
+                                            status: true,
+                                            isDeleted: true,
+                                            section: {
+                                                select: {
+                                                    isDeleted: true,
+                                                    grade: {
+                                                        select: {
+                                                            schoolId: true,
+                                                            isDeleted: true,
+                                                        },
+                                                    },
+                                                },
+                                            },
                                             term: { select: { startDate: true } },
+                                        },
+                                    },
+                                    subjectSection: {
+                                        select: {
+                                            subjectId: true,
+                                            sectionId: true,
+                                            isDeleted: true,
                                         },
                                     },
                                 },
@@ -209,9 +252,23 @@ export class LessonDeliveryService {
                 throw new BadRequestException('يجب استهداف شعبة واحدة على الأقل');
             }
 
-            // DR-022-02 (S4): SLOT_COVERAGE بدون حصص مربوطة → خطأ 400
-            const totalSlots = targets.reduce(
-                (sum, t) => sum + t.timetableSlots.length, 0,
+            const targetedSectionIds = new Set(targets.map((t) => t.sectionId));
+            const targetsWithValidSlots = targets.map((target) => ({
+                target,
+                validSlots: target.timetableSlots.filter((lts) =>
+                    isTimetableSlotValidForLesson(lts.timetableSlot, {
+                        schoolId: lesson.schoolId,
+                        subjectId: lesson.subjectId,
+                        expectedSectionId: target.sectionId,
+                        targetedSectionIds,
+                    }),
+                ),
+            }));
+
+            // DR-022-02 (S4): SLOT_COVERAGE بدون حصص صالحة مربوطة → خطأ 400
+            const totalSlots = targetsWithValidSlots.reduce(
+                (sum, item) => sum + item.validSlots.length,
+                0,
             );
             if (totalSlots === 0) {
                 throw new BadRequestException(
@@ -228,9 +285,9 @@ export class LessonDeliveryService {
                 scheduledAt: string | null;
             }> = [];
 
-            for (const target of targets) {
-                // حساب أقرب تاريخ حصة لهذا الـ target
-                const scheduledAt = this.computeEarliestSlotDate(target.timetableSlots);
+            for (const { target, validSlots } of targetsWithValidSlots) {
+                // حساب أقرب تاريخ حصة صالحة لهذا الـ target
+                const scheduledAt = this.computeEarliestSlotDate(validSlots);
 
                 if (!scheduledAt || scheduledAt <= now) {
                     // لا حصص أو التاريخ مرّ → نشر فوري
@@ -249,7 +306,7 @@ export class LessonDeliveryService {
                             details: JSON.stringify({
                                 sectionId: target.sectionId,
                                 lateDelivery: !!scheduledAt,
-                                noSlots: !scheduledAt && target.timetableSlots.length === 0,
+                                noSlots: !scheduledAt && validSlots.length === 0,
                                 publishedAt: now.toISOString(),
                             }),
                         },

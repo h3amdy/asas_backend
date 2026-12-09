@@ -1,9 +1,58 @@
+import { BadRequestException } from '@nestjs/common';
 import { LessonDeliveryService } from './lesson-delivery.service';
 
 describe('LessonDeliveryService (timezone scheduling)', () => {
     afterEach(() => {
         jest.useRealTimers();
     });
+
+    function makeValidSlot(overrides?: {
+        weekday?: number;
+        termStartDate?: Date;
+        isDeleted?: boolean;
+        subjectSectionId?: number | null;
+        subjectId?: number;
+        timetableStatus?: string;
+        timetableSectionId?: number;
+        subjectSectionSectionId?: number;
+    }) {
+        const o = overrides ?? {};
+        const subjectSectionId =
+            'subjectSectionId' in o ? o.subjectSectionId : 200;
+        const sectionId = o.timetableSectionId ?? 5;
+        return {
+            uuid: 'slot-uuid',
+            weekday: o.weekday ?? 3,
+            lessonNumber: 1,
+            isDeleted: o.isDeleted ?? false,
+            subjectSectionId,
+            timetable: {
+                sectionId,
+                status: o.timetableStatus ?? 'PUBLISHED',
+                isDeleted: false,
+                section: {
+                    isDeleted: false,
+                    grade: {
+                        schoolId: 1,
+                        isDeleted: false,
+                    },
+                },
+                term: {
+                    startDate:
+                        o.termStartDate ??
+                        new Date('2026-09-05T00:00:00.000Z'),
+                },
+            },
+            subjectSection:
+                subjectSectionId == null
+                    ? null
+                    : {
+                          subjectId: o.subjectId ?? 30,
+                          sectionId: o.subjectSectionSectionId ?? sectionId,
+                          isDeleted: false,
+                      },
+        };
+    }
 
     function buildDeliveryMocks() {
         const targetUpdate = jest.fn().mockResolvedValue({});
@@ -29,7 +78,10 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
                 findUnique: jest.fn().mockResolvedValue({
                     id: 10,
                     uuid: 'lesson-uuid-10',
+                    status: 'READY',
                     linkType: 'SLOT_COVERAGE',
+                    schoolId: 1,
+                    subjectId: 30,
                 }),
             },
             lessonTarget: {
@@ -55,12 +107,10 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
                     timetableSlots: [
                         {
                             weekDate: new Date('2026-12-05T00:00:00.000Z'), // السبت
-                            timetableSlot: {
+                            timetableSlot: makeValidSlot({
                                 weekday: 3, // الثلاثاء 2026-12-08
-                                timetable: {
-                                    term: { startDate: new Date('2026-09-05T00:00:00.000Z') },
-                                },
-                            },
+                                termStartDate: new Date('2026-09-05T00:00:00.000Z'),
+                            }),
                         },
                     ],
                 },
@@ -100,12 +150,10 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
                     timetableSlots: [
                         {
                             weekDate: new Date('2026-12-05T00:00:00.000Z'),
-                            timetableSlot: {
+                            timetableSlot: makeValidSlot({
                                 weekday: 3, // الثلاثاء 2026-12-08 -> 2026-12-07T21:00:00Z <= 22:00Z
-                                timetable: {
-                                    term: { startDate: new Date('2026-09-05T00:00:00.000Z') },
-                                },
-                            },
+                                termStartDate: new Date('2026-09-05T00:00:00.000Z'),
+                            }),
                         },
                     ],
                 },
@@ -180,12 +228,10 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
                     timetableSlots: [
                         {
                             weekDate: new Date('2026-12-05T00:00:00.000Z'),
-                            timetableSlot: {
+                            timetableSlot: makeValidSlot({
                                 weekday: 3, // الثلاثاء 2026-12-08 -> 2026-12-07T21:00:00.000Z === now
-                                timetable: {
-                                    term: { startDate: new Date('2026-09-05T00:00:00.000Z') },
-                                },
-                            },
+                                termStartDate: new Date('2026-09-05T00:00:00.000Z'),
+                            }),
                         },
                     ],
                 },
@@ -225,12 +271,10 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
                     timetableSlots: [
                         {
                             weekDate: new Date('2026-09-01T00:00:00.000Z'), // الثلاثاء 2026-09-01
-                            timetableSlot: {
+                            timetableSlot: makeValidSlot({
                                 weekday: 5, // الخميس 2026-09-03 -> 2026-09-02T21:00:00.000Z
-                                timetable: {
-                                    term: { startDate: new Date('2026-09-01T00:00:00.000Z') },
-                                },
-                            },
+                                termStartDate: new Date('2026-09-01T00:00:00.000Z'),
+                            }),
                         },
                     ],
                 },
@@ -255,5 +299,163 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
             where: { id: 105 },
             data: { scheduledAt: new Date('2026-09-02T21:00:00.000Z') },
         });
+    });
+
+    it('اختبار 3: rejects deliverScheduled with 400 when all linked slots were cleared (subjectSectionId = null)', async () => {
+        jest.useFakeTimers().setSystemTime(new Date('2026-12-09T12:00:00.000Z'));
+
+        const { service, tx, targetUpdate, lessonUpdate } = buildDeliveryMocks();
+        tx.lessonTarget.findMany.mockResolvedValueOnce([
+            {
+                id: 106,
+                sectionId: 5,
+                section: { uuid: 'sec-5', name: 'أ' },
+                timetableSlots: [
+                    {
+                        weekDate: new Date('2026-12-08T00:00:00.000Z'),
+                        timetableSlot: makeValidSlot({ weekday: 1, subjectSectionId: null }),
+                    },
+                    {
+                        weekDate: new Date('2026-12-15T00:00:00.000Z'),
+                        timetableSlot: makeValidSlot({ weekday: 1, subjectSectionId: null }),
+                    },
+                ],
+            },
+        ]);
+
+        await expect(
+            service.deliverLesson({
+                lessonId: 10,
+                schoolId: 1,
+                actorUserId: 99,
+                policy: 'SCHEDULED',
+            }),
+        ).rejects.toThrow(
+            new BadRequestException(
+                'يجب ربط حصة واحدة على الأقل في سياسة حسب الجدول. يمكنك إضافة حصص أو تغيير نوع الربط إلى "إضافي".',
+            ),
+        );
+
+        expect(targetUpdate).not.toHaveBeenCalled();
+        expect(lessonUpdate).not.toHaveBeenCalled();
+    });
+
+    it('اختبار 1: ignores earlier cleared slot in deliverScheduled and schedules strictly on valid slot', async () => {
+        // اليوم: الثلاثاء 2026-09-01 (10:00 UTC) — الحصة المفرغة كانت السبت 2026-08-29، والصالحة الخميس 2026-09-03
+        jest.useFakeTimers().setSystemTime(new Date('2026-09-01T10:00:00.000Z'));
+
+        const { service, tx, targetUpdate } = buildDeliveryMocks();
+        tx.lessonTarget.findMany
+            .mockResolvedValueOnce([
+                {
+                    id: 107,
+                    sectionId: 5,
+                    section: { uuid: 'sec-5', name: 'أ' },
+                    timetableSlots: [
+                        {
+                            weekDate: new Date('2026-08-29T00:00:00.000Z'),
+                            timetableSlot: makeValidSlot({
+                                weekday: 0, // حصة مفرّغة ماضية: لو احتُسبت لنُشر الدرس فوراً بالخطأ
+                                subjectSectionId: null,
+                                termStartDate: new Date('2026-09-01T00:00:00.000Z'),
+                            }),
+                        },
+                        {
+                            weekDate: new Date('2026-09-01T00:00:00.000Z'),
+                            timetableSlot: makeValidSlot({
+                                weekday: 5, // الخميس 2026-09-03 -> 2026-09-02T21:00:00.000Z
+                                termStartDate: new Date('2026-09-01T00:00:00.000Z'),
+                            }),
+                        },
+                    ],
+                },
+            ])
+            .mockResolvedValueOnce([
+                {
+                    publishedAt: null,
+                    scheduledAt: new Date('2026-09-02T21:00:00.000Z'),
+                },
+            ]);
+
+        const result = await service.deliverLesson({
+            lessonId: 10,
+            schoolId: 1,
+            actorUserId: 99,
+            policy: 'SCHEDULED',
+        });
+
+        expect(result.summary).toEqual({ publishedNow: 0, scheduledForLater: 1 });
+        expect(result.targets[0].scheduledAt).toBe('2026-09-02T21:00:00.000Z');
+        expect(targetUpdate).toHaveBeenCalledWith({
+            where: { id: 107 },
+            data: { scheduledAt: new Date('2026-09-02T21:00:00.000Z') },
+        });
+    });
+
+    it('ignores deleted, reassigned-subject, and draft-timetable slots in deliverScheduled', async () => {
+        jest.useFakeTimers().setSystemTime(new Date('2026-12-09T12:00:00.000Z'));
+
+        const { service, tx, targetUpdate } = buildDeliveryMocks();
+        tx.lessonTarget.findMany.mockResolvedValueOnce([
+            {
+                id: 108,
+                sectionId: 5,
+                section: { uuid: 'sec-5', name: 'أ' },
+                timetableSlots: [
+                    {
+                        weekDate: new Date('2026-12-08T00:00:00.000Z'),
+                        timetableSlot: makeValidSlot({ isDeleted: true }),
+                    },
+                    {
+                        weekDate: new Date('2026-12-08T00:00:00.000Z'),
+                        timetableSlot: makeValidSlot({ subjectId: 999 }),
+                    },
+                    {
+                        weekDate: new Date('2026-12-08T00:00:00.000Z'),
+                        timetableSlot: makeValidSlot({ timetableStatus: 'DRAFT' }),
+                    },
+                ],
+            },
+        ]);
+
+        await expect(
+            service.deliverLesson({
+                lessonId: 10,
+                schoolId: 1,
+                actorUserId: 99,
+                policy: 'SCHEDULED',
+            }),
+        ).rejects.toThrow(BadRequestException);
+        expect(targetUpdate).not.toHaveBeenCalled();
+    });
+
+    it('rejects PUBLISHED, SCHEDULED, and ARCHIVED lessons directly inside deliverScheduled without touching targets', async () => {
+        for (const [status, expectedMsg] of [
+            ['PUBLISHED', 'الدرس منشور مسبقاً'],
+            ['SCHEDULED', 'الدرس مجدول مسبقاً'],
+            ['ARCHIVED', 'الدرس مؤرشف — لا يمكن نشره'],
+        ] as const) {
+            const { service, prisma, targetUpdate } = buildDeliveryMocks();
+            prisma.lesson.findUnique.mockResolvedValueOnce({
+                id: 10,
+                uuid: 'lesson-uuid-10',
+                status,
+                linkType: 'SLOT_COVERAGE',
+                schoolId: 1,
+                subjectId: 30,
+            });
+
+            await expect(
+                service.deliverLesson({
+                    lessonId: 10,
+                    schoolId: 1,
+                    actorUserId: 99,
+                    policy: 'SCHEDULED',
+                }),
+            ).rejects.toThrow(new BadRequestException(expectedMsg));
+
+            expect(prisma.$transaction).not.toHaveBeenCalled();
+            expect(targetUpdate).not.toHaveBeenCalled();
+        }
     });
 });
