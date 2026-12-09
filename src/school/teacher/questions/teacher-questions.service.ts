@@ -311,7 +311,7 @@ export class TeacherQuestionsService {
         lessonUuid: string,
         includeDetails = false,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(schoolId, userUuid, lessonUuid);
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(schoolId, userUuid, lessonUuid);
 
         if (includeDetails) {
             const questions = await this.prisma.question.findMany({
@@ -322,6 +322,8 @@ export class TeacherQuestionsService {
 
             return {
                 questions: questions.map((q) => this.formatQuestion(q)),
+                contentRevision: lesson.contentRevision,
+                questionsRevision: lesson.questionsRevision,
             };
         }
 
@@ -354,6 +356,8 @@ export class TeacherQuestionsService {
                 itemsCount: q._count.orderingItems,
                 blanksCount: q._count.fillBlanks,
             })),
+            contentRevision: lesson.contentRevision,
+            questionsRevision: lesson.questionsRevision,
         };
     }
 
@@ -366,7 +370,7 @@ export class TeacherQuestionsService {
         lessonUuid: string,
         dto: CreateQuestionDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(schoolId, userUuid, lessonUuid);
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(schoolId, userUuid, lessonUuid);
 
         // BR-03: سؤال غير فارغ
         this.validateQuestionNotEmpty(dto);
@@ -420,7 +424,12 @@ export class TeacherQuestionsService {
             await this.createSubItems(tx, question.id, dto, schoolId);
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpQuestionsRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
 
             // 3. جلب السؤال كاملاً
             return tx.question.findUnique({
@@ -440,7 +449,7 @@ export class TeacherQuestionsService {
         userUuid: string,
         questionUuid: string,
     ) {
-        const { question } = await this.assertTeacherOwnsQuestion(schoolId, userUuid, questionUuid);
+        const { question, userId, teacherId } = await this.assertTeacherOwnsQuestion(schoolId, userUuid, questionUuid);
 
         const detail = await this.prisma.question.findUnique({
             where: { id: question.id },
@@ -459,7 +468,7 @@ export class TeacherQuestionsService {
         questionUuid: string,
         dto: UpdateQuestionDto,
     ) {
-        const { question } = await this.assertTeacherOwnsQuestion(schoolId, userUuid, questionUuid);
+        const { question, userId, teacherId } = await this.assertTeacherOwnsQuestion(schoolId, userUuid, questionUuid);
 
         // التحقق: إذا تم إرسال بيانات فرعية → تحقق من قواعد الاكتمال
         if (dto.options || dto.matchingPairs || dto.orderingItems || dto.fillBlanks || dto.fillAnswers) {
@@ -536,7 +545,12 @@ export class TeacherQuestionsService {
             }
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, question.template.id, { markLocallyModified: true });
+            await bumpQuestionsRevision(tx, question.template.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
 
             // 3. جلب السؤال المحدّث
             return tx.question.findUnique({
@@ -556,7 +570,7 @@ export class TeacherQuestionsService {
         userUuid: string,
         questionUuid: string,
     ) {
-        const { question } = await this.assertTeacherOwnsQuestion(schoolId, userUuid, questionUuid);
+        const { question, userId, teacherId } = await this.assertTeacherOwnsQuestion(schoolId, userUuid, questionUuid);
 
         await this.prisma.$transaction(async (tx) => {
             const currentStatus = await lockLessonTemplateStatusForUpdate(
@@ -605,7 +619,12 @@ export class TeacherQuestionsService {
             });
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, question.template.id, { markLocallyModified: true });
+            await bumpQuestionsRevision(tx, question.template.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
         });
 
         return { message: 'تم حذف السؤال بنجاح' };
@@ -620,7 +639,7 @@ export class TeacherQuestionsService {
         lessonUuid: string,
         dto: ReorderQuestionsDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(schoolId, userUuid, lessonUuid);
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(schoolId, userUuid, lessonUuid);
 
         // تحقق أن جميع الـ UUIDs تتبع لهذا الدرس
         const questions = await this.prisma.question.findMany({
@@ -655,7 +674,12 @@ export class TeacherQuestionsService {
             }
 
             // DEC-026: questionsRevision++
-            await bumpQuestionsRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpQuestionsRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
         });
 
         return { message: 'تم تحديث ترتيب الأسئلة' };

@@ -1,7 +1,8 @@
 // src/school/teacher/lesson-targeting/teacher-lesson-targeting.controller.ts
-import { Body, Controller, Get, Param, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { TeacherLessonTargetingService } from './teacher-lesson-targeting.service';
 import { SaveTargetingDto } from '../lessons/dto/save-targeting.dto';
+import { AcknowledgeColleagueEditDto } from '../lessons/dto/acknowledge-colleague-edit.dto';
 import { SchoolJwtAuthGuard } from '../../auth/guards/school-jwt-auth.guard';
 import { SchoolContextGuard } from '../../common/guards/school-context.guard';
 import { RolesGuard, Roles } from '../../common/guards/roles.guard';
@@ -21,8 +22,14 @@ export class TeacherLessonTargetingController {
     getAvailableSections(
         @Req() req: any,
         @Param('subjectUuid') subjectUuid: string,
+        @Query('lessonTemplateUuid') lessonTemplateUuid?: string,
     ) {
-        return this.service.getAvailableSections(req.schoolContext.id, req.user.sub, subjectUuid);
+        return this.service.getAvailableSections(
+            req.schoolContext.id,
+            req.user.sub,
+            subjectUuid,
+            lessonTemplateUuid,
+        );
     }
 
     /** GET — حصص الجدول لشعبة (SRS-P4-02) */
@@ -79,5 +86,20 @@ export class TeacherLessonTargetingController {
         @Param('lessonUuid') lessonUuid: string,
     ) {
         return this.service.getDeliveryStatus(req.schoolContext.id, req.user.sub, lessonUuid);
+    }
+
+    /** POST — تأكيد مراجعة تعديل الزميل على الدرس المنشور (DEC-027) */
+    @Post('lessons/:lessonUuid/acknowledge-colleague-edit')
+    acknowledgeColleagueEdit(
+        @Req() req: any,
+        @Param('lessonUuid') lessonUuid: string,
+        @Body() dto?: AcknowledgeColleagueEditDto,
+    ) {
+        return this.service.acknowledgeColleagueEdit(
+            req.schoolContext.id,
+            req.user.sub,
+            lessonUuid,
+            dto,
+        );
     }
 }

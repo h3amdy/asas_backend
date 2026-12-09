@@ -1,7 +1,16 @@
 // src/school/teacher/lesson-targeting/teacher-lesson-targeting.service.ts
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import {
+    BadRequestException,
+    ConflictException,
+    ForbiddenException,
+    Injectable,
+    Logger,
+    NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { SaveTargetingDto } from '../lessons/dto/save-targeting.dto';
+import { AcknowledgeColleagueEditDto } from '../lessons/dto/acknowledge-colleague-edit.dto';
 import { LessonDeliveryService } from './lesson-delivery.service';
 import { assertMinimumQuestionsForPublish } from '../../../common/validation/lesson-questions.rule';
 import { assertLessonMediaReadyForPublish } from '../../../common/validation/lesson-media-readiness.rule';
@@ -60,8 +69,123 @@ export class TeacherLessonTargetingService {
         }
     }
 
+    private async findCrossTeacherSectionConflicts(
+        client: any,
+        schoolId: number,
+        templateId: number,
+        teacherId: number,
+        sectionIds: number[],
+    ): Promise<
+        Array<{
+            sectionId: number;
+            sectionUuid: string;
+            sectionName: string;
+            teacherName: string;
+            status: string;
+        }>
+    > {
+        if (sectionIds.length === 0 || typeof client.lessonTarget?.findMany !== 'function') {
+            return [];
+        }
+
+        const targets = await client.lessonTarget.findMany({
+            where: {
+                sectionId: { in: sectionIds },
+                lesson: {
+                    templateId,
+                    schoolId,
+                    teacherId: { not: teacherId },
+                    isDeleted: false,
+                    status: { not: 'ARCHIVED' },
+                },
+            },
+            include: {
+                section: { select: { id: true, uuid: true, name: true } },
+                lesson: {
+                    select: {
+                        status: true,
+                        teacher: {
+                            select: {
+                                user: { select: { name: true, displayName: true } },
+                            },
+                        },
+                    },
+                },
+            },
+        });
+
+        if (!Array.isArray(targets) || targets.length === 0) {
+            return [];
+        }
+
+        return targets.map((t: any) => ({
+            sectionId: t.section.id,
+            sectionUuid: t.section.uuid,
+            sectionName: t.section.name,
+            teacherName:
+                t.lesson?.teacher?.user?.displayName ||
+                t.lesson?.teacher?.user?.name ||
+                'زميل آخر',
+            status: t.lesson?.status ?? 'READY',
+        }));
+    }
+
+    /**
+     * أقفال معاملات مرتبة على (templateId, sectionId) لمنع سباقات التزامن بين المعلمين عند الاستهداف/النشر.
+     */
+    private async acquireTemplateSectionLocks(
+        tx: any,
+        templateId: number,
+        sectionIds: number[],
+    ): Promise<void> {
+        if (typeof tx?.$executeRaw !== 'function') return;
+        const sortedIds = [...new Set(sectionIds)].sort((a, b) => a - b);
+        for (const sectionId of sortedIds) {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(CAST(${templateId} AS INTEGER), CAST(${sectionId} AS INTEGER))`;
+        }
+    }
+
+    private formatCrossTeacherConflictMessage(
+        conflicts: Array<{ sectionName: string; teacherName: string }>,
+    ): string {
+        if (conflicts.length === 1) {
+            const c = conflicts[0];
+            return `الشعبة "${c.sectionName}" مستهدفة أو منشورة مسبقاً لهذا الدرس بواسطة ${c.teacherName}`;
+        }
+        const details = conflicts
+            .map((c) => `"${c.sectionName}" (${c.teacherName})`)
+            .join('، ');
+        return `الشُعب التالية مستهدفة أو منشورة مسبقاً لهذا الدرس من زملائك: ${details}`;
+    }
+
+    private buildAlreadyDeliveredResponse(lesson: any) {
+        const targets = lesson.targets ?? [];
+        const publishedNow = targets.filter((t: any) => t.publishedAt !== null).length;
+        const scheduledForLater = targets.filter(
+            (t: any) => t.scheduledAt !== null && t.publishedAt === null,
+        ).length;
+        return {
+            uuid: lesson.uuid,
+            status: lesson.status,
+            deliveryMethod: lesson.deliveryMethod ?? 'OPEN',
+            alreadyDelivered: true,
+            summary: { publishedNow, scheduledForLater },
+            targets: targets.map((t: any) => ({
+                sectionUuid: t.section?.uuid ?? '',
+                sectionName: t.section?.name ?? '',
+                publishedAt: t.publishedAt ? new Date(t.publishedAt).toISOString() : null,
+                scheduledAt: t.scheduledAt ? new Date(t.scheduledAt).toISOString() : null,
+            })),
+        };
+    }
+
     // SRS-P4-01: الشُعب المتاحة
-    async getAvailableSections(schoolId: number, userUuid: string, subjectUuid: string) {
+    async getAvailableSections(
+        schoolId: number,
+        userUuid: string,
+        subjectUuid: string,
+        lessonTemplateUuid?: string,
+    ) {
         const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
         const { subjectId } = await this.assertOwnsSubject(schoolId, teacherId, subjectUuid);
         const assignments = await this.prisma.subjectSectionTeacher.findMany({
@@ -121,12 +245,47 @@ export class TeacherLessonTargetingService {
             }
         }
 
+        // فحص الشُعب المغطاة من زملاء لنفس الدرس (عند تمرير lessonTemplateUuid)
+        const colleagueCoverageMap = new Map<
+            number,
+            { teacherName: string; status: string }
+        >();
+        if (lessonTemplateUuid && assignments.length > 0) {
+            const template = await this.prisma.lessonTemplate.findFirst({
+                where: {
+                    uuid: lessonTemplateUuid,
+                    schoolId,
+                    subjectId,
+                    isDeleted: false,
+                },
+                select: { id: true },
+            });
+            if (template) {
+                const sectionIds = assignments.map((a) => a.subjectSection.sectionId);
+                const conflicts = await this.findCrossTeacherSectionConflicts(
+                    this.prisma,
+                    schoolId,
+                    template.id,
+                    teacherId,
+                    sectionIds,
+                );
+                for (const c of conflicts) {
+                    colleagueCoverageMap.set(c.sectionId, {
+                        teacherName: c.teacherName,
+                        status: c.status,
+                    });
+                }
+            }
+        }
+
         return {
             sections: assignments.map((a) => {
                 const publishedTt = a.subjectSection.section.timetables[0];
                 const subjectSlotsCount = publishedTt
                     ? (slotCountMap.get(`${publishedTt.id}:${a.subjectSection.id}`) ?? 0)
                     : 0;
+                const coveredByColleague =
+                    colleagueCoverageMap.get(a.subjectSection.sectionId) ?? null;
                 return {
                     uuid: a.subjectSection.section.uuid,
                     name: a.subjectSection.section.name,
@@ -136,6 +295,7 @@ export class TeacherLessonTargetingService {
                     subjectSectionId: a.subjectSection.id,
                     hasPublishedTimetable: publishedTt !== undefined,
                     subjectSlotsCount,
+                    coveredByColleague,
                 };
             }),
         };
@@ -256,6 +416,9 @@ export class TeacherLessonTargetingService {
         }
 
         const uniqueSectionUuids = [...new Set(dto.sectionUuids)];
+        if (uniqueSectionUuids.length === 0) {
+            throw new BadRequestException('يجب اختيار شعبة واحدة على الأقل');
+        }
         const sections = await this.prisma.section.findMany({
             where: {
                 uuid: { in: uniqueSectionUuids },
@@ -294,135 +457,204 @@ export class TeacherLessonTargetingService {
         });
         assertMinimumQuestionsForPublish(questionsCount);
 
-        const existing = await this.prisma.lesson.findFirst({
-            where: { templateId: template.id, isDeleted: false },
+        const existingPre = await this.prisma.lesson.findFirst({
+            where: {
+                templateId: template.id,
+                teacherId,
+                schoolId,
+                isDeleted: false,
+                status: { not: 'ARCHIVED' },
+            },
         });
 
         // DEC-020 §14.11: Immutability — لا يمكن تعديل الاستهداف بعد النشر
-        if (existing && ['PUBLISHED', 'SCHEDULED', 'ARCHIVED'].includes(existing.status)) {
+        if (existingPre && ['PUBLISHED', 'SCHEDULED'].includes(existingPre.status)) {
             throw new BadRequestException('لا يمكن تعديل الاستهداف بعد نشر الدرس');
         }
 
-        return await this.prisma.$transaction(async (tx) => {
-            let lesson;
+        const targetSectionIds = sections.map((s) => s.id);
 
-            if (existing) {
-                // DEC-020 §10.2: linkType لا يتغير بعد إنشاء الاستهداف — قرار معماري
-                if (existing.linkType !== dto.linkType) {
-                    throw new BadRequestException(
-                        'لا يمكن تغيير نوع الربط بعد إنشاء الاستهداف. احذف الاستهداف وأنشئه من جديد.',
+        try {
+            return await this.prisma.$transaction(async (tx) => {
+                // قفل على مستوى (templateId, teacherId) + أقفال (templateId, sectionId) لمنع سباقات التزامن
+                if (typeof (tx as any).$executeRaw === 'function') {
+                    await (tx as any).$executeRaw`SELECT pg_advisory_xact_lock(CAST(${template.id} AS INTEGER), CAST(${-teacherId} AS INTEGER))`;
+                }
+                await this.acquireTemplateSectionLocks(tx, template.id, targetSectionIds);
+
+                const existing =
+                    typeof (tx as any).lesson?.findFirst === 'function'
+                        ? await (tx as any).lesson.findFirst({
+                              where: {
+                                  templateId: template.id,
+                                  teacherId,
+                                  schoolId,
+                                  isDeleted: false,
+                                  status: { not: 'ARCHIVED' },
+                              },
+                          })
+                        : existingPre;
+
+                if (existing && ['PUBLISHED', 'SCHEDULED'].includes(existing.status)) {
+                    throw new BadRequestException('لا يمكن تعديل الاستهداف بعد نشر الدرس');
+                }
+
+                // DEC-027: منع استهداف نفس الشعبة لنفس الدرس من أكثر من معلم
+                const conflicts = await this.findCrossTeacherSectionConflicts(
+                    tx,
+                    schoolId,
+                    template.id,
+                    teacherId,
+                    targetSectionIds,
+                );
+                if (conflicts.length > 0) {
+                    throw new ConflictException(
+                        this.formatCrossTeacherConflictMessage(conflicts),
                     );
                 }
-                // حذف slots أولاً (FK dependency على targets)
-                await tx.lessonTimetableSlot.deleteMany({ where: { lessonId: existing.id } });
-                await tx.lessonTarget.deleteMany({ where: { lessonId: existing.id } });
-                lesson = await tx.lesson.update({
-                    where: { id: existing.id },
-                    data: { linkType: dto.linkType },
-                });
-            } else {
-                lesson = await tx.lesson.create({
-                    data: {
-                        templateId: template.id,
-                        schoolId,
-                        teacherId,
-                        subjectId: template.subjectId!,
-                        yearId: cy.id,
-                        termId: cy.terms[0].id,
-                        status: 'READY',
-                        linkType: dto.linkType,
-                    },
-                });
-            }
 
-            // إنشاء targets + بناء map للربط بالحصص
-            const sectionIdToTargetId = new Map<number, number>();
+                let lesson;
 
-            for (const sec of sections) {
-                const target = await tx.lessonTarget.create({
-                    data: { lessonId: lesson.id, sectionId: sec.id },
-                });
-                sectionIdToTargetId.set(sec.id, target.id);
-            }
-
-            // ربط الحصص بالـ targets (DEC-020 v3.0)
-            if (dto.linkType === 'SLOT_COVERAGE' && dto.slotAssignments) {
-                // بناء sectionUuid → sectionId map
-                const sectionUuidToId = new Map<string, number>();
-                for (const sec of sections) {
-                    sectionUuidToId.set(sec.uuid, sec.id);
-                }
-
-                for (const sa of dto.slotAssignments) {
-                    const sectionId = sectionUuidToId.get(sa.sectionUuid);
-                    if (!sectionId) {
+                if (existing) {
+                    // DEC-020 §10.2: linkType لا يتغير بعد إنشاء الاستهداف — قرار معماري
+                    if (existing.linkType !== dto.linkType) {
                         throw new BadRequestException(
-                            'الشعبة المرتبطة بالحصة غير موجودة ضمن الشعب المستهدفة',
+                            'لا يمكن تغيير نوع الربط بعد إنشاء الاستهداف. احذف الاستهداف وأنشئه من جديد.',
                         );
                     }
+                    // حذف slots أولاً (FK dependency على targets)
+                    await tx.lessonTimetableSlot.deleteMany({ where: { lessonId: existing.id } });
+                    await tx.lessonTarget.deleteMany({ where: { lessonId: existing.id } });
+                    lesson = await tx.lesson.update({
+                        where: { id: existing.id },
+                        data: {
+                            linkType: dto.linkType,
+                            acknowledgedContentRevision: template.contentRevision,
+                            acknowledgedQuestionsRevision: template.questionsRevision,
+                        },
+                    });
+                } else {
+                    lesson = await tx.lesson.create({
+                        data: {
+                            templateId: template.id,
+                            schoolId,
+                            teacherId,
+                            subjectId: template.subjectId!,
+                            yearId: cy.id,
+                            termId: cy.terms[0].id,
+                            status: 'READY',
+                            linkType: dto.linkType,
+                            acknowledgedContentRevision: template.contentRevision,
+                            acknowledgedQuestionsRevision: template.questionsRevision,
+                        },
+                    });
+                }
 
-                    const slot = await tx.timetableSlot.findFirst({
-                        where: {
-                            uuid: sa.slotUuid,
-                            isDeleted: false,
-                            timetable: {
-                                sectionId,
-                                status: 'PUBLISHED',
+                // إنشاء targets + بناء map للربط بالحصص
+                const sectionIdToTargetId = new Map<number, number>();
+
+                for (const sec of sections) {
+                    const target = await tx.lessonTarget.create({
+                        data: { lessonId: lesson.id, sectionId: sec.id },
+                    });
+                    sectionIdToTargetId.set(sec.id, target.id);
+                }
+
+                // ربط الحصص بالـ targets (DEC-020 v3.0)
+                if (dto.linkType === 'SLOT_COVERAGE' && dto.slotAssignments) {
+                    // بناء sectionUuid → sectionId map
+                    const sectionUuidToId = new Map<string, number>();
+                    for (const sec of sections) {
+                        sectionUuidToId.set(sec.uuid, sec.id);
+                    }
+
+                    for (const sa of dto.slotAssignments) {
+                        const sectionId = sectionUuidToId.get(sa.sectionUuid);
+                        if (!sectionId) {
+                            throw new BadRequestException(
+                                'الشعبة المرتبطة بالحصة غير موجودة ضمن الشعب المستهدفة',
+                            );
+                        }
+
+                        const slot = await tx.timetableSlot.findFirst({
+                            where: {
+                                uuid: sa.slotUuid,
                                 isDeleted: false,
-                                section: { grade: { schoolId, isDeleted: false } },
-                            },
-                            subjectSection: {
-                                subjectId: template.subjectId!,
-                                sectionId,
-                                isDeleted: false,
-                                teachers: {
-                                    some: {
-                                        teacherId,
-                                        isActive: true,
-                                        isDeleted: false,
+                                timetable: {
+                                    sectionId,
+                                    status: 'PUBLISHED',
+                                    isDeleted: false,
+                                    section: { grade: { schoolId, isDeleted: false } },
+                                },
+                                subjectSection: {
+                                    subjectId: template.subjectId!,
+                                    sectionId,
+                                    isDeleted: false,
+                                    teachers: {
+                                        some: {
+                                            teacherId,
+                                            isActive: true,
+                                            isDeleted: false,
+                                        },
                                     },
                                 },
                             },
-                        },
-                    });
-                    if (!slot) {
-                        throw new ForbiddenException(
-                            'الحصة الدراسية غير صالحة أو لا تتبع لهذه المادة والشعبة',
-                        );
+                        });
+                        if (!slot) {
+                            throw new ForbiddenException(
+                                'الحصة الدراسية غير صالحة أو لا تتبع لهذه المادة والشعبة',
+                            );
+                        }
+
+                        const targetId = sectionIdToTargetId.get(sectionId);
+                        await tx.lessonTimetableSlot.create({
+                            data: {
+                                lessonId: lesson.id,
+                                timetableSlotId: slot.id,
+                                targetId: targetId ?? null,
+                                weekDate: sa.weekDate ? new Date(sa.weekDate) : null, // MS-13A: per-week
+                            },
+                        });
                     }
-
-                    const targetId = sectionIdToTargetId.get(sectionId);
-                    await tx.lessonTimetableSlot.create({
-                        data: {
-                            lessonId: lesson.id,
-                            timetableSlotId: slot.id,
-                            targetId: targetId ?? null,
-                            weekDate: sa.weekDate ? new Date(sa.weekDate) : null, // MS-13A: per-week
-                        },
-                    });
                 }
-            }
 
-            await tx.lessonDeliveryLog.create({
-                data: {
-                    lessonId: lesson.id,
-                    actorUserId: userId,
-                    action: 'SAVE_TARGETING',
-                    details: JSON.stringify({
-                        sectionCount: sections.length,
-                        slotCount: dto.slotAssignments?.length ?? 0,
-                        linkType: dto.linkType,
-                    }),
-                },
+                await tx.lessonDeliveryLog.create({
+                    data: {
+                        lessonId: lesson.id,
+                        actorUserId: userId,
+                        action: 'SAVE_TARGETING',
+                        details: JSON.stringify({
+                            sectionCount: sections.length,
+                            slotCount: dto.slotAssignments?.length ?? 0,
+                            linkType: dto.linkType,
+                        }),
+                    },
+                });
+
+                return {
+                    lessonUuid: lesson.uuid,
+                    targetedSections: sections.map((s) => s.uuid),
+                    linkType: dto.linkType,
+                    slotCount: dto.slotAssignments?.length ?? 0,
+                };
             });
-
-            return {
-                lessonUuid: lesson.uuid,
-                targetedSections: sections.map((s) => s.uuid),
-                linkType: dto.linkType,
-                slotCount: dto.slotAssignments?.length ?? 0,
-            };
-        });
+        } catch (error) {
+            if (
+                error instanceof Prisma.PrismaClientKnownRequestError &&
+                error.code === 'P2002'
+            ) {
+                const targetMeta = String((error.meta as any)?.target ?? '');
+                if (targetMeta.includes('lesson_targets_active_template_section')) {
+                    throw new ConflictException(
+                        'إحدى الشُعب المختارة تم استهدافها أو نشرها للتو بواسطة زميل آخر لنفس الدرس',
+                    );
+                }
+                throw new ConflictException(
+                    'يوجد استهداف نشط لهذا الدرس قيد المعالجة، يرجى المحاولة مرة أخرى',
+                );
+            }
+            throw error;
+        }
     }
 
     // جلب الاستهداف الحالي
@@ -436,7 +668,13 @@ export class TeacherLessonTargetingService {
         await this.assertOwnsTemplateSubject(schoolId, teacherId, template.subjectId);
 
         const lesson = await this.prisma.lesson.findFirst({
-            where: { templateId: template.id, isDeleted: false },
+            where: {
+                templateId: template.id,
+                teacherId,
+                schoolId,
+                isDeleted: false,
+                status: { not: 'ARCHIVED' },
+            },
             include: {
                 targets: {
                     include: { section: { select: { uuid: true, name: true } } },
@@ -493,14 +731,72 @@ export class TeacherLessonTargetingService {
         await this.assertOwnsTemplateSubject(schoolId, teacherId, template.subjectId);
 
         const lesson = await this.prisma.lesson.findFirst({
-            where: { templateId: template.id, isDeleted: false },
-            include: { targets: true },
+            where: {
+                templateId: template.id,
+                teacherId,
+                schoolId,
+                isDeleted: false,
+                status: { not: 'ARCHIVED' },
+            },
+            include: {
+                targets: {
+                    include: { section: { select: { uuid: true, name: true } } },
+                },
+            },
         });
         if (!lesson) throw new BadRequestException('يجب استهداف الدرس أولاً');
         if (lesson.targets.length === 0) throw new BadRequestException('يجب اختيار شعبة واحدة');
-        if (lesson.status === 'PUBLISHED') throw new BadRequestException('الدرس منشور مسبقاً');
-        if (lesson.status === 'SCHEDULED') throw new BadRequestException('الدرس مجدول مسبقاً');
-        if (lesson.status === 'ARCHIVED') throw new BadRequestException('الدرس مؤرشف — لا يمكن نشره');
+
+        // Idempotency: عند إعادة المحاولة بعد انقطاع الشبكة والدرس منشور/مجدول مسبقاً → إرجاع الحالة الحالية
+        if (lesson.status === 'PUBLISHED' || lesson.status === 'SCHEDULED') {
+            return this.buildAlreadyDeliveredResponse(lesson);
+        }
+
+        // إعادة التحقق من إسناد الشُعب للمعلم وقت النشر (ربما تغيّر الإسناد بين الحفظ والنشر)
+        const targetSectionIds = lesson.targets
+            .map((t: any) => t.sectionId)
+            .filter((id: unknown): id is number => typeof id === 'number');
+        if (
+            targetSectionIds.length > 0 &&
+            typeof this.prisma.subjectSectionTeacher?.findMany === 'function'
+        ) {
+            const currentAssignments = await this.prisma.subjectSectionTeacher.findMany({
+                where: {
+                    teacherId,
+                    isActive: true,
+                    isDeleted: false,
+                    subjectSection: {
+                        subjectId: template.subjectId!,
+                        sectionId: { in: targetSectionIds },
+                        isDeleted: false,
+                        section: { isDeleted: false, isActive: true },
+                    },
+                },
+                select: { subjectSection: { select: { sectionId: true } } },
+            });
+            const currentAssignedIds = new Set(
+                currentAssignments.map((a) => a.subjectSection.sectionId),
+            );
+            if (currentAssignedIds.size !== new Set(targetSectionIds).size) {
+                throw new ForbiddenException(
+                    'بعض الشُعب المستهدفة لم تعد مسندة لك في هذه المادة. حدّث الاستهداف أولاً.',
+                );
+            }
+        }
+
+        // DEC-027: إعادة فحص تضارب الشُعب عبر المعلمين قبل النشر الفعلي
+        const conflicts = await this.findCrossTeacherSectionConflicts(
+            this.prisma,
+            schoolId,
+            template.id,
+            teacherId,
+            targetSectionIds,
+        );
+        if (conflicts.length > 0) {
+            throw new ConflictException(
+                this.formatCrossTeacherConflictMessage(conflicts),
+            );
+        }
 
         // حماية إضافية: منع نشر أي درس قديم كان READY بأقل من الحد الأدنى من الأسئلة
         const questionsCount = await this.prisma.question.count({
@@ -536,7 +832,13 @@ export class TeacherLessonTargetingService {
         await this.assertOwnsTemplateSubject(schoolId, teacherId, template.subjectId);
 
         const lesson = await this.prisma.lesson.findFirst({
-            where: { templateId: template.id, isDeleted: false },
+            where: {
+                templateId: template.id,
+                teacherId,
+                schoolId,
+                isDeleted: false,
+                status: { not: 'ARCHIVED' },
+            },
         });
         if (!lesson) throw new BadRequestException('الدرس غير مستهدف');
 
@@ -557,7 +859,13 @@ export class TeacherLessonTargetingService {
         await this.assertOwnsTemplateSubject(schoolId, teacherId, template.subjectId);
 
         const lesson = await this.prisma.lesson.findFirst({
-            where: { templateId: template.id, isDeleted: false },
+            where: {
+                templateId: template.id,
+                teacherId,
+                schoolId,
+                isDeleted: false,
+                status: { not: 'ARCHIVED' },
+            },
             include: {
                 targets: {
                     include: {
@@ -595,6 +903,87 @@ export class TeacherLessonTargetingService {
                 scheduledCount: lesson.targets.filter((t) => t.scheduledAt !== null && t.publishedAt === null).length,
                 pendingCount: lesson.targets.filter((t) => t.scheduledAt === null && t.publishedAt === null).length,
             },
+        };
+    }
+
+    // DEC-027: تأكيد مراجعة تعديل الزميل على الدرس المنشور (Revision-Pinned & Monotonic)
+    async acknowledgeColleagueEdit(
+        schoolId: number,
+        userUuid: string,
+        lessonTemplateUuid: string,
+        dto?: AcknowledgeColleagueEditDto,
+    ) {
+        const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
+
+        const template = await this.prisma.lessonTemplate.findFirst({
+            where: { uuid: lessonTemplateUuid, schoolId, isDeleted: false },
+            select: {
+                id: true,
+                subjectId: true,
+                contentRevision: true,
+                questionsRevision: true,
+            },
+        });
+        if (!template) throw new NotFoundException('الدرس غير موجود');
+        await this.assertOwnsTemplateSubject(schoolId, teacherId, template.subjectId);
+
+        const lesson = await this.prisma.lesson.findFirst({
+            where: {
+                templateId: template.id,
+                teacherId,
+                schoolId,
+                isDeleted: false,
+                status: { in: ['PUBLISHED', 'SCHEDULED'] },
+            },
+            select: {
+                id: true,
+                uuid: true,
+                acknowledgedContentRevision: true,
+                acknowledgedQuestionsRevision: true,
+            },
+        });
+        if (!lesson) {
+            throw new NotFoundException('لم يتم العثور على سجل نشر أو جدولة خاص بك لهذا الدرس');
+        }
+
+        const currentAckContent = lesson.acknowledgedContentRevision ?? 0;
+        const currentAckQuestions = lesson.acknowledgedQuestionsRevision ?? 0;
+
+        const targetContentRev =
+            dto?.seenContentRevision != null
+                ? Math.max(
+                      currentAckContent,
+                      Math.min(dto.seenContentRevision, template.contentRevision),
+                  )
+                : template.contentRevision;
+
+        const targetQuestionsRev =
+            dto?.seenQuestionsRevision != null
+                ? Math.max(
+                      currentAckQuestions,
+                      Math.min(dto.seenQuestionsRevision, template.questionsRevision),
+                  )
+                : template.questionsRevision;
+
+        await this.prisma.lesson.update({
+            where: { id: lesson.id },
+            data: {
+                acknowledgedContentRevision: targetContentRev,
+                acknowledgedQuestionsRevision: targetQuestionsRev,
+            },
+        });
+
+        const hasNewerUnseenChanges =
+            targetContentRev < template.contentRevision ||
+            targetQuestionsRev < template.questionsRevision;
+
+        return {
+            lessonUuid: lesson.uuid,
+            acknowledgedContentRevision: targetContentRev,
+            acknowledgedQuestionsRevision: targetQuestionsRev,
+            currentContentRevision: template.contentRevision,
+            currentQuestionsRevision: template.questionsRevision,
+            hasNewerUnseenChanges,
         };
     }
 }

@@ -177,7 +177,7 @@ export class PlatformContentService {
     // ═══════════════════════════════════════════════════════════
 
     async getPlatformLessons(schoolId: number, userUuid: string) {
-        const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
+        const { userId, teacherId } = await this.getTeacherContext(schoolId, userUuid);
         const teacherSubjects = await this.getTeacherSubjectsWithDict(schoolId, teacherId);
 
         if (teacherSubjects.length === 0) {
@@ -355,7 +355,7 @@ export class PlatformContentService {
         userUuid: string,
         lessonUuid: string,
     ) {
-        const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
+        const { userId, teacherId } = await this.getTeacherContext(schoolId, userUuid);
 
         // التحقق أن الدرس موزع لهذه المدرسة
         const distribution = await this.prisma.contentDistribution.findFirst({
@@ -975,7 +975,7 @@ export class PlatformContentService {
         lessonUuid: string,
         scope: PlatformUpdateScope = 'ALL',
     ) {
-        const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
+        const { userId, teacherId } = await this.getTeacherContext(schoolId, userUuid);
 
         const distribution = await this.prisma.contentDistribution.findFirst({
             where: {
@@ -1147,6 +1147,9 @@ export class PlatformContentService {
                     schoolTemplate: liveFork,
                     scope,
                     mediaLifecycle: this.mediaLifecycle,
+                    actorUserId: userId,
+                    actorTeacherId: teacherId,
+                    schoolId,
                 });
 
                 await tx.contentDistribution.update({
@@ -1206,7 +1209,7 @@ export class PlatformContentService {
         userUuid: string,
         lessonUuid: string,
     ) {
-        const { teacherId } = await this.getTeacherContext(schoolId, userUuid);
+        const { userId, teacherId } = await this.getTeacherContext(schoolId, userUuid);
 
         const distribution = await this.prisma.contentDistribution.findFirst({
             where: {

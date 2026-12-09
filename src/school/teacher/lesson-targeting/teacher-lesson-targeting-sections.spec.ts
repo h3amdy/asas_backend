@@ -24,6 +24,9 @@ describe('TUX-005/014: TeacherLessonTargetingService.getAvailableSections subjec
       })),
     );
 
+    const lessonTargetFindMany = jest.fn().mockResolvedValue([]);
+    const lessonTemplateFindFirst = jest.fn().mockResolvedValue({ id: 900 });
+
     const prisma: any = {
       user: {
         findFirst: jest.fn().mockResolvedValue({
@@ -59,10 +62,16 @@ describe('TUX-005/014: TeacherLessonTargetingService.getAvailableSections subjec
       timetableSlot: {
         groupBy: groupByMock,
       },
+      lessonTemplate: {
+        findFirst: lessonTemplateFindFirst,
+      },
+      lessonTarget: {
+        findMany: lessonTargetFindMany,
+      },
     };
 
     const service = new TeacherLessonTargetingService(prisma, {} as any);
-    return { service, groupByMock };
+    return { service, groupByMock, lessonTargetFindMany, lessonTemplateFindFirst };
   }
 
   it('returns accurate subjectSlotsCount across published with slots, published without subject slots, and unpublished timetable', async () => {
@@ -117,7 +126,7 @@ describe('TUX-005/014: TeacherLessonTargetingService.getAvailableSections subjec
   });
 
   it('does not query timetableSlot.groupBy when no section has a published timetable', async () => {
-    const { service, groupByMock } = createSetup({
+    const { service, groupByMock, lessonTargetFindMany } = createSetup({
       assignments: [
         {
           sectionUuid: 'sec-c',
@@ -131,11 +140,64 @@ describe('TUX-005/014: TeacherLessonTargetingService.getAvailableSections subjec
     const result = await service.getAvailableSections(1, 'teacher-1', 'subj-1');
 
     expect(groupByMock).not.toHaveBeenCalled();
+    expect(lessonTargetFindMany).not.toHaveBeenCalled();
     expect(result.sections).toEqual([
       expect.objectContaining({
         uuid: 'sec-c',
         hasPublishedTimetable: false,
         subjectSlotsCount: 0,
+        coveredByColleague: null,
+      }),
+    ]);
+  });
+
+  it('marks sections already covered by a colleague when lessonTemplateUuid is provided (DEC-027)', async () => {
+    const { service, lessonTargetFindMany } = createSetup({
+      assignments: [
+        {
+          sectionUuid: 'sec-a',
+          sectionName: 'أ',
+          sectionId: 1,
+          subjectSectionId: 101,
+          publishedTimetableId: 501,
+        },
+        {
+          sectionUuid: 'sec-b',
+          sectionName: 'ب',
+          sectionId: 2,
+          subjectSectionId: 102,
+          publishedTimetableId: 502,
+        },
+      ],
+      groupedSlots: [],
+    });
+
+    lessonTargetFindMany.mockResolvedValueOnce([
+      {
+        section: { id: 1, uuid: 'sec-a', name: 'أ' },
+        lesson: {
+          status: 'PUBLISHED',
+          teacher: { user: { name: 'أحمد', displayName: 'أ. أحمد' } },
+        },
+      },
+    ]);
+
+    const result = await service.getAvailableSections(
+      1,
+      'teacher-1',
+      'subj-1',
+      'tpl-uuid',
+    );
+
+    expect(lessonTargetFindMany).toHaveBeenCalledTimes(1);
+    expect(result.sections).toEqual([
+      expect.objectContaining({
+        uuid: 'sec-a',
+        coveredByColleague: { teacherName: 'أ. أحمد', status: 'PUBLISHED' },
+      }),
+      expect.objectContaining({
+        uuid: 'sec-b',
+        coveredByColleague: null,
       }),
     ]);
   });

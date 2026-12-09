@@ -64,9 +64,10 @@ describe('P4-5c: Lesson Block Item Video Lifecycle, Symmetric Locking & W-061 Gu
 
       const tx: any = {
         $queryRaw: jest.fn().mockImplementation((sqlObj: any) => {
-          const ids: number[] = Array.isArray(sqlObj?.values?.[0])
-            ? sqlObj.values[0]
-            : [];
+          if (!Array.isArray(sqlObj?.values?.[0])) {
+            return Promise.resolve([]);
+          }
+          const ids: number[] = sqlObj.values[0];
           lockedOrders.push([...ids]);
           const rows = ids
             .map((id) => assets.get(id))

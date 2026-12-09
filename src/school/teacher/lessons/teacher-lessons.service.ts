@@ -21,7 +21,11 @@ import { CreateBlockItemDto } from './dto/create-block-item.dto';
 import { UpdateBlockItemDto } from './dto/update-block-item.dto';
 import { ReorderBlocksDto } from './dto/reorder-blocks.dto';
 import { ReorderBlockItemsDto } from './dto/reorder-block-items.dto';
-import { bumpContentRevision, touchRelatedLessons } from '../../common/helpers/lesson-revision.helper';
+import {
+    bumpContentRevision,
+    recordSharedMetadataEditAudit,
+    touchRelatedLessons,
+} from '../../common/helpers/lesson-revision.helper';
 import { computeSchoolForkPendingUpdate } from '../../shared/platform-content/platform-lesson-sync.helper';
 import {
     assertMinimumQuestionsForReady,
@@ -310,7 +314,7 @@ export class TeacherLessonsService {
         userUuid: string,
         subjectUuid: string,
     ) {
-        const { subjectId } = await this.assertTeacherOwnsSubject(
+        const { subjectId, teacherId, userId } = await this.assertTeacherOwnsSubject(
             schoolId,
             userUuid,
             subjectUuid,
@@ -324,9 +328,34 @@ export class TeacherLessonsService {
                     where: { isDeleted: false },
                     orderBy: { orderIndex: 'asc' },
                     include: {
+                        lastEditedByUser: {
+                            select: { id: true, name: true, displayName: true },
+                        },
                         lessons: {
-                            where: { isDeleted: false },
-                            select: { status: true },
+                            where: { schoolId, isDeleted: false, status: { not: 'ARCHIVED' } },
+                            select: {
+                                uuid: true,
+                                teacherId: true,
+                                status: true,
+                                acknowledgedContentRevision: true,
+                                acknowledgedQuestionsRevision: true,
+                                teacher: {
+                                    select: {
+                                        user: {
+                                            select: { name: true, displayName: true },
+                                        },
+                                    },
+                                },
+                                targets: {
+                                    select: {
+                                        publishedAt: true,
+                                        scheduledAt: true,
+                                        section: {
+                                            select: { uuid: true, name: true },
+                                        },
+                                    },
+                                },
+                            },
                         },
                         _count: {
                             select: {
@@ -385,13 +414,86 @@ export class TeacherLessonsService {
                     const itemsCount = lt.contentBlocks.reduce(
                         (sum, b) => sum + b._count.items, 0,
                     );
-                    // DEC-020: حالة العرض = حالة Lesson (Derived Aggregate)
-                    // الأولوية: PUBLISHED > SCHEDULED > READY > حالة القالب
+                    // DEC-020 & DEC-027: حالة العرض = حالة Lesson الخاصة بالمعلم الحالي فقط
+                    const templateLessons = lt.lessons ?? [];
+                    const myLesson =
+                        templateLessons.find((l) => l.teacherId === teacherId) ?? null;
+
                     let derivedStatus = lt.status; // fallback: حالة القالب
-                    if (lt.lessons.length > 0) {
-                        const lessonStatus = lt.lessons[0].status;
-                        if (['PUBLISHED', 'SCHEDULED', 'READY'].includes(lessonStatus)) {
-                            derivedStatus = lessonStatus;
+                    if (
+                        myLesson &&
+                        ['PUBLISHED', 'SCHEDULED', 'READY'].includes(myLesson.status)
+                    ) {
+                        derivedStatus = myLesson.status;
+                    }
+
+                    // ملخص نشر الزملاء في الشُعب الأخرى (عرض معلوماتي شفاف)
+                    const colleagueDeliveries = templateLessons
+                        .filter(
+                            (l) =>
+                                l.teacherId !== teacherId &&
+                                ['PUBLISHED', 'SCHEDULED'].includes(l.status),
+                        )
+                        .map((cl) => ({
+                            teacherName:
+                                cl.teacher?.user?.displayName ||
+                                cl.teacher?.user?.name ||
+                                'معلم آخر',
+                            status: cl.status,
+                            sections: (cl.targets ?? []).map((t) => ({
+                                uuid: t.section.uuid,
+                                name: t.section.name,
+                                isPublished: t.publishedAt !== null,
+                                isScheduled:
+                                    t.scheduledAt !== null && t.publishedAt === null,
+                            })),
+                        }));
+
+                    // شفافية التعديل المشترك (DEC-027)
+                    const lastEdit = lt.lastEditedByUser
+                        ? {
+                              editorName:
+                                  lt.lastEditedByUser.displayName ||
+                                  lt.lastEditedByUser.name,
+                              editedAt: lt.lastEditedAt ?? null,
+                              scope: lt.lastEditScope ?? null,
+                              isByMe: lt.lastEditedByUserId === userId,
+                          }
+                        : null;
+
+                    let colleagueEditNotice: Record<string, any> | null = null;
+                    if (
+                        myLesson &&
+                        ['PUBLISHED', 'SCHEDULED'].includes(myLesson.status)
+                    ) {
+                        const contentChanged =
+                            myLesson.acknowledgedContentRevision != null &&
+                            lt.contentRevision >
+                                myLesson.acknowledgedContentRevision;
+                        const questionsChanged =
+                            myLesson.acknowledgedQuestionsRevision != null &&
+                            lt.questionsRevision >
+                                myLesson.acknowledgedQuestionsRevision;
+
+                        if (contentChanged || questionsChanged) {
+                            const editorName =
+                                lt.lastEditedByUserId == null
+                                    ? 'تحديث المنصة'
+                                    : lt.lastEditedByUserId === userId
+                                      ? 'زميل آخر'
+                                      : lt.lastEditedByUser
+                                        ? lt.lastEditedByUser.displayName ||
+                                          lt.lastEditedByUser.name
+                                        : 'زميل آخر';
+
+                            colleagueEditNotice = {
+                                editorName,
+                                editedAt: lt.lastEditedAt ?? null,
+                                contentChanged,
+                                questionsChanged,
+                                contentRevision: lt.contentRevision,
+                                questionsRevision: lt.questionsRevision,
+                            };
                         }
                     }
 
@@ -448,7 +550,12 @@ export class TeacherLessonsService {
                         blocksCount: lt._count.contentBlocks,
                         itemsCount,
                         questionsCount: lt._count.questions,
+                        contentRevision: lt.contentRevision,
+                        questionsRevision: lt.questionsRevision,
                         platformUpdate,
+                        colleagueDeliveries,
+                        lastEdit,
+                        colleagueEditNotice,
                     };
                 }),
             })),
@@ -542,7 +649,7 @@ export class TeacherLessonsService {
         lessonUuid: string,
         dto: UpdateLessonDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -655,9 +762,27 @@ export class TeacherLessonsService {
                     ...(dto.coverMediaAssetId !== undefined && {
                         coverMediaAssetId: dto.coverMediaAssetId,
                     }),
-                    ...(metadataChanged && { metadataModifiedLocally: true }),
+                    ...(metadataChanged && {
+                        metadataModifiedLocally: true,
+                        lastEditedByUserId: userId,
+                        lastEditedAt: new Date(),
+                        lastEditScope: 'METADATA',
+                    }),
                 },
             });
+
+            if (metadataChanged) {
+                await recordSharedMetadataEditAudit(tx, {
+                    templateId: lesson.id,
+                    templateUuid: lesson.uuid,
+                    schoolId,
+                    actorUserId: userId,
+                    actorTeacherId: teacherId,
+                    scope: 'METADATA',
+                    contentRevision: result?.contentRevision,
+                    questionsRevision: result?.questionsRevision,
+                });
+            }
 
             // Sync signal: Lesson.updatedAt لإعلام Flutter بالتغيير
             await touchRelatedLessons(tx, lesson.id);
@@ -691,31 +816,38 @@ export class TeacherLessonsService {
             lessonUuid,
         );
 
-        if (lesson.status !== 'DRAFT') {
-            throw new BadRequestException(
-                'لا يمكن حذف درس غير مسودة. أعده مسودة أولاً.',
-            );
-        }
-
-        // DEC-020 §10.3: لا يمكن حذف القالب إذا يوجد Lesson نشط (غير مؤرشف)
-        const activeLessonCount = await this.prisma.lesson.count({
-            where: {
-                templateId: lesson.id,
-                isDeleted: false,
-                status: { notIn: ['ARCHIVED'] },
-            },
-        });
-
-        if (activeLessonCount > 0) {
-            throw new BadRequestException(
-                'لا يمكن حذف القالب — يوجد درس نشط مرتبط به. أرشف الدرس أولاً.',
-            );
-        }
-
         const now = new Date();
         let releasedMediaAssetUuids: string[] = [];
 
         await this.prisma.$transaction(async (tx) => {
+            const currentStatus = await lockLessonTemplateStatusForUpdate(
+                tx,
+                lesson.id,
+                lesson.status,
+            );
+
+            if (currentStatus !== 'DRAFT') {
+                throw new BadRequestException(
+                    'لا يمكن حذف درس غير مسودة. أعده مسودة أولاً.',
+                );
+            }
+
+            // DEC-020 §10.3: لا يمكن حذف القالب إذا يوجد Lesson نشط (غير مؤرشف)
+            const activeLessonCount = await tx.lesson.count({
+                where: {
+                    templateId: lesson.id,
+                    schoolId,
+                    isDeleted: false,
+                    status: { notIn: ['ARCHIVED'] },
+                },
+            });
+
+            if (activeLessonCount > 0) {
+                throw new BadRequestException(
+                    'لا يمكن حذف القالب — يوجد درس نشط مرتبط به. أرشف الدرس أولاً.',
+                );
+            }
+
             const itemsWithMedia = await tx.lessonBlockItem.findMany({
                 where: {
                     block: { templateId: lesson.id },
@@ -774,9 +906,13 @@ export class TeacherLessonsService {
                 data: { isDeleted: true, deletedAt: now },
             });
 
-            // 5. Soft-delete الدرس المنشور (لمنع ظهوره للطلاب)
+            // 5. Soft-delete الدرس غير المؤرشف (لمنع ظهوره للطلاب مع الحفاظ على السجلات التاريخية المؤرشفة)
             await tx.lesson.updateMany({
-                where: { templateId: lesson.id, isDeleted: false },
+                where: {
+                    templateId: lesson.id,
+                    isDeleted: false,
+                    status: { not: 'ARCHIVED' },
+                },
                 data: { isDeleted: true, deletedAt: now },
             });
 
@@ -811,7 +947,7 @@ export class TeacherLessonsService {
         lessonUuid: string,
         dto: UpdateStatusDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -844,26 +980,45 @@ export class TeacherLessonsService {
                 await assertLessonMediaReadyForReady(tx, lesson.id);
             }
 
-            // DEC-020 §10.3: READY → DRAFT — ممنوع إذا يوجد Lesson نشط
-            if (dto.status === 'DRAFT' && currentStatus === 'READY') {
-                const activeLessonCount = await tx.lesson.count({
+            // DEC-020 §10.3 & DEC-027: إرجاع القالب لمسودة — ممنوع إذا كان هناك درس منشور/مجدول أو استهداف لزميل آخر
+            if (dto.status === 'DRAFT') {
+                const publishedOrScheduledCount = await tx.lesson.count({
                     where: {
                         templateId: lesson.id,
                         isDeleted: false,
-                        status: { notIn: ['ARCHIVED'] },
+                        status: { in: ['PUBLISHED', 'SCHEDULED'] },
                     },
                 });
 
-                if (activeLessonCount > 0) {
+                if (publishedOrScheduledCount > 0) {
                     throw new BadRequestException(
                         'لا يمكن إرجاع القالب لمسودة — يوجد درس نشط (منشور أو مُجدول). أرشف الدرس أولاً.',
                     );
                 }
-            }
 
-            if (dto.status === 'DRAFT') {
+                const colleagueActiveCount = await tx.lesson.count({
+                    where: {
+                        templateId: lesson.id,
+                        teacherId: { not: teacherId },
+                        isDeleted: false,
+                        status: { not: 'ARCHIVED' },
+                    },
+                });
+
+                if (colleagueActiveCount > 0) {
+                    throw new BadRequestException(
+                        'لا يمكن إرجاع القالب لمسودة — يوجد معلم آخر قام باستهداف هذا الدرس لشُعبه.',
+                    );
+                }
+
+                // حذف منطقي لسجل READY الخاص بالمعلم الحالي فقط (دون المساس بسجلات الزملاء أو ARCHIVED)
                 await tx.lesson.updateMany({
-                    where: { templateId: lesson.id, isDeleted: false },
+                    where: {
+                        templateId: lesson.id,
+                        teacherId,
+                        status: 'READY',
+                        isDeleted: false,
+                    },
                     data: { isDeleted: true, deletedAt: now },
                 });
             }
@@ -970,6 +1125,8 @@ export class TeacherLessonsService {
                 ),
                 videoCount,
             },
+            contentRevision: lesson.contentRevision,
+            questionsRevision: lesson.questionsRevision,
         };
     }
 
@@ -980,7 +1137,7 @@ export class TeacherLessonsService {
         lessonUuid: string,
         dto: CreateBlockDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1013,7 +1170,12 @@ export class TeacherLessonsService {
                 },
             });
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
 
             return {
                 uuid: block.uuid,
@@ -1032,7 +1194,7 @@ export class TeacherLessonsService {
         blockUuid: string,
         dto: UpdateBlockDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1054,7 +1216,12 @@ export class TeacherLessonsService {
                 },
             });
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
 
             return {
                 uuid: updated.uuid,
@@ -1071,7 +1238,7 @@ export class TeacherLessonsService {
         lessonUuid: string,
         blockUuid: string,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1124,7 +1291,12 @@ export class TeacherLessonsService {
                 releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
         });
 
         return {
@@ -1140,7 +1312,7 @@ export class TeacherLessonsService {
         lessonUuid: string,
         dto: ReorderBlocksDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1172,7 +1344,12 @@ export class TeacherLessonsService {
                 });
             }
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
         });
 
         return { message: 'تم إعادة ترتيب الفقرات بنجاح' };
@@ -1186,7 +1363,7 @@ export class TeacherLessonsService {
         blockUuid: string,
         dto: CreateBlockItemDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1255,7 +1432,12 @@ export class TeacherLessonsService {
                 },
             });
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
 
             return {
                 uuid: item.uuid,
@@ -1282,7 +1464,7 @@ export class TeacherLessonsService {
         itemUuid: string,
         dto: UpdateBlockItemDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1363,7 +1545,12 @@ export class TeacherLessonsService {
                 releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
 
             return {
                 uuid: updated.uuid,
@@ -1390,7 +1577,7 @@ export class TeacherLessonsService {
         blockUuid: string,
         itemUuid: string,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1438,7 +1625,12 @@ export class TeacherLessonsService {
                 releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
         });
 
         return {
@@ -1455,7 +1647,7 @@ export class TeacherLessonsService {
         blockUuid: string,
         dto: ReorderBlockItemsDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1511,7 +1703,12 @@ export class TeacherLessonsService {
                 });
             }
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
         });
 
         return { message: 'تم إعادة ترتيب العناصر بنجاح' };
@@ -1526,7 +1723,7 @@ export class TeacherLessonsService {
         itemUuid: string,
         dto: MoveBlockItemDto,
     ) {
-        const { lesson } = await this.assertTeacherOwnsLesson(
+        const { lesson, userId, teacherId } = await this.assertTeacherOwnsLesson(
             schoolId,
             userUuid,
             lessonUuid,
@@ -1575,7 +1772,12 @@ export class TeacherLessonsService {
                     });
                 }
 
-                await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+                await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
             });
             return { message: 'تم نقل العنصر بنجاح' };
         }
@@ -1615,7 +1817,12 @@ export class TeacherLessonsService {
                 });
             }
 
-            await bumpContentRevision(tx, lesson.id, { markLocallyModified: true });
+            await bumpContentRevision(tx, lesson.id, {
+                markLocallyModified: true,
+                actorUserId: userId,
+                actorTeacherId: teacherId,
+                schoolId,
+            });
         });
 
         return { message: 'تم نقل العنصر بنجاح' };

@@ -94,7 +94,14 @@ describe('TeacherQuestionsService — getQuestions (summary & includeDetails)', 
         findFirst: jest.fn(() =>
           Promise.resolve(
             lessonExists
-              ? { id: 33, uuid: 'lesson-1', schoolId: 1, subjectId: 9 }
+              ? {
+                  id: 33,
+                  uuid: 'lesson-1',
+                  schoolId: 1,
+                  subjectId: 9,
+                  contentRevision: 2,
+                  questionsRevision: 4,
+                }
               : null,
           ),
         ),
@@ -136,6 +143,8 @@ describe('TeacherQuestionsService — getQuestions (summary & includeDetails)', 
         blanksCount: 0,
       },
     ]);
+    expect(res.contentRevision).toBe(2);
+    expect(res.questionsRevision).toBe(4);
     expect((res.questions[0] as any).options).toBeUndefined();
   });
 

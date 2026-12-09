@@ -9,7 +9,12 @@
 //   6. إعادة حساب Lesson.status (Derived Aggregate)
 // ───────────────────────────────────────────────────────────────────────
 
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import {
+    BadRequestException,
+    ConflictException,
+    Injectable,
+    Logger,
+} from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { DeliveryPolicy } from '@prisma/client';
 
@@ -49,6 +54,166 @@ export class LessonDeliveryService {
         }
     }
 
+    private async lockLessonAndCheckCrossTeacher(
+        tx: any,
+        lessonId: number,
+    ): Promise<{
+        alreadyDeliveredResponse?: any;
+        lockedLesson: any;
+    }> {
+        // 1. قراءة أولية خفيفة (بدون FOR UPDATE) لمعرفة (templateId, teacherId) وتوحيد ترتيب الأقفال مع saveTargeting
+        const initialLesson = await tx.lesson.findUnique({
+            where: { id: lessonId },
+            select: {
+                id: true,
+                templateId: true,
+                teacherId: true,
+            },
+        });
+
+        if (!initialLesson) {
+            throw new BadRequestException('الدرس غير موجود');
+        }
+
+        // 2. أخذ قفل (templateId, -teacherId) ثم أقفال (templateId, sectionId) بترتيب تصاعدي قبل أي قفل صف على lessons (منع Deadlock AB-BA)
+        if (
+            typeof tx?.$executeRaw === 'function' &&
+            initialLesson.templateId != null &&
+            initialLesson.teacherId != null
+        ) {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(CAST(${initialLesson.templateId} AS INTEGER), CAST(${-initialLesson.teacherId} AS INTEGER))`;
+
+            if (typeof tx.lessonTarget?.findMany === 'function') {
+                const currentTargets = await tx.lessonTarget.findMany({
+                    where: { lessonId },
+                    select: { sectionId: true },
+                });
+                const initialSectionIds = (currentTargets ?? [])
+                    .map((t: any) => t.sectionId)
+                    .filter((id: unknown): id is number => typeof id === 'number');
+                const sorted = [...new Set<number>(initialSectionIds)].sort((a, b) => a - b);
+                for (const sectionId of sorted) {
+                    await tx.$executeRaw`SELECT pg_advisory_xact_lock(CAST(${initialLesson.templateId} AS INTEGER), CAST(${sectionId} AS INTEGER))`;
+                }
+            }
+        }
+
+        // 3. الآن قفل صف Lesson بعد اكتساب الأقفال الاستشارية بالترتيب الموحد
+        if (typeof tx?.$queryRaw === 'function') {
+            await tx.$queryRaw`SELECT "id" FROM "lessons" WHERE "id" = ${lessonId} FOR UPDATE`;
+        }
+
+        const lockedLesson = await tx.lesson.findUnique({
+            where: { id: lessonId },
+            select: {
+                id: true,
+                uuid: true,
+                schoolId: true,
+                templateId: true,
+                teacherId: true,
+                status: true,
+                deliveryMethod: true,
+                linkType: true,
+                template: {
+                    select: { contentRevision: true, questionsRevision: true },
+                },
+                targets: {
+                    include: {
+                        section: { select: { uuid: true, name: true } },
+                    },
+                },
+            },
+        });
+
+        if (!lockedLesson) {
+            throw new BadRequestException('الدرس غير موجود');
+        }
+
+        if (
+            lockedLesson.status === 'PUBLISHED' ||
+            lockedLesson.status === 'SCHEDULED'
+        ) {
+            const targets = lockedLesson.targets ?? [];
+            return {
+                lockedLesson,
+                alreadyDeliveredResponse: {
+                    uuid: lockedLesson.uuid,
+                    status: lockedLesson.status,
+                    deliveryMethod: lockedLesson.deliveryMethod ?? 'OPEN',
+                    alreadyDelivered: true,
+                    summary: {
+                        publishedNow: targets.filter((t: any) => t.publishedAt !== null)
+                            .length,
+                        scheduledForLater: targets.filter(
+                            (t: any) => t.scheduledAt !== null && t.publishedAt === null,
+                        ).length,
+                    },
+                    targets: targets.map((t: any) => ({
+                        sectionUuid: t.section?.uuid ?? '',
+                        sectionName: t.section?.name ?? '',
+                        publishedAt: t.publishedAt
+                            ? new Date(t.publishedAt).toISOString()
+                            : null,
+                        scheduledAt: t.scheduledAt
+                            ? new Date(t.scheduledAt).toISOString()
+                            : null,
+                    })),
+                },
+            };
+        }
+
+        const sectionIds = (lockedLesson.targets ?? [])
+            .map((t: any) => t.sectionId)
+            .filter((id: unknown): id is number => typeof id === 'number');
+
+        if (
+            lockedLesson.templateId != null &&
+            lockedLesson.teacherId != null &&
+            sectionIds.length > 0
+        ) {
+            if (typeof tx.lessonTarget?.findMany === 'function') {
+                const conflicts = await tx.lessonTarget.findMany({
+                    where: {
+                        sectionId: { in: sectionIds },
+                        lesson: {
+                            templateId: lockedLesson.templateId,
+                            schoolId: lockedLesson.schoolId,
+                            teacherId: { not: lockedLesson.teacherId },
+                            isDeleted: false,
+                            status: { not: 'ARCHIVED' },
+                        },
+                    },
+                    include: {
+                        section: { select: { name: true } },
+                        lesson: {
+                            select: {
+                                teacher: {
+                                    select: {
+                                        user: {
+                                            select: { name: true, displayName: true },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                });
+                if (Array.isArray(conflicts) && conflicts.length > 0) {
+                    const first = conflicts[0];
+                    const colleagueName =
+                        first.lesson?.teacher?.user?.displayName ||
+                        first.lesson?.teacher?.user?.name ||
+                        'زميل آخر';
+                    throw new ConflictException(
+                        `الشعبة "${first.section?.name ?? ''}" مستهدفة أو منشورة مسبقاً لهذا الدرس بواسطة ${colleagueName}`,
+                    );
+                }
+            }
+        }
+
+        return { lockedLesson };
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // ██ OPEN — نشر فوري لكل targets ██
     // ═══════════════════════════════════════════════════════════════════
@@ -60,6 +225,12 @@ export class LessonDeliveryService {
      */
     private async deliverOpen(lessonId: number, actorUserId: number) {
         return this.prisma.$transaction(async (tx) => {
+            const { lockedLesson, alreadyDeliveredResponse } =
+                await this.lockLessonAndCheckCrossTeacher(tx, lessonId);
+            if (alreadyDeliveredResponse) {
+                return alreadyDeliveredResponse;
+            }
+
             const now = new Date();
 
             // 1. نشر كل targets
@@ -121,22 +292,26 @@ export class LessonDeliveryService {
                 },
             });
 
-            // 3. إعادة حساب حالة الدرس
+            // 3. إعادة حساب حالة الدرس + تعيين deliveryMethod + مزامنة المراجعة المعتمدة
             const newStatus = await this.recalculateLessonStatus(tx, lessonId);
 
-            // 3. تعيين deliveryMethod
             await tx.lesson.update({
                 where: { id: lessonId },
-                data: { deliveryMethod: 'OPEN' },
-            });
-
-            const lesson = await tx.lesson.findUnique({
-                where: { id: lessonId },
-                select: { uuid: true },
+                data: {
+                    deliveryMethod: 'OPEN',
+                    ...(lockedLesson.template
+                        ? {
+                              acknowledgedContentRevision:
+                                  lockedLesson.template.contentRevision,
+                              acknowledgedQuestionsRevision:
+                                  lockedLesson.template.questionsRevision,
+                          }
+                        : {}),
+                },
             });
 
             return {
-                uuid: lesson!.uuid,
+                uuid: lockedLesson.uuid,
                 status: newStatus,
                 deliveryMethod: 'OPEN',
                 summary: {
@@ -167,7 +342,11 @@ export class LessonDeliveryService {
     private async deliverScheduled(lessonId: number, actorUserId: number) {
         const lesson = await this.prisma.lesson.findUnique({
             where: { id: lessonId },
-            select: { id: true, uuid: true, linkType: true },
+            select: {
+                id: true,
+                uuid: true,
+                linkType: true,
+            },
         });
 
         if (!lesson) throw new BadRequestException('الدرس غير موجود');
@@ -181,6 +360,12 @@ export class LessonDeliveryService {
         }
 
         return this.prisma.$transaction(async (tx) => {
+            const { lockedLesson, alreadyDeliveredResponse } =
+                await this.lockLessonAndCheckCrossTeacher(tx, lessonId);
+            if (alreadyDeliveredResponse) {
+                return alreadyDeliveredResponse;
+            }
+
             const now = new Date();
 
             // جلب targets مع حصصها
@@ -292,15 +477,25 @@ export class LessonDeliveryService {
                 }
             }
 
-            // deliveryMethod + إعادة حساب الحالة
+            // deliveryMethod + مزامنة المراجعة المعتمدة + إعادة حساب الحالة
             await tx.lesson.update({
                 where: { id: lessonId },
-                data: { deliveryMethod: 'SCHEDULED' },
+                data: {
+                    deliveryMethod: 'SCHEDULED',
+                    ...(lockedLesson.template
+                        ? {
+                              acknowledgedContentRevision:
+                                  lockedLesson.template.contentRevision,
+                              acknowledgedQuestionsRevision:
+                                  lockedLesson.template.questionsRevision,
+                          }
+                        : {}),
+                },
             });
             const newStatus = await this.recalculateLessonStatus(tx, lessonId);
 
             return {
-                uuid: lesson.uuid,
+                uuid: lockedLesson.uuid,
                 status: newStatus,
                 deliveryMethod: 'SCHEDULED',
                 summary: { publishedNow, scheduledForLater },

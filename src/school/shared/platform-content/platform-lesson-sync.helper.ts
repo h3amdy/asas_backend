@@ -12,6 +12,7 @@ import { MediaLifecycleService } from '../../../shared/media/media-lifecycle.ser
 import {
     bumpContentRevision,
     bumpQuestionsRevision,
+    recordSharedMetadataEditAudit,
     touchRelatedLessons,
 } from '../../common/helpers/lesson-revision.helper';
 
@@ -429,9 +430,20 @@ export async function applyPlatformUpdateToSchoolTemplateTx(
         schoolTemplate: SchoolTemplateRevisionSnapshot;
         scope: PlatformUpdateScope;
         mediaLifecycle: MediaLifecycleService;
+        actorUserId?: number;
+        actorTeacherId?: number;
+        schoolId?: number;
     },
 ): Promise<ApplyPlatformUpdateResult> {
-    const { sourceTemplate, schoolTemplate, scope, mediaLifecycle } = params;
+    const {
+        sourceTemplate,
+        schoolTemplate,
+        scope,
+        mediaLifecycle,
+        actorUserId,
+        actorTeacherId,
+        schoolId,
+    } = params;
     const now = new Date();
 
     const contentChanged =
@@ -652,6 +664,22 @@ export async function applyPlatformUpdateToSchoolTemplateTx(
         templateUpdateData.questionsModifiedLocally = false;
     }
 
+    if (
+        !shouldApplyContent &&
+        !shouldApplyQuestions &&
+        shouldApplyMetadata
+    ) {
+        if (actorUserId != null) {
+            templateUpdateData.lastEditedByUserId = actorUserId;
+            templateUpdateData.lastEditedAt = now;
+            templateUpdateData.lastEditScope = 'METADATA';
+        } else {
+            templateUpdateData.lastEditedByUserId = null;
+            templateUpdateData.lastEditedAt = now;
+            templateUpdateData.lastEditScope = 'METADATA';
+        }
+    }
+
     if (Object.keys(templateUpdateData).length > 0) {
         await tx.lessonTemplate.update({
             where: { id: schoolTemplate.id },
@@ -671,14 +699,33 @@ export async function applyPlatformUpdateToSchoolTemplateTx(
     if (shouldApplyContent) {
         await bumpContentRevision(tx, schoolTemplate.id, {
             markLocallyModified: false,
+            ...(actorUserId != null
+                ? { actorUserId }
+                : { isPlatformSync: true }),
+            ...(actorTeacherId != null && { actorTeacherId }),
+            ...(schoolId != null && { schoolId }),
         });
     }
     if (shouldApplyQuestions) {
         await bumpQuestionsRevision(tx, schoolTemplate.id, {
             markLocallyModified: false,
+            ...(actorUserId != null
+                ? { actorUserId }
+                : { isPlatformSync: true }),
+            ...(actorTeacherId != null && { actorTeacherId }),
+            ...(schoolId != null && { schoolId }),
         });
     }
     if (!shouldApplyContent && !shouldApplyQuestions && shouldApplyMetadata) {
+        if (actorUserId != null) {
+            await recordSharedMetadataEditAudit(tx, {
+                templateId: schoolTemplate.id,
+                schoolId: schoolId ?? null,
+                actorUserId,
+                actorTeacherId,
+                scope: 'METADATA',
+            });
+        }
         // Metadata-only update (Decision 2-ب): sync title/cover without student update badge
         await touchRelatedLessons(tx, schoolTemplate.id);
     }

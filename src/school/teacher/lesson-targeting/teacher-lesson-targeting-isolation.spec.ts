@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call */
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { TeacherLessonTargetingService } from './teacher-lesson-targeting.service';
 
 describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & ownership', () => {
@@ -17,6 +17,7 @@ describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & own
         update: jest.fn().mockResolvedValue({ id: 500, uuid: 'lesson-uuid' }),
       },
       lessonTarget: {
+        findMany: jest.fn().mockResolvedValue([]),
         create: jest.fn().mockResolvedValue({ id: 700, sectionId: 20 }),
         deleteMany: jest.fn(),
       },
@@ -84,7 +85,12 @@ describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & own
           schoolId: 1,
           subjectId: 30,
           status: 'READY',
+          contentRevision: 2,
+          questionsRevision: 3,
         }),
+      },
+      lessonTarget: {
+        findMany: jest.fn().mockResolvedValue([]),
       },
       lesson: {
         findFirst: jest.fn().mockResolvedValue({
@@ -92,8 +98,21 @@ describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & own
           uuid: 'lesson-uuid',
           status: 'READY',
           linkType: 'SLOT_COVERAGE',
-          targets: [{ id: 700 }],
+          targets: [
+            {
+              id: 700,
+              sectionId: 20,
+              scheduledAt: null,
+              publishedAt: null,
+              section: { uuid: 'sec-20', name: 'الشعبة ب' },
+            },
+          ],
+          timetableSlots: [],
         }),
+        update: jest.fn().mockResolvedValue({ id: 500 }),
+      },
+      school: {
+        findUnique: jest.fn().mockResolvedValue({ deliveryPolicy: 'OPEN' }),
       },
       $transaction: jest.fn().mockImplementation(async (cb: any) => cb(tx)),
     };
@@ -241,5 +260,212 @@ describe('SEC-ISO-04 & SEC-TCH-01: TeacherLessonTargetingService isolation & own
         coveredByLessonUuid: 'lesson-active',
       },
     ]);
+  });
+
+  describe('DEC-027: Multi-teacher per-teacher targeting & publishing isolation', () => {
+    it('scopes saveTargeting, getTargeting, publishLesson, cancelSchedule, and getDeliveryStatus by teacherId and non-ARCHIVED status', async () => {
+      const { service, prisma, deliveryService } = createSetup();
+      prisma.lesson.findFirst.mockResolvedValueOnce(null); // saveTargeting: no existing for teacher B
+
+      await service.saveTargeting(1, 'teacher-user-1', 'tpl-uuid', {
+        linkType: 'ADDITIONAL',
+        sectionUuids: ['sec-20'],
+      } as any);
+
+      expect(prisma.lesson.findFirst).toHaveBeenCalledWith({
+        where: {
+          templateId: 400,
+          teacherId: 10,
+          schoolId: 1,
+          isDeleted: false,
+          status: { not: 'ARCHIVED' },
+        },
+      });
+
+      await service.getTargeting(1, 'teacher-user-1', 'tpl-uuid');
+      expect(prisma.lesson.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            templateId: 400,
+            teacherId: 10,
+            schoolId: 1,
+            isDeleted: false,
+            status: { not: 'ARCHIVED' },
+          },
+        }),
+      );
+
+      deliveryService.deliverLesson.mockResolvedValue({ status: 'PUBLISHED' });
+      await service.publishLesson(1, 'teacher-user-1', 'tpl-uuid');
+      expect(deliveryService.deliverLesson).toHaveBeenCalledWith(
+        expect.objectContaining({ lessonId: 500, actorUserId: 1 }),
+      );
+
+      deliveryService.cancelSchedule.mockResolvedValue({ status: 'READY' });
+      await service.cancelSchedule(1, 'teacher-user-1', 'tpl-uuid');
+      expect(deliveryService.cancelSchedule).toHaveBeenCalledWith({
+        lessonId: 500,
+        actorUserId: 1,
+      });
+
+      await service.getDeliveryStatus(1, 'teacher-user-1', 'tpl-uuid');
+      expect(prisma.lesson.findFirst).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          where: {
+            templateId: 400,
+            teacherId: 10,
+            schoolId: 1,
+            isDeleted: false,
+            status: { not: 'ARCHIVED' },
+          },
+        }),
+      );
+    });
+
+    it('rejects saveTargeting with ConflictException when a section is already covered by a colleague', async () => {
+      const { service, prisma, tx } = createSetup();
+      prisma.lesson.findFirst.mockResolvedValueOnce(null);
+      tx.lessonTarget.findMany.mockResolvedValueOnce([
+        {
+          section: { id: 20, uuid: 'sec-20', name: 'الشعبة أ' },
+          lesson: {
+            status: 'PUBLISHED',
+            teacher: { user: { name: 'أحمد', displayName: 'أ. أحمد' } },
+          },
+        },
+      ]);
+
+      await expect(
+        service.saveTargeting(1, 'teacher-user-1', 'tpl-uuid', {
+          linkType: 'ADDITIONAL',
+          sectionUuids: ['sec-20'],
+        } as any),
+      ).rejects.toThrow(ConflictException);
+
+      expect(tx.lesson.create).not.toHaveBeenCalled();
+      expect(tx.lessonTarget.create).not.toHaveBeenCalled();
+    });
+
+    it('rejects publishLesson with ConflictException if a colleague covered the section before publish', async () => {
+      const { service, prisma, deliveryService } = createSetup();
+      prisma.lessonTarget.findMany.mockResolvedValueOnce([
+        {
+          section: { id: 20, uuid: 'sec-20', name: 'الشعبة أ' },
+          lesson: {
+            status: 'PUBLISHED',
+            teacher: { user: { name: 'أحمد', displayName: null } },
+          },
+        },
+      ]);
+
+      await expect(
+        service.publishLesson(1, 'teacher-user-1', 'tpl-uuid'),
+      ).rejects.toThrow(ConflictException);
+      expect(deliveryService.deliverLesson).not.toHaveBeenCalled();
+    });
+
+    it('returns idempotent snapshot when publishLesson is retried after lesson is already PUBLISHED', async () => {
+      const { service, prisma, deliveryService } = createSetup();
+      const publishedAt = new Date('2026-12-09T08:00:00.000Z');
+      prisma.lesson.findFirst.mockResolvedValueOnce({
+        id: 500,
+        uuid: 'lesson-uuid',
+        status: 'PUBLISHED',
+        deliveryMethod: 'OPEN',
+        targets: [
+          {
+            id: 700,
+            sectionId: 20,
+            publishedAt,
+            scheduledAt: null,
+            section: { uuid: 'sec-20', name: 'الشعبة ب' },
+          },
+        ],
+      });
+
+      const res = await service.publishLesson(1, 'teacher-user-1', 'tpl-uuid');
+
+      expect(deliveryService.deliverLesson).not.toHaveBeenCalled();
+      expect(res).toEqual({
+        uuid: 'lesson-uuid',
+        status: 'PUBLISHED',
+        deliveryMethod: 'OPEN',
+        alreadyDelivered: true,
+        summary: { publishedNow: 1, scheduledForLater: 0 },
+        targets: [
+          {
+            sectionUuid: 'sec-20',
+            sectionName: 'الشعبة ب',
+            publishedAt: publishedAt.toISOString(),
+            scheduledAt: null,
+          },
+        ],
+      });
+    });
+
+    it('rejects publishLesson with ForbiddenException if section assignment was revoked after saveTargeting', async () => {
+      const { service, prisma, deliveryService } = createSetup();
+      prisma.subjectSectionTeacher.findMany.mockResolvedValueOnce([]);
+
+      await expect(
+        service.publishLesson(1, 'teacher-user-1', 'tpl-uuid'),
+      ).rejects.toThrow(ForbiddenException);
+      expect(deliveryService.deliverLesson).not.toHaveBeenCalled();
+    });
+
+    it('acknowledgeColleagueEdit pins to seen revisions and flags newer unseen edits', async () => {
+      const { service, prisma } = createSetup();
+      prisma.lesson.findFirst.mockResolvedValueOnce({
+        id: 500,
+        uuid: 'lesson-uuid',
+        acknowledgedContentRevision: 1,
+        acknowledgedQuestionsRevision: 1,
+      });
+
+      const res = await service.acknowledgeColleagueEdit(
+        1,
+        'teacher-user-1',
+        'tpl-uuid',
+        { seenContentRevision: 1, seenQuestionsRevision: 2 },
+      );
+
+      expect(prisma.lesson.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            templateId: 400,
+            teacherId: 10,
+            schoolId: 1,
+            isDeleted: false,
+            status: { in: ['PUBLISHED', 'SCHEDULED'] },
+          },
+        }),
+      );
+      expect(prisma.lesson.update).toHaveBeenCalledWith({
+        where: { id: 500 },
+        data: {
+          acknowledgedContentRevision: 1,
+          acknowledgedQuestionsRevision: 2,
+        },
+      });
+      expect(res).toEqual({
+        lessonUuid: 'lesson-uuid',
+        acknowledgedContentRevision: 1,
+        acknowledgedQuestionsRevision: 2,
+        currentContentRevision: 2,
+        currentQuestionsRevision: 3,
+        hasNewerUnseenChanges: true,
+      });
+    });
+
+    it('rejects saveTargeting with BadRequestException when sectionUuids is empty', async () => {
+      const { service } = createSetup();
+
+      await expect(
+        service.saveTargeting(1, 'teacher-user-1', 'tpl-uuid', {
+          linkType: 'ADDITIONAL' as any,
+          sectionUuids: [],
+        }),
+      ).rejects.toThrow(BadRequestException);
+    });
   });
 });

@@ -320,10 +320,12 @@ describe('platform-lesson-sync.helper', () => {
             expect(trackingUpdate.questionsModifiedLocally).toBe(false);
             expect(trackingUpdate.contentModifiedLocally).toBeUndefined();
             expect(trackingUpdate.sourceVersion).toBeUndefined();
-            // Questions revision bumped (second update call) without marking locally modified
+            // Questions revision bumped (second update call) without marking locally modified and clearing lastEditedByUserId on platform auto-sync
             const bumpCall = tx.lessonTemplate.update.mock.calls[1][0].data;
             expect(bumpCall.questionsRevision).toEqual({ increment: 1 });
             expect(bumpCall.questionsModifiedLocally).toBeUndefined();
+            expect(bumpCall.lastEditedByUserId).toBeNull();
+            expect(bumpCall.lastEditScope).toBe('QUESTIONS');
             // Removed question asset reconciled
             expect(mediaLifecycle.reconcileUnlinkedAssetsUnderLock).toHaveBeenCalledWith(tx, [55]);
         });

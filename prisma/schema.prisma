@@ -35,8 +35,9 @@ model User {
   deletedAt               DateTime?             @map("deleted_at")
   avatarMediaAssetId      Int?                  @map("avatar_media_asset_id")
   sessions                AuthSession[]
-  lessonDeliveryLogs      LessonDeliveryLog[]   @relation("LessonDeliveryActor")
-  lessonTemplatesCreated  LessonTemplate[]      @relation("LessonTemplateCreator")
+  lessonDeliveryLogs        LessonDeliveryLog[]   @relation("LessonDeliveryActor")
+  lessonTemplatesCreated    LessonTemplate[]      @relation("LessonTemplateCreator")
+  lessonTemplatesLastEdited LessonTemplate[]      @relation("LessonTemplateLastEditor")
   uploadSessions          MediaUploadSession[]
   parent                  Parent?
   student                 Student?
@@ -792,6 +793,9 @@ model LessonTemplate {
   contentModifiedLocally   Boolean               @default(false) @map("content_modified_locally")
   questionsModifiedLocally Boolean               @default(false) @map("questions_modified_locally")
   metadataModifiedLocally  Boolean               @default(false) @map("metadata_modified_locally")
+  lastEditedByUserId       Int?                  @map("last_edited_by_user_id")
+  lastEditedAt             DateTime?             @map("last_edited_at")
+  lastEditScope            String?               @map("last_edit_scope")
   distributionsAsTarget   ContentDistribution[] @relation("DistributionTarget")
   distributionsAsSource   ContentDistribution[] @relation("DistributionSource")
   contentBlocks           LessonContentBlock[]
@@ -799,6 +803,7 @@ model LessonTemplate {
   coverMediaAsset         MediaAsset?           @relation("LessonTemplateCover", fields: [coverMediaAssetId], references: [id])
   createdByPlatformUser   PlatformUser?         @relation("PlatformLessonCreator", fields: [createdByPlatformUserId], references: [id])
   createdByUser           User?                 @relation("LessonTemplateCreator", fields: [createdByUserId], references: [id])
+  lastEditedByUser        User?                 @relation("LessonTemplateLastEditor", fields: [lastEditedByUserId], references: [id])
   school                  School?               @relation(fields: [schoolId], references: [id])
   sourceTemplate          LessonTemplate?       @relation("LessonTemplateClone", fields: [sourceTemplateId], references: [id])
   clonedTemplates         LessonTemplate[]      @relation("LessonTemplateClone")
@@ -816,6 +821,7 @@ model LessonTemplate {
   @@index([ownerType])
   @@index([coverMediaAssetId], map: "lesson_templates_cover_idx")
   @@index([sourceTemplateId], map: "lesson_templates_source_idx")
+  @@index([lastEditedByUserId], map: "lesson_templates_last_edited_by_idx")
   @@index([updatedAt])
   @@map("lesson_templates")
 }
@@ -1060,8 +1066,10 @@ model Lesson {
   createdAt       DateTime                @default(now()) @map("created_at")
   updatedAt       DateTime                @updatedAt @map("updated_at")
   isDeleted       Boolean                 @default(false) @map("is_deleted")
-  deletedAt       DateTime?               @map("deleted_at")
-  scheduledAt     DateTime?               @map("scheduled_at")
+  deletedAt                     DateTime?               @map("deleted_at")
+  scheduledAt                   DateTime?               @map("scheduled_at")
+  acknowledgedContentRevision   Int?                    @map("acknowledged_content_revision")
+  acknowledgedQuestionsRevision Int?                    @map("acknowledged_questions_revision")
   deliveryLogs    LessonDeliveryLog[]
   targets         LessonTarget[]
   timetableSlots  LessonTimetableSlot[]
@@ -1074,7 +1082,9 @@ model Lesson {
   studentProgress StudentLessonProgress[]
   studentResults  StudentLessonResult[]
 
+  /// Partial Unique Index in SQL: lessons_template_teacher_active_uidx ON (template_id, teacher_id) WHERE is_deleted = false AND status <> 'ARCHIVED' (DEC-027)
   @@index([templateId])
+  @@index([templateId, teacherId], map: "lessons_template_teacher_idx")
   @@index([schoolId])
   @@index([teacherId])
   @@index([subjectId])
@@ -1086,18 +1096,21 @@ model Lesson {
 }
 
 model LessonTarget {
-  id             Int                   @id @default(autoincrement())
-  uuid           String                @unique @default(uuid())
-  lessonId       Int                   @map("lesson_id")
-  sectionId      Int                   @map("section_id")
-  createdAt      DateTime              @default(now()) @map("created_at")
-  publishedAt    DateTime?             @map("published_at")
-  scheduledAt    DateTime?             @map("scheduled_at")
-  deliveryLogs   LessonDeliveryLog[]
-  lesson         Lesson                @relation(fields: [lessonId], references: [id])
-  section        Section               @relation(fields: [sectionId], references: [id])
-  timetableSlots LessonTimetableSlot[]
+  id               Int                   @id @default(autoincrement())
+  uuid             String                @unique @default(uuid())
+  lessonId         Int                   @map("lesson_id")
+  sectionId        Int                   @map("section_id")
+  /// مُدار تلقائياً بـ Trigger في PostgreSQL ليطابق template_id للدرس النشط (غير المحذوف وغير المؤرشف)، وإلا NULL (DEC-027)
+  activeTemplateId Int?                  @map("active_template_id")
+  createdAt        DateTime              @default(now()) @map("created_at")
+  publishedAt      DateTime?             @map("published_at")
+  scheduledAt      DateTime?             @map("scheduled_at")
+  deliveryLogs     LessonDeliveryLog[]
+  lesson           Lesson                @relation(fields: [lessonId], references: [id])
+  section          Section               @relation(fields: [sectionId], references: [id])
+  timetableSlots   LessonTimetableSlot[]
 
+  /// Partial Unique Index in SQL: lesson_targets_active_template_section_uidx ON (active_template_id, section_id) WHERE active_template_id IS NOT NULL (DEC-027)
   @@unique([lessonId, sectionId], map: "lesson_targets_lesson_section_key")
   @@index([sectionId])
   @@index([scheduledAt, publishedAt], map: "lesson_targets_schedule_lookup_idx")

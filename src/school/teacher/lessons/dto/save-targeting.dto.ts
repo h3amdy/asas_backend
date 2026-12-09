@@ -1,5 +1,5 @@
 // src/school/teacher/lessons/dto/save-targeting.dto.ts
-import { IsArray, IsEnum, IsOptional, IsString, ValidateNested } from 'class-validator';
+import { ArrayMinSize, IsArray, IsEnum, IsOptional, IsString, ValidateNested } from 'class-validator';
 import { Type } from 'class-transformer';
 
 export enum LinkType {
@@ -21,6 +21,7 @@ export class SlotAssignmentDto {
 
 export class SaveTargetingDto {
     @IsArray()
+    @ArrayMinSize(1, { message: 'يجب اختيار شعبة واحدة على الأقل' })
     @IsString({ each: true })
     sectionUuids: string[];
 
