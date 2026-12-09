@@ -1,7 +1,16 @@
 // src/school/manager/timetable/timetable.service.ts
-import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import {
+    Injectable,
+    NotFoundException,
+    BadRequestException,
+    ForbiddenException,
+} from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { SaveTimetableDto } from './dto/timetable.dto';
+import {
+    ChangedTimetableSlot,
+    reconcileScheduledTargetsForChangedSlots,
+} from './timetable-schedule-reconciliation.helper';
 
 @Injectable()
 export class TimetableService {
@@ -132,6 +141,7 @@ export class TimetableService {
         yearId: number,
         termId: number,
         dto: SaveTimetableDto,
+        actorUserUuid?: string,
     ) {
         // 🛡️ التحقق من الشعبة
         const section = await this.prisma.section.findFirst({
@@ -166,7 +176,12 @@ export class TimetableService {
             }
         }
 
-        // جلب أو إنشاء/إحياء الجدول وحفظ الحصص داخل معاملة ذرية واحدة
+        const actorUserId =
+            actorUserUuid !== undefined
+                ? await this.resolveActorUserId(schoolId, actorUserUuid)
+                : null;
+
+        // جلب أو إنشاء/إحياء الجدول وحفظ الحصص + مواءمة جدولة الدروس داخل معاملة ذرية واحدة
         await this.prisma.$transaction(async (tx) => {
             const timetable = await tx.timetable.upsert({
                 where: {
@@ -176,8 +191,28 @@ export class TimetableService {
                 update: { isDeleted: false, deletedAt: null },
             });
 
+            const existingSlots = await tx.timetableSlot.findMany({
+                where: { timetableId: timetable.id, isDeleted: false },
+                select: {
+                    id: true,
+                    uuid: true,
+                    weekday: true,
+                    lessonNumber: true,
+                    subjectSectionId: true,
+                },
+            });
+            const existingByCoord = new Map(
+                existingSlots.map((s) => [`${s.weekday}:${s.lessonNumber}`, s]),
+            );
+            const changedBySlotId = new Map<number, ChangedTimetableSlot>();
+
             // Bulk upsert slots
             for (const slot of dto.slots) {
+                const coordKey = `${slot.weekday}:${slot.lessonNumber}`;
+                const prev = existingByCoord.get(coordKey);
+                const prevSsId = prev?.subjectSectionId ?? null;
+                const nextSsId = slot.subjectSectionId ?? null;
+
                 await tx.timetableSlot.upsert({
                     where: {
                         timetableId_weekday_lessonNumber: {
@@ -190,13 +225,34 @@ export class TimetableService {
                         timetableId: timetable.id,
                         weekday: slot.weekday,
                         lessonNumber: slot.lessonNumber,
-                        subjectSectionId: slot.subjectSectionId ?? null,
+                        subjectSectionId: nextSsId,
                     },
                     update: {
-                        subjectSectionId: slot.subjectSectionId ?? null,
+                        subjectSectionId: nextSsId,
                         isDeleted: false,
                         deletedAt: null,
                     },
+                });
+
+                if (prev && prevSsId !== null && prevSsId !== nextSsId) {
+                    changedBySlotId.set(prev.id, {
+                        slotId: prev.id,
+                        slotUuid: prev.uuid,
+                        reason: nextSsId === null ? 'SLOT_CLEARED' : 'SLOT_SUBJECT_CHANGED',
+                        previousSubjectSectionId: prevSsId,
+                        newSubjectSectionId: nextSsId,
+                    });
+                    existingByCoord.set(coordKey, {
+                        ...prev,
+                        subjectSectionId: nextSsId,
+                    });
+                }
+            }
+
+            if (changedBySlotId.size > 0) {
+                await reconcileScheduledTargetsForChangedSlots(tx, {
+                    changedSlots: Array.from(changedBySlotId.values()),
+                    actorUserId,
                 });
             }
         });
@@ -205,9 +261,41 @@ export class TimetableService {
         return this.getTimetable(schoolId, sectionId, yearId, termId);
     }
 
+    /**
+     * يحوّل UUID المستخدم المنفّذ إلى users.id حقيقي داخل نفس المدرسة
+     * ويتحقق من عدم حذفه لضمان سلامة سجل التدقيق (lesson_delivery_logs).
+     */
+    private async resolveActorUserId(
+        schoolId: number,
+        actorUserUuid?: string,
+    ): Promise<number> {
+        if (!actorUserUuid || !actorUserUuid.trim()) {
+            throw new ForbiddenException('ACTOR_REQUIRED');
+        }
+
+        const actor = await this.prisma.user.findFirst({
+            where: {
+                uuid: actorUserUuid.trim(),
+                schoolId,
+                isDeleted: false,
+            },
+            select: { id: true },
+        });
+        if (!actor) {
+            throw new ForbiddenException('ACTOR_NOT_FOUND');
+        }
+
+        return actor.id;
+    }
+
     // ═══════ حذف حصة ═══════
 
-    async deleteSlot(schoolId: number, slotUuid: string, sectionId?: number) {
+    async deleteSlot(
+        schoolId: number,
+        slotUuid: string,
+        sectionId?: number,
+        actorUserUuid?: string,
+    ) {
         const slot = await this.prisma.timetableSlot.findFirst({
             where: { uuid: slotUuid, isDeleted: false },
             include: {
@@ -238,6 +326,8 @@ export class TimetableService {
             throw new NotFoundException('SLOT_NOT_FOUND');
         }
 
+        const actorUserId = await this.resolveActorUserId(schoolId, actorUserUuid);
+
         await this.prisma.$transaction(async (tx) => {
             // 1. حذف الحصة (soft delete)
             await tx.timetableSlot.update({
@@ -246,149 +336,12 @@ export class TimetableService {
             });
 
             // ────────────────────────────────────────────────────────────────
-            // DEC-022 DR-022-05: إبطال جدولة الدروس المرتبطة بهذه الحصة
-            // "الجدول هو مصدر الحقيقة، وليس scheduled_at"
-            // TimetableService لا تُعدّل scheduled_at مباشرة — لكن تتحقق
-            // من وجود targets مُجدولة مرتبطة وتُبطل جدولتها.
+            // DEC-022 DR-022-05: مواءمة جدولة الدروس المرتبطة بهذه الحصة
             // ────────────────────────────────────────────────────────────────
-
-            // 2. إيجاد LessonTimetableSlots المرتبطة بهذه الحصة
-            const linkedLessonSlots = await tx.lessonTimetableSlot.findMany({
-                where: { timetableSlotId: slot.id },
-                include: {
-                    target: {
-                        select: {
-                            id: true,
-                            lessonId: true,
-                            sectionId: true,
-                            publishedAt: true,
-                            scheduledAt: true,
-                        },
-                    },
-                },
+            await reconcileScheduledTargetsForChangedSlots(tx, {
+                changedSlots: [{ slotId: slot.id, slotUuid, reason: 'SLOT_DELETED' }],
+                actorUserId,
             });
-
-            // 3. لكل target مُجدول (غير منشور) — فحص هل بقيت حصص أخرى
-            const affectedTargetIds = new Set<number>();
-            for (const lts of linkedLessonSlots) {
-                const target = lts.target;
-                // لا نتدخل إذا target منشور أو غير مُجدول
-                if (!target || target.publishedAt || !target.scheduledAt) continue;
-                affectedTargetIds.add(target.id);
-            }
-
-            for (const targetId of affectedTargetIds) {
-                // كم حصة متبقية لهذا الـ target (غير الحصة المحذوفة)؟
-                const remainingSlots = await tx.lessonTimetableSlot.findMany({
-                    where: {
-                        targetId,
-                        timetableSlot: { isDeleted: false },
-                    },
-                    include: {
-                        timetableSlot: {
-                            include: {
-                                timetable: {
-                                    include: { term: { select: { startDate: true } } },
-                                },
-                            },
-                        },
-                    },
-                });
-
-                const target = await tx.lessonTarget.findUnique({
-                    where: { id: targetId },
-                    select: { lessonId: true, sectionId: true },
-                });
-                if (!target) continue;
-
-                if (remainingSlots.length === 0) {
-                    // DR-022-05: Invalidated Scheduling — لم تبقَ أي حصة
-                    await tx.lessonTarget.update({
-                        where: { id: targetId },
-                        data: { scheduledAt: null },
-                    });
-
-                    await tx.lessonDeliveryLog.create({
-                        data: {
-                            lessonId: target.lessonId,
-                            targetId,
-                            actorUserId: 0, // System action
-                            action: 'INVALIDATE_SCHEDULE',
-                            details: JSON.stringify({
-                                reason: 'SLOT_DELETED',
-                                deletedSlotUuid: slotUuid,
-                                sectionId: target.sectionId,
-                            }),
-                        },
-                    });
-                } else {
-                    // بقيت حصص — إعادة حساب scheduled_at
-                    // أقرب تاريخ حصة مستقبلي
-                    const now = new Date();
-                    let earliest: Date | null = null;
-
-                    for (const rs of remainingSlots) {
-                        const tSlot = rs.timetableSlot;
-                        const term = tSlot.timetable?.term;
-                        if (!term?.startDate || !rs.weekDate) continue;
-
-                        const weekDate = new Date(rs.weekDate);
-                        // حساب التاريخ الفعلي: weekDate + weekday
-                        const targetDate = new Date(weekDate);
-                        targetDate.setDate(targetDate.getDate() + ((tSlot.weekday - targetDate.getDay() + 7) % 7));
-
-                        if (targetDate > now) {
-                            if (!earliest || targetDate < earliest) {
-                                earliest = targetDate;
-                            }
-                        }
-                    }
-
-                    await tx.lessonTarget.update({
-                        where: { id: targetId },
-                        data: { scheduledAt: earliest },
-                    });
-
-                    if (!earliest) {
-                        // كل الحصص المتبقية ماضية — Invalidated
-                        await tx.lessonDeliveryLog.create({
-                            data: {
-                                lessonId: target.lessonId,
-                                targetId,
-                                actorUserId: 0,
-                                action: 'INVALIDATE_SCHEDULE',
-                                details: JSON.stringify({
-                                    reason: 'ALL_REMAINING_SLOTS_PAST',
-                                    deletedSlotUuid: slotUuid,
-                                }),
-                            },
-                        });
-                    }
-                }
-
-                // إعادة حساب حالة الدرس (DEC-020 §10, DEC-022 §10)
-                const lesson = await tx.lesson.findUnique({
-                    where: { id: target.lessonId },
-                    select: { status: true },
-                });
-                if (lesson && lesson.status !== 'ARCHIVED') {
-                    const allTargets = await tx.lessonTarget.findMany({
-                        where: { lessonId: target.lessonId },
-                        select: { publishedAt: true, scheduledAt: true },
-                    });
-                    const allPublished = allTargets.every((t: any) => t.publishedAt !== null);
-                    const anyScheduled = allTargets.some((t: any) => t.scheduledAt !== null && t.publishedAt === null);
-                    let newStatus: string;
-                    if (allPublished) newStatus = 'PUBLISHED';
-                    else if (anyScheduled) newStatus = 'SCHEDULED';
-                    else newStatus = 'READY';
-
-                    await tx.lesson.update({
-                        where: { id: target.lessonId },
-                        data: { status: newStatus },
-                    });
-                }
-            }
         });
 
         return { success: true };

@@ -38,7 +38,14 @@ export class TimetableController {
         @Query('termId', ParseIntPipe) termId: number,
         @Body() dto: SaveTimetableDto,
     ) {
-        return this.service.saveTimetable(req.schoolContext.id, sectionId, yearId, termId, dto);
+        return this.service.saveTimetable(
+            req.schoolContext.id,
+            sectionId,
+            yearId,
+            termId,
+            dto,
+            req.user?.sub ?? '',
+        );
     }
 
     /**
@@ -63,7 +70,12 @@ export class TimetableController {
         @Param('sectionId', ParseIntPipe) sectionId: number,
         @Param('slotUuid') slotUuid: string,
     ) {
-        return this.service.deleteSlot(req.schoolContext.id, slotUuid, sectionId);
+        return this.service.deleteSlot(
+            req.schoolContext.id,
+            slotUuid,
+            sectionId,
+            req.user?.sub,
+        );
     }
 
     /**

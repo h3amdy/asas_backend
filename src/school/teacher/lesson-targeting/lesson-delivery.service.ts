@@ -12,6 +12,7 @@
 import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { DeliveryPolicy } from '@prisma/client';
+import { computeEarliestSlotScheduledAtUtc } from '../../common/helpers/lesson-schedule-time.helper';
 
 @Injectable()
 export class LessonDeliveryService {
@@ -625,7 +626,7 @@ export class LessonDeliveryService {
 
     /**
      * حساب أقرب تاريخ حصة من بيانات LessonTimetableSlot
-     * يعتمد على weekDate + weekday لحساب التاريخ الفعلي
+     * يعتمد على weekDate + weekday لحساب التاريخ الفعلي بتوقيت المدرسة (Asia/Aden)
      */
     private computeEarliestSlotDate(
         timetableSlots: Array<{
@@ -638,25 +639,13 @@ export class LessonDeliveryService {
             };
         }>,
     ): Date | null {
-        let earliest: Date | null = null;
-
-        for (const lts of timetableSlots) {
-            const weekStart = lts.weekDate
-                ?? lts.timetableSlot.timetable.term.startDate;
-
-            if (!weekStart) continue;
-
-            // weekday: 0=سبت, 1=أحد, 2=اثنين...
-            // حساب التاريخ الفعلي = بداية الأسبوع + weekday
-            const slotDate = new Date(weekStart);
-            slotDate.setDate(slotDate.getDate() + lts.timetableSlot.weekday);
-
-            if (earliest === null || slotDate < earliest) {
-                earliest = slotDate;
-            }
-        }
-
-        return earliest;
+        return computeEarliestSlotScheduledAtUtc(
+            timetableSlots.map((lts) => ({
+                weekDate: lts.weekDate,
+                weekday: lts.timetableSlot.weekday,
+                termStartDate: lts.timetableSlot.timetable.term.startDate,
+            })),
+        );
     }
 
     // ═══════════════════════════════════════════════════════════════════
