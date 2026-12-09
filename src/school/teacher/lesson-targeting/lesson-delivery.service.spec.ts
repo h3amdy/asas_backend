@@ -68,7 +68,19 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
                 create: logCreate,
             },
             lesson: {
-                findUnique: jest.fn().mockResolvedValue({ status: 'READY' }),
+                findUnique: jest.fn().mockResolvedValue({
+                    id: 10,
+                    uuid: 'lesson-uuid-10',
+                    schoolId: 1,
+                    subjectId: 30,
+                    templateId: 50,
+                    teacherId: 99,
+                    status: 'READY',
+                    linkType: 'SLOT_COVERAGE',
+                    deliveryMethod: null,
+                    template: { contentRevision: 1, questionsRevision: 1 },
+                    targets: [],
+                }),
                 update: lessonUpdate,
             },
         };
@@ -429,20 +441,94 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
         expect(targetUpdate).not.toHaveBeenCalled();
     });
 
-    it('rejects PUBLISHED, SCHEDULED, and ARCHIVED lessons directly inside deliverScheduled without touching targets', async () => {
-        for (const [status, expectedMsg] of [
-            ['PUBLISHED', 'الدرس منشور مسبقاً'],
-            ['SCHEDULED', 'الدرس مجدول مسبقاً'],
-            ['ARCHIVED', 'الدرس مؤرشف — لا يمكن نشره'],
+    it('returns alreadyDelivered: true idempotently for PUBLISHED and SCHEDULED lessons with real targets under lock', async () => {
+        const publishedAt = new Date('2026-12-08T10:00:00.000Z');
+        const scheduledAt = new Date('2026-12-10T21:00:00.000Z');
+
+        for (const [status, deliveryMethod, target] of [
+            [
+                'PUBLISHED',
+                'OPEN',
+                {
+                    id: 201,
+                    sectionId: 5,
+                    publishedAt,
+                    scheduledAt: null,
+                    section: { uuid: 'sec-5', name: 'أ' },
+                },
+            ],
+            [
+                'SCHEDULED',
+                'SCHEDULED',
+                {
+                    id: 202,
+                    sectionId: 5,
+                    publishedAt: null,
+                    scheduledAt,
+                    section: { uuid: 'sec-5', name: 'أ' },
+                },
+            ],
         ] as const) {
-            const { service, prisma, targetUpdate } = buildDeliveryMocks();
-            prisma.lesson.findUnique.mockResolvedValueOnce({
+            const { service, prisma, tx, targetUpdate, logCreate, lessonUpdate } =
+                buildDeliveryMocks();
+            tx.lesson.findUnique.mockResolvedValue({
                 id: 10,
                 uuid: 'lesson-uuid-10',
-                status,
-                linkType: 'SLOT_COVERAGE',
                 schoolId: 1,
                 subjectId: 30,
+                templateId: 50,
+                teacherId: 99,
+                status,
+                deliveryMethod,
+                linkType: 'SLOT_COVERAGE',
+                template: { contentRevision: 1, questionsRevision: 1 },
+                targets: [target],
+            });
+
+            const res = await service.deliverLesson({
+                lessonId: 10,
+                schoolId: 1,
+                actorUserId: 99,
+                policy: 'SCHEDULED',
+            });
+
+            expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+            expect(res).toMatchObject({
+                uuid: 'lesson-uuid-10',
+                status,
+                deliveryMethod,
+                alreadyDelivered: true,
+            });
+            expect(targetUpdate).not.toHaveBeenCalled();
+            expect(logCreate).not.toHaveBeenCalled();
+            expect(lessonUpdate).not.toHaveBeenCalled();
+        }
+    });
+
+    it('throws BadRequestException instead of returning alreadyDelivered: true if PUBLISHED/SCHEDULED has zero delivered/scheduled targets', async () => {
+        for (const status of ['PUBLISHED', 'SCHEDULED'] as const) {
+            const { service, tx, targetUpdate, logCreate, lessonUpdate } =
+                buildDeliveryMocks();
+            tx.lesson.findUnique.mockResolvedValue({
+                id: 10,
+                uuid: 'lesson-uuid-10',
+                schoolId: 1,
+                subjectId: 30,
+                templateId: 50,
+                teacherId: 99,
+                status,
+                deliveryMethod: 'SCHEDULED',
+                linkType: 'SLOT_COVERAGE',
+                template: { contentRevision: 1, questionsRevision: 1 },
+                targets: [
+                    {
+                        id: 203,
+                        sectionId: 5,
+                        publishedAt: null,
+                        scheduledAt: null,
+                        section: { uuid: 'sec-5', name: 'أ' },
+                    },
+                ],
             });
 
             await expect(
@@ -452,10 +538,102 @@ describe('LessonDeliveryService (timezone scheduling)', () => {
                     actorUserId: 99,
                     policy: 'SCHEDULED',
                 }),
-            ).rejects.toThrow(new BadRequestException(expectedMsg));
-
-            expect(prisma.$transaction).not.toHaveBeenCalled();
+            ).rejects.toThrow(
+                new BadRequestException(
+                    'حالة الدرس غير متسقة — لا توجد شُعب منشورة أو مجدولة فعلياً',
+                ),
+            );
             expect(targetUpdate).not.toHaveBeenCalled();
+            expect(logCreate).not.toHaveBeenCalled();
+            expect(lessonUpdate).not.toHaveBeenCalled();
         }
+    });
+
+    it('rejects ARCHIVED lessons under lock for both SCHEDULED and OPEN policies without touching targets', async () => {
+        for (const policy of ['SCHEDULED', 'OPEN'] as const) {
+            const { service, prisma, tx, targetUpdate, logCreate, lessonUpdate } =
+                buildDeliveryMocks();
+            tx.lesson.findUnique.mockResolvedValue({
+                id: 10,
+                uuid: 'lesson-uuid-10',
+                schoolId: 1,
+                subjectId: 30,
+                templateId: 50,
+                teacherId: 99,
+                status: 'ARCHIVED',
+                deliveryMethod: 'SCHEDULED',
+                linkType: 'SLOT_COVERAGE',
+                template: { contentRevision: 1, questionsRevision: 1 },
+                targets: [],
+            });
+
+            await expect(
+                service.deliverLesson({
+                    lessonId: 10,
+                    schoolId: 1,
+                    actorUserId: 99,
+                    policy,
+                }),
+            ).rejects.toThrow(
+                new BadRequestException('الدرس مؤرشف — لا يمكن نشره'),
+            );
+
+            expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+            expect(targetUpdate).not.toHaveBeenCalled();
+            expect(logCreate).not.toHaveBeenCalled();
+            expect(lessonUpdate).not.toHaveBeenCalled();
+        }
+    });
+
+    it('reads ADDITIONAL linkType after lock inside a single transaction under SCHEDULED policy', async () => {
+        const { service, prisma, tx, targetUpdate, logCreate, lessonUpdate } =
+            buildDeliveryMocks();
+        tx.lesson.findUnique
+            .mockResolvedValueOnce({
+                id: 10,
+                templateId: 50,
+                teacherId: 99,
+            })
+            .mockResolvedValueOnce({
+                id: 10,
+                uuid: 'lesson-uuid-10',
+                schoolId: 1,
+                subjectId: 30,
+                templateId: 50,
+                teacherId: 99,
+                status: 'READY',
+                linkType: 'ADDITIONAL',
+                deliveryMethod: null,
+                template: { contentRevision: 1, questionsRevision: 1 },
+                targets: [],
+            })
+            .mockResolvedValueOnce({ status: 'READY' });
+
+        tx.lessonTarget.findMany
+            .mockResolvedValueOnce([
+                {
+                    id: 301,
+                    sectionId: 5,
+                    section: { uuid: 'sec-5', name: 'أ' },
+                },
+            ])
+            .mockResolvedValueOnce([
+                { publishedAt: new Date(), scheduledAt: null },
+            ]);
+
+        const res = await service.deliverLesson({
+            lessonId: 10,
+            schoolId: 1,
+            actorUserId: 99,
+            policy: 'SCHEDULED',
+        });
+
+        expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+        expect(prisma.lesson.findUnique).not.toHaveBeenCalled();
+        expect(res.deliveryMethod).toBe('OPEN');
+        expect(res.status).toBe('PUBLISHED');
+        expect(targetUpdate).toHaveBeenCalledTimes(1);
+        expect(logCreate).toHaveBeenCalled();
+        expect(lessonUpdate).toHaveBeenCalled();
     });
 });

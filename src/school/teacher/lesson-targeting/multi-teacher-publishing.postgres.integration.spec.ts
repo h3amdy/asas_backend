@@ -13,6 +13,7 @@
 // ═══════════════════════════════════════════════════════════════════════════════
 
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   NotFoundException,
@@ -62,6 +63,7 @@ describe('DEC-027 — Real PostgreSQL Multi-Teacher Publishing Integration', () 
   let targetingA: TeacherLessonTargetingService;
   let targetingB: TeacherLessonTargetingService;
   let deliveryA: LessonDeliveryService;
+  let deliveryB: LessonDeliveryService;
   let lessonsA: TeacherLessonsService;
   let lessonsB: TeacherLessonsService;
 
@@ -173,7 +175,7 @@ describe('DEC-027 — Real PostgreSQL Multi-Teacher Publishing Integration', () 
     }
 
     deliveryA = new LessonDeliveryService(prismaA);
-    const deliveryB = new LessonDeliveryService(prismaB);
+    deliveryB = new LessonDeliveryService(prismaB);
     targetingA = new TeacherLessonTargetingService(prismaA, deliveryA);
     targetingB = new TeacherLessonTargetingService(prismaB, deliveryB);
     lessonsA = new TeacherLessonsService(prismaA);
@@ -907,5 +909,386 @@ describe('DEC-027 — Real PostgreSQL Multi-Teacher Publishing Integration', () 
         finalLesson!.deliveryLogs.filter((dl) => dl.action === 'PUBLISH_ALL'),
       ).toHaveLength(1);
     }
+  });
+
+  async function withScheduledSchoolPolicy<T>(fn: () => Promise<T>): Promise<T> {
+    await prismaA.school.update({
+      where: { id: school1Id },
+      data: { deliveryPolicy: DeliveryPolicy.SCHEDULED },
+    });
+    try {
+      return await fn();
+    } finally {
+      await prismaA.school.update({
+        where: { id: school1Id },
+        data: { deliveryPolicy: DeliveryPolicy.OPEN },
+      });
+    }
+  }
+
+  async function ensurePublishedSectionSlot(
+    sectionId: number,
+    weekday = 0,
+    lessonNumber = 1,
+  ) {
+    const ss = await prismaA.subjectSection.findFirstOrThrow({
+      where: { subjectId: subject1Id, sectionId, isDeleted: false },
+    });
+    const timetable = await prismaA.timetable.upsert({
+      where: {
+        sectionId_yearId_termId: { sectionId, yearId, termId },
+      },
+      update: { status: 'PUBLISHED', isDeleted: false },
+      create: {
+        sectionId,
+        yearId,
+        termId,
+        status: 'PUBLISHED',
+      },
+    });
+    const slot = await prismaA.timetableSlot.upsert({
+      where: {
+        timetableId_weekday_lessonNumber: {
+          timetableId: timetable.id,
+          weekday,
+          lessonNumber,
+        },
+      },
+      update: {
+        subjectSectionId: ss.id,
+        isDeleted: false,
+        deletedAt: null,
+      },
+      create: {
+        timetableId: timetable.id,
+        weekday,
+        lessonNumber,
+        subjectSectionId: ss.id,
+      },
+    });
+    return { ss, timetable, slot };
+  }
+
+  it('PG-MT-10: concurrent SCHEDULED publish calls and network retries are idempotent without duplicate delivery logs', async () => {
+    await withScheduledSchoolPolicy(async () => {
+      const { slot } = await ensurePublishedSectionSlot(sectionAId, 0, 1);
+      const tpl = await createReadyTemplate('درس جدولة متزامن');
+
+      await targetingA.saveTargeting(school1Id, teacherAUuid, tpl.uuid, {
+        linkType: 'SLOT_COVERAGE',
+        sectionUuids: [sectionAUuid],
+        slotAssignments: [
+          {
+            sectionUuid: sectionAUuid,
+            slotUuid: slot.uuid,
+            weekDate: '2026-12-19', // سبت قادم: 2026-12-18T21:00:00.000Z
+          },
+        ],
+      } as any);
+
+      // طلبان متزامنان عبر اتصالَي Prisma منفصلين لسياسة SCHEDULED
+      const [r1, r2] = await Promise.all([
+        targetingA.publishLesson(school1Id, teacherAUuid, tpl.uuid),
+        targetingB.publishLesson(school1Id, teacherAUuid, tpl.uuid),
+      ]);
+
+      // إعادة محاولة متسلسلة بعد انقطاع الشبكة + استدعاء مباشر لـ deliverLesson تحت القفل
+      const r3 = await targetingA.publishLesson(school1Id, teacherAUuid, tpl.uuid);
+      const lesson = await prismaA.lesson.findFirstOrThrow({
+        where: {
+          templateId: tpl.id,
+          teacherId: teacherAUserId,
+          isDeleted: false,
+          status: { not: 'ARCHIVED' },
+        },
+        include: { targets: true, deliveryLogs: true },
+      });
+      const r4 = await deliveryA.deliverLesson({
+        lessonId: lesson.id,
+        schoolId: school1Id,
+        actorUserId: teacherAUserId,
+        policy: DeliveryPolicy.SCHEDULED,
+      });
+
+      expect(r1.status).toBe('SCHEDULED');
+      expect(r2.status).toBe('SCHEDULED');
+      expect(r3.status).toBe('SCHEDULED');
+      expect(r4.status).toBe('SCHEDULED');
+      expect(
+        [Boolean((r1 as any).alreadyDelivered), Boolean((r2 as any).alreadyDelivered)].sort(),
+      ).toEqual([false, true]);
+      expect((r3 as any).alreadyDelivered).toBe(true);
+      expect((r4 as any).alreadyDelivered).toBe(true);
+
+      expect(lesson.status).toBe('SCHEDULED');
+      expect(lesson.deliveryMethod).toBe('SCHEDULED');
+      expect(lesson.targets).toHaveLength(1);
+      expect(lesson.targets[0].scheduledAt?.toISOString()).toBe(
+        '2026-12-18T21:00:00.000Z',
+      );
+      expect(lesson.deliveryLogs.filter((l) => l.action === 'SCHEDULE_TARGETS')).toHaveLength(1);
+      expect(lesson.deliveryLogs.filter((l) => l.action === 'PUBLISH_TARGET')).toHaveLength(0);
+    });
+  });
+
+  it('PG-MT-11: concurrent archive vs SCHEDULED publish is deadlock-free, ARCHIVED rejects delivery, and published historical coverage is preserved', async () => {
+    await withScheduledSchoolPolicy(async () => {
+      const { ss, slot } = await ensurePublishedSectionSlot(sectionAId, 0, 2);
+
+      // أ) تزامن الأرشفة مع محاولة النشر المجدول تحت أقفال PostgreSQL الحقيقية
+      for (let round = 0; round < 4; round++) {
+        const tplRace = await createReadyTemplate(`درس سباق الأرشفة ${round}`);
+        await targetingA.saveTargeting(school1Id, teacherAUuid, tplRace.uuid, {
+          linkType: 'SLOT_COVERAGE',
+          sectionUuids: [sectionAUuid],
+          slotAssignments: [
+            {
+              sectionUuid: sectionAUuid,
+              slotUuid: slot.uuid,
+              weekDate: '2026-12-19',
+            },
+          ],
+        } as any);
+
+        const lessonRow = await prismaA.lesson.findFirstOrThrow({
+          where: {
+            templateId: tplRace.id,
+            teacherId: teacherAUserId,
+            isDeleted: false,
+            status: { not: 'ARCHIVED' },
+          },
+        });
+
+        const [archiveRes, publishRes] = await Promise.allSettled([
+          prismaB.$transaction(async (tx) => {
+            await tx.$queryRaw`SELECT "id" FROM "lessons" WHERE "id" = ${lessonRow.id} FOR UPDATE`;
+            await tx.lessonTarget.updateMany({
+              where: { lessonId: lessonRow.id, scheduledAt: { not: null }, publishedAt: null },
+              data: { scheduledAt: null },
+            });
+            await tx.lesson.update({
+              where: { id: lessonRow.id },
+              data: { status: 'ARCHIVED' },
+            });
+          }),
+          deliveryA.deliverLesson({
+            lessonId: lessonRow.id,
+            schoolId: school1Id,
+            actorUserId: teacherAUserId,
+            policy: DeliveryPolicy.SCHEDULED,
+          }),
+        ]);
+
+        for (const outcome of [archiveRes, publishRes]) {
+          if (outcome.status === 'rejected') {
+            expect(String(outcome.reason?.code ?? '')).not.toBe('40P01');
+          }
+        }
+        expect(archiveRes.status).toBe('fulfilled');
+
+        const afterRace = await prismaA.lesson.findUniqueOrThrow({
+          where: { id: lessonRow.id },
+          include: { targets: true, deliveryLogs: true },
+        });
+        expect(afterRace.status).toBe('ARCHIVED');
+        expect(afterRace.targets.every((t) => t.scheduledAt === null)).toBe(true);
+        expect(afterRace.targets.every((t) => t.activeTemplateId === null)).toBe(true);
+
+        if (publishRes.status === 'rejected') {
+          expect(publishRes.reason).toBeInstanceOf(BadRequestException);
+          expect(afterRace.deliveryLogs.filter((l) => l.action !== 'SAVE_TARGETING')).toHaveLength(0);
+        } else {
+          // لو سبق النشر الأرشفةَ، تبقى الحالة النهائية متسقة: archived بلا scheduledAt
+          expect(afterRace.deliveryLogs.filter((l) => l.action === 'SCHEDULE_TARGETS')).toHaveLength(1);
+        }
+
+        // التأكد أن استدعاء deliverLesson مباشرة على الدرس المؤرشف يُرفض في كلا السياستين
+        await expect(
+          deliveryA.deliverLesson({
+            lessonId: lessonRow.id,
+            schoolId: school1Id,
+            actorUserId: teacherAUserId,
+            policy: DeliveryPolicy.SCHEDULED,
+          }),
+        ).rejects.toThrow(new BadRequestException('الدرس مؤرشف — لا يمكن نشره'));
+
+        await expect(
+          deliveryA.deliverLesson({
+            lessonId: lessonRow.id,
+            schoolId: school1Id,
+            actorUserId: teacherAUserId,
+            policy: DeliveryPolicy.OPEN,
+          }),
+        ).rejects.toThrow(new BadRequestException('الدرس مؤرشف — لا يمكن نشره'));
+      }
+
+      // ب) أرشفة عبر archiveLessons بالتزامن مع إعادة محاولة deliverLesson على درس مجدول
+      const tplArch = await createReadyTemplate('درس أرشفة دورية متزامنة');
+      await targetingA.saveTargeting(school1Id, teacherAUuid, tplArch.uuid, {
+        linkType: 'SLOT_COVERAGE',
+        sectionUuids: [sectionAUuid],
+        slotAssignments: [
+          {
+            sectionUuid: sectionAUuid,
+            slotUuid: slot.uuid,
+            weekDate: '2026-12-19',
+          },
+        ],
+      } as any);
+      const schedRes = await targetingA.publishLesson(school1Id, teacherAUuid, tplArch.uuid);
+      expect(schedRes.status).toBe('SCHEDULED');
+      const schedLesson = await prismaA.lesson.findFirstOrThrow({
+        where: { templateId: tplArch.id, teacherId: teacherAUserId, isDeleted: false },
+      });
+
+      const [archiveCountOutcome, retryOutcome] = await Promise.allSettled([
+        deliveryB.archiveLessons({ yearId, termId, actorUserId: teacherAUserId }),
+        deliveryA.deliverLesson({
+          lessonId: schedLesson.id,
+          schoolId: school1Id,
+          actorUserId: teacherAUserId,
+          policy: DeliveryPolicy.SCHEDULED,
+        }),
+      ]);
+      expect(archiveCountOutcome.status).toBe('fulfilled');
+      if (retryOutcome.status === 'rejected') {
+        expect(retryOutcome.reason).toBeInstanceOf(BadRequestException);
+      }
+
+      // ج) الحفاظ على التغطية التاريخية للدرس المنشور عند تفريغ الحصة لاحقاً
+      const tplHist = await createReadyTemplate('درس التغطية التاريخية');
+      await targetingA.saveTargeting(school1Id, teacherAUuid, tplHist.uuid, {
+        linkType: 'SLOT_COVERAGE',
+        sectionUuids: [sectionAUuid],
+        slotAssignments: [
+          {
+            sectionUuid: sectionAUuid,
+            slotUuid: slot.uuid,
+            weekDate: '2026-12-05', // تاريخ ماضٍ → نشر فوري (PUBLISHED) ضمن سياسة SCHEDULED
+          },
+        ],
+      } as any);
+      const pubHist = await targetingA.publishLesson(school1Id, teacherAUuid, tplHist.uuid);
+      expect(pubHist.status).toBe('PUBLISHED');
+
+      try {
+        // تفريغ الحصة من الجدول بعد النشر
+        await prismaA.timetableSlot.update({
+          where: { id: slot.id },
+          data: { subjectSectionId: null },
+        });
+
+        const loadedHist = await targetingA.getTargeting(
+          school1Id,
+          teacherAUuid,
+          tplHist.uuid,
+        );
+        expect(loadedHist.status).toBe('PUBLISHED');
+        expect(loadedHist.excludedInvalidSlotsCount).toBe(0);
+        expect(loadedHist.assignedSlots).toHaveLength(1);
+        expect(loadedHist.assignedSlots[0].slotUuid).toBe(slot.uuid);
+      } finally {
+        await prismaA.timetableSlot.update({
+          where: { id: slot.id },
+          data: { subjectSectionId: ss.id },
+        });
+      }
+    });
+  });
+
+  it('PG-MT-12: multi-teacher SCHEDULED publishing isolates teachers and rejects cleared ghost slots cleanly', async () => {
+    await withScheduledSchoolPolicy(async () => {
+      const slotInfoA = await ensurePublishedSectionSlot(sectionAId, 0, 3);
+      const slotInfoB = await ensurePublishedSectionSlot(sectionBId, 1, 1);
+
+      const tplMulti = await createReadyTemplate('درس جدولة متعدد المعلمين');
+
+      await targetingA.saveTargeting(school1Id, teacherAUuid, tplMulti.uuid, {
+        linkType: 'SLOT_COVERAGE',
+        sectionUuids: [sectionAUuid],
+        slotAssignments: [
+          {
+            sectionUuid: sectionAUuid,
+            slotUuid: slotInfoA.slot.uuid,
+            weekDate: '2026-12-19',
+          },
+        ],
+      } as any);
+      const pubA = await targetingA.publishLesson(school1Id, teacherAUuid, tplMulti.uuid);
+      expect(pubA.status).toBe('SCHEDULED');
+
+      await targetingB.saveTargeting(school1Id, teacherBUuid, tplMulti.uuid, {
+        linkType: 'SLOT_COVERAGE',
+        sectionUuids: [sectionBUuid],
+        slotAssignments: [
+          {
+            sectionUuid: sectionBUuid,
+            slotUuid: slotInfoB.slot.uuid,
+            weekDate: '2026-12-19',
+          },
+        ],
+      } as any);
+      const pubB = await targetingB.publishLesson(school1Id, teacherBUuid, tplMulti.uuid);
+      expect(pubB.status).toBe('SCHEDULED');
+
+      const bothScheduled = await prismaA.lesson.findMany({
+        where: { templateId: tplMulti.id, isDeleted: false, status: 'SCHEDULED' },
+        include: { targets: true },
+      });
+      expect(bothScheduled).toHaveLength(2);
+      expect(bothScheduled.every((l) => l.targets[0]?.scheduledAt != null)).toBe(true);
+
+      // أ. سارة تنشئ استهدافاً مجدولاً لشعبتها على نفس القالب، لكن نفرّغ حصتها قبل النشر (Ghost Slot)
+      const tplGhost = await createReadyTemplate('درس حصة مفرغة متعدد المعلمين');
+      await targetingA.saveTargeting(school1Id, teacherAUuid, tplGhost.uuid, {
+        linkType: 'SLOT_COVERAGE',
+        sectionUuids: [sectionAUuid],
+        slotAssignments: [
+          {
+            sectionUuid: sectionAUuid,
+            slotUuid: slotInfoA.slot.uuid,
+            weekDate: '2026-12-19',
+          },
+        ],
+      } as any);
+      const pubA2 = await targetingA.publishLesson(school1Id, teacherAUuid, tplGhost.uuid);
+      expect(pubA2.status).toBe('SCHEDULED');
+
+      await targetingB.saveTargeting(school1Id, teacherBUuid, tplGhost.uuid, {
+        linkType: 'SLOT_COVERAGE',
+        sectionUuids: [sectionBUuid],
+        slotAssignments: [
+          {
+            sectionUuid: sectionBUuid,
+            slotUuid: slotInfoB.slot.uuid,
+            weekDate: '2026-12-19',
+          },
+        ],
+      } as any);
+
+      try {
+        await prismaA.timetableSlot.update({
+          where: { id: slotInfoB.slot.id },
+          data: { subjectSectionId: null },
+        });
+
+        await expect(
+          targetingB.publishLesson(school1Id, teacherBUuid, tplGhost.uuid),
+        ).rejects.toThrow(BadRequestException);
+
+        // استهداف أ. أحمد المجدول على نفس القالب لا يتأثر أبداً
+        const lessonA = await prismaA.lesson.findFirstOrThrow({
+          where: { templateId: tplGhost.id, teacherId: teacherAUserId, isDeleted: false },
+          include: { targets: true },
+        });
+        expect(lessonA.status).toBe('SCHEDULED');
+        expect(lessonA.targets[0].scheduledAt).not.toBeNull();
+      } finally {
+        await prismaA.timetableSlot.update({
+          where: { id: slotInfoB.slot.id },
+          data: { subjectSectionId: slotInfoB.ss.id },
+        });
+      }
+    });
   });
 });

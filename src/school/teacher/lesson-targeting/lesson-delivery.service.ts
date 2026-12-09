@@ -111,6 +111,7 @@ export class LessonDeliveryService {
                 id: true,
                 uuid: true,
                 schoolId: true,
+                subjectId: true,
                 templateId: true,
                 teacherId: true,
                 status: true,
@@ -131,11 +132,27 @@ export class LessonDeliveryService {
             throw new BadRequestException('الدرس غير موجود');
         }
 
+        if (lockedLesson.status === 'ARCHIVED') {
+            throw new BadRequestException('الدرس مؤرشف — لا يمكن نشره');
+        }
+
+        if (lockedLesson.status === 'DRAFT') {
+            throw new BadRequestException('الدرس مسودة — يجب تجهيزه واستهدافه أولاً');
+        }
+
         if (
             lockedLesson.status === 'PUBLISHED' ||
             lockedLesson.status === 'SCHEDULED'
         ) {
             const targets = lockedLesson.targets ?? [];
+            const hasDeliveredOrScheduledTarget = targets.some(
+                (t: any) => t.publishedAt !== null || t.scheduledAt !== null,
+            );
+            if (!hasDeliveredOrScheduledTarget) {
+                throw new BadRequestException(
+                    'حالة الدرس غير متسقة — لا توجد شُعب منشورة أو مجدولة فعلياً',
+                );
+            }
             return {
                 lockedLesson,
                 alreadyDeliveredResponse: {
@@ -233,101 +250,110 @@ export class LessonDeliveryService {
                 return alreadyDeliveredResponse;
             }
 
-            const now = new Date();
+            return this.executeOpenDeliveryTx(tx, lockedLesson, actorUserId);
+        });
+    }
 
-            // 1. نشر كل targets
-            const targets = await tx.lessonTarget.findMany({
-                where: { lessonId },
-                include: { section: { select: { uuid: true, name: true } } },
+    private async executeOpenDeliveryTx(
+        tx: any,
+        lockedLesson: any,
+        actorUserId: number,
+    ) {
+        const lessonId = lockedLesson.id;
+        const now = new Date();
+
+        // 1. نشر كل targets
+        const targets = await tx.lessonTarget.findMany({
+            where: { lessonId },
+            include: { section: { select: { uuid: true, name: true } } },
+        });
+
+        if (targets.length === 0) {
+            throw new BadRequestException('يجب استهداف شعبة واحدة على الأقل');
+        }
+
+        const publishedTargets: Array<{
+            targetId: number;
+            sectionUuid: string;
+            sectionName: string;
+        }> = [];
+
+        for (const target of targets) {
+            await tx.lessonTarget.update({
+                where: { id: target.id },
+                data: { publishedAt: now },
             });
 
-            if (targets.length === 0) {
-                throw new BadRequestException('يجب استهداف شعبة واحدة على الأقل');
-            }
-
-            const publishedTargets: Array<{
-                targetId: number;
-                sectionUuid: string;
-                sectionName: string;
-            }> = [];
-
-            for (const target of targets) {
-                await tx.lessonTarget.update({
-                    where: { id: target.id },
-                    data: { publishedAt: now },
-                });
-
-                // سجل لكل target
-                await tx.lessonDeliveryLog.create({
-                    data: {
-                        lessonId,
-                        targetId: target.id,
-                        actorUserId,
-                        action: 'PUBLISH_TARGET',
-                        policyAtTime: 'OPEN',
-                        details: JSON.stringify({
-                            sectionId: target.sectionId,
-                            publishedAt: now.toISOString(),
-                        }),
-                    },
-                });
-
-                publishedTargets.push({
-                    targetId: target.id,
-                    sectionUuid: target.section.uuid,
-                    sectionName: target.section.name,
-                });
-            }
-
-            // 2. سجل إجمالي — DEC-021 §6: OPEN → PUBLISH_ALL
+            // سجل لكل target
             await tx.lessonDeliveryLog.create({
                 data: {
                     lessonId,
+                    targetId: target.id,
                     actorUserId,
-                    action: 'PUBLISH_ALL',
+                    action: 'PUBLISH_TARGET',
                     policyAtTime: 'OPEN',
                     details: JSON.stringify({
-                        targetCount: publishedTargets.length,
+                        sectionId: target.sectionId,
                         publishedAt: now.toISOString(),
-                        targetIds: publishedTargets.map(t => t.targetId),
                     }),
                 },
             });
 
-            // 3. إعادة حساب حالة الدرس + تعيين deliveryMethod + مزامنة المراجعة المعتمدة
-            const newStatus = await this.recalculateLessonStatus(tx, lessonId);
-
-            await tx.lesson.update({
-                where: { id: lessonId },
-                data: {
-                    deliveryMethod: 'OPEN',
-                    ...(lockedLesson.template
-                        ? {
-                              acknowledgedContentRevision:
-                                  lockedLesson.template.contentRevision,
-                              acknowledgedQuestionsRevision:
-                                  lockedLesson.template.questionsRevision,
-                          }
-                        : {}),
-                },
+            publishedTargets.push({
+                targetId: target.id,
+                sectionUuid: target.section.uuid,
+                sectionName: target.section.name,
             });
+        }
 
-            return {
-                uuid: lockedLesson.uuid,
-                status: newStatus,
-                deliveryMethod: 'OPEN',
-                summary: {
-                    publishedNow: publishedTargets.length,
-                    scheduledForLater: 0,
-                },
-                targets: publishedTargets.map((t) => ({
-                    sectionUuid: t.sectionUuid,
-                    sectionName: t.sectionName,
+        // 2. سجل إجمالي — DEC-021 §6: OPEN → PUBLISH_ALL
+        await tx.lessonDeliveryLog.create({
+            data: {
+                lessonId,
+                actorUserId,
+                action: 'PUBLISH_ALL',
+                policyAtTime: 'OPEN',
+                details: JSON.stringify({
+                    targetCount: publishedTargets.length,
                     publishedAt: now.toISOString(),
-                    scheduledAt: null,
-                })),
-            };
+                    targetIds: publishedTargets.map(t => t.targetId),
+                }),
+            },
         });
+
+        // 3. إعادة حساب حالة الدرس + تعيين deliveryMethod + مزامنة المراجعة المعتمدة
+        const newStatus = await this.recalculateLessonStatus(tx, lessonId);
+
+        await tx.lesson.update({
+            where: { id: lessonId },
+            data: {
+                deliveryMethod: 'OPEN',
+                ...(lockedLesson.template
+                    ? {
+                          acknowledgedContentRevision:
+                              lockedLesson.template.contentRevision,
+                          acknowledgedQuestionsRevision:
+                              lockedLesson.template.questionsRevision,
+                      }
+                    : {}),
+            },
+        });
+
+        return {
+            uuid: lockedLesson.uuid,
+            status: newStatus,
+            deliveryMethod: 'OPEN',
+            summary: {
+                publishedNow: publishedTargets.length,
+                scheduledForLater: 0,
+            },
+            targets: publishedTargets.map((t) => ({
+                sectionUuid: t.sectionUuid,
+                sectionName: t.sectionName,
+                publishedAt: now.toISOString(),
+                scheduledAt: null,
+            })),
+        };
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -342,42 +368,19 @@ export class LessonDeliveryService {
      *   → إذا التاريخ مستقبلي: scheduled_at = computed
      */
     private async deliverScheduled(lessonId: number, actorUserId: number) {
-        const lesson = await this.prisma.lesson.findUnique({
-            where: { id: lessonId },
-            select: {
-                id: true,
-                uuid: true,
-                status: true,
-                linkType: true,
-                schoolId: true,
-                subjectId: true,
-            },
-        });
-
-        if (!lesson) throw new BadRequestException('الدرس غير موجود');
-        if (lesson.status === 'PUBLISHED') {
-            throw new BadRequestException('الدرس منشور مسبقاً');
-        }
-        if (lesson.status === 'SCHEDULED') {
-            throw new BadRequestException('الدرس مجدول مسبقاً');
-        }
-        if (lesson.status === 'ARCHIVED') {
-            throw new BadRequestException('الدرس مؤرشف — لا يمكن نشره');
-        }
-
-        // BR-P4-09: دروس ADDITIONAL تُنشر فوراً مع SCHEDULED
-        if (lesson.linkType !== 'SLOT_COVERAGE') {
-            this.logger.log(
-                `Lesson ${lesson.uuid}: ADDITIONAL with SCHEDULED policy → publishing immediately`,
-            );
-            return this.deliverOpen(lessonId, actorUserId);
-        }
-
         return this.prisma.$transaction(async (tx) => {
             const { lockedLesson, alreadyDeliveredResponse } =
                 await this.lockLessonAndCheckCrossTeacher(tx, lessonId);
             if (alreadyDeliveredResponse) {
                 return alreadyDeliveredResponse;
+            }
+
+            // BR-P4-09: دروس ADDITIONAL تُنشر فوراً مع SCHEDULED (تحت نفس القفل والمعاملة)
+            if (lockedLesson.linkType !== 'SLOT_COVERAGE') {
+                this.logger.log(
+                    `Lesson ${lockedLesson.uuid}: ADDITIONAL with SCHEDULED policy → publishing immediately`,
+                );
+                return this.executeOpenDeliveryTx(tx, lockedLesson, actorUserId);
             }
 
             const now = new Date();
@@ -438,8 +441,8 @@ export class LessonDeliveryService {
                 target,
                 validSlots: target.timetableSlots.filter((lts) =>
                     isTimetableSlotValidForLesson(lts.timetableSlot, {
-                        schoolId: lesson.schoolId,
-                        subjectId: lesson.subjectId,
+                        schoolId: lockedLesson.schoolId,
+                        subjectId: lockedLesson.subjectId,
                         expectedSectionId: target.sectionId,
                         targetedSectionIds,
                     }),
