@@ -189,9 +189,11 @@ export class PlatformQuestionsService {
     // Helper: include للبيانات الفرعية
     // ─────────────────────────────────────────────────────────
     private readonly questionDetailInclude = {
-        // وسائط السؤال نفسه
+        // وسائط السؤال والشرح
         questionImageAsset: { select: { uuid: true } },
         questionAudioAsset: { select: { uuid: true } },
+        explanationImageAsset: { select: { uuid: true } },
+        explanationAudioAsset: { select: { uuid: true } },
         options: {
             where: { isDeleted: false },
             orderBy: { orderIndex: 'asc' as const },
@@ -245,7 +247,9 @@ export class PlatformQuestionsService {
             score: q.score,
             explanationText: q.explanationText,
             explanationImageAssetId: q.explanationImageAssetId,
+            explanationImageAssetUuid: q.explanationImageAsset?.uuid ?? null,
             explanationAudioAssetId: q.explanationAudioAssetId,
+            explanationAudioAssetUuid: q.explanationAudioAsset?.uuid ?? null,
             // البيانات الفرعية
             options: q.options?.map((o: any) => ({
                 id: o.id,

@@ -571,6 +571,10 @@ model MediaAsset {
   isOriginalPlayable          Boolean                @default(false) @map("is_original_playable")
   variantsStatus              String                 @default("NONE") @map("variants_status") @db.VarChar(24)
   processingProfileVersion    Int                    @default(1) @map("processing_profile_version")
+  sourceAssetId               Int?                   @map("source_asset_id")
+  sourceAssetUuid             String?                @map("source_asset_uuid") @db.Uuid
+  sourceAsset                 MediaAsset?            @relation("MediaAssetAdoption", fields: [sourceAssetId], references: [id], onDelete: SetNull)
+  adoptedAssets               MediaAsset[]           @relation("MediaAssetAdoption")
   processingJobs              MediaProcessingJob[]
   schoolsAsLogo               School[]               @relation("SchoolLogo")
   blockItemsAsMedia           LessonBlockItem[]      @relation("BlockItemMedia")
@@ -601,6 +605,8 @@ model MediaAsset {
   @@index([ownerType])
   @@index([updatedAt])
   @@index([schoolId, updatedAt], map: "media_assets_school_updated_idx")
+  @@index([sourceAssetId], map: "media_assets_source_asset_id_idx")
+  @@index([sourceAssetUuid], map: "media_assets_source_asset_uuid_idx")
   @@map("media_assets")
 }
 
@@ -1251,10 +1257,33 @@ model PlatformUser {
   importSessions         ImportSession[]
   createdLessonTemplates LessonTemplate[]      @relation("PlatformLessonCreator")
   uploadSessions         MediaUploadSession[]
+  mediaAdoptionOperations MediaAdoptionOperation[]
   authSessions           PlatformAuthSession[]
   assignedSubjects       PlatformUserSubject[]
 
   @@map("platform_users")
+}
+
+/// Saga tracking for adopting school MediaAssets into Platform ownership
+model MediaAdoptionOperation {
+  id                    Int          @id @default(autoincrement())
+  uuid                  String       @unique @default(uuid())
+  actorPlatformUserId   Int          @map("actor_platform_user_id")
+  status                String       @default("PENDING") @db.VarChar(24)
+  requestedUuidsJson    Json         @map("requested_uuids_json")
+  mappingJson           Json?        @map("mapping_json")
+  createdAssetIdsJson   Json?        @map("created_asset_ids_json")
+  copiedKeysJson        Json?        @map("copied_keys_json")
+  failedCleanupKeysJson Json?        @map("failed_cleanup_keys_json")
+  errorMessage          String?      @map("error_message")
+  createdAt             DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt             DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  finishedAt            DateTime?    @map("finished_at") @db.Timestamptz(3)
+  actor                 PlatformUser @relation(fields: [actorPlatformUserId], references: [id], onDelete: Restrict)
+
+  @@index([status, createdAt], map: "media_adoption_ops_status_created_idx")
+  @@index([actorPlatformUserId, createdAt], map: "media_adoption_ops_actor_created_idx")
+  @@map("media_adoption_operations")
 }
 
 model PlatformAuthSession {
