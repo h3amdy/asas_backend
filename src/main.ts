@@ -6,6 +6,7 @@ import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { validateEnvironment } from './config/environment-safety';
+import { getSupervisionAllowedOrigins } from './supervision/auth/utils/cookie-csrf.util';
 
 // ── BigInt → JSON: Prisma يُرجع BigInt لكن JSON.stringify لا يدعمه ──
 // eslint-disable-next-line no-extend-native
@@ -28,9 +29,30 @@ async function bootstrap() {
   const expressApp = app.getHttpAdapter().getInstance();
   expressApp.set('trust proxy', 'loopback');
 
-  // ✅ تفعيل CORS عشان Flutter (وحتى لو صار عندك Web)
+  // 🛡️ تفعيل CORS بقائمة نطاقات صريحة + credentials: true لدعم Cookies بوابة الإشراف (C-04 أ)
+  // مع السماح للطلبات بلا Origin (تطبيقات الجوال Flutter والأدوات الخادمية)
+  const allowedCorsOrigins = new Set(getSupervisionAllowedOrigins());
   app.enableCors({
-    origin: '*', // لاحقاً ممكن نحدد الدومينات بدلاً من النجمة
+    origin: (origin, callback) => {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      const normalized = origin.replace(/\/+$/, '');
+      if (allowedCorsOrigins.has(normalized)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
+    credentials: true,
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'X-CSRF-Token',
+      'X-Request-Id',
+      'X-School-Code',
+    ],
   });
 
   // ✅ إضافة prefix لجميع الـ routes

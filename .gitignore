@@ -72,3 +72,4 @@ prisma/*.js.map
 /backups/
 /database/
 /scratch/
+/storage/

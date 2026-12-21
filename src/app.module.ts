@@ -15,6 +15,7 @@ import { ImportsModule } from './owner/imports/imports.module';
 import { ReleasesModule } from './releases/releases.module';
 import { BackupModule } from './owner/backup/backup.module';
 import { HealthModule } from './common/health/health.module';
+import { SupervisionModule } from './supervision/supervision.module';
 import { RequestLoggerMiddleware } from './common/middleware/request-logger.middleware';
 
 
@@ -43,6 +44,7 @@ import { RequestLoggerMiddleware } from './common/middleware/request-logger.midd
     ReleasesModule,
     BackupModule,
     HealthModule,
+    SupervisionModule,
   ],
   controllers: [AppController],
   providers: [AppService],

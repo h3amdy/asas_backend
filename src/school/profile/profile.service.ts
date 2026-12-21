@@ -380,6 +380,21 @@ export class ProfileService {
           },
         });
       }
+      if (
+        db.supervisionAuthSession &&
+        typeof db.supervisionAuthSession.updateMany === 'function'
+      ) {
+        await db.supervisionAuthSession.updateMany({
+          where: {
+            schoolUserId: user.id,
+            revokedAt: null,
+          },
+          data: {
+            revokedAt: now,
+            revokeReason: 'PASSWORD_CHANGED',
+          },
+        });
+      }
 
       // 4) تصفير pushToken للأجهزة المطرودة التي لم تعد لها جلسات نشطة لهذا المستخدم فقط (P1-2)
       if (db.userDevice && typeof db.userDevice.updateMany === 'function') {

@@ -10,6 +10,7 @@ import { PlatformQuestionsModule } from './questions/platform-questions.module';
 import { PlatformMediaModule } from './media/platform-media.module';
 import { PlatformBooksModule } from './books/platform-books.module';
 import { DistributionModule } from './distribution/distribution.module';
+import { PlatformSupervisionModule } from './supervision/platform-supervision.module';
 
 @Module({
   imports: [
@@ -23,6 +24,7 @@ import { DistributionModule } from './distribution/distribution.module';
     PlatformMediaModule,
     PlatformBooksModule,
     DistributionModule,
+    PlatformSupervisionModule,
   ],
 })
 export class PlatformModule {}

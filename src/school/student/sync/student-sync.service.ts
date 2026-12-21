@@ -1,6 +1,7 @@
 // src/school/student/sync/student-sync.service.ts
 import {
     BadRequestException,
+    ConflictException,
     ForbiddenException,
     HttpException,
     Injectable,
@@ -9,10 +10,15 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { markDirtySchoolTermByLessonBestEffort } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import { buildSanitizedVariantsMap } from '../../../shared/media/video-delivery.helper';
 import { SyncPullDto } from './dto/sync-pull.dto';
 import { SyncPushDto, ClientChange } from './dto/sync-push.dto';
 import { parseCursor, paginateResult, PaginatedSyncResult } from './helpers/cursor-paginator';
+import {
+    parseIsoDateOrNull,
+    resolveEffectiveEventTime,
+} from './helpers/event-clock.helper';
 import {
     QUESTION_EVALUATION_INCLUDE,
     evaluateQuestionAnswer,
@@ -26,11 +32,22 @@ const VALID_PULL_ENTITIES = ['subjects', 'lessons', 'questions', 'progress', 'ti
 type PullEntity = typeof VALID_PULL_ENTITIES[number];
 
 /**
- * أنواع الكيانات المدعومة في Push (تم إيقاف lesson_result حسب قرار المنتج)
+ * أنواع الكيانات المدعومة في Push (تم إيقاف lesson_result حسب قرار المنتج؛ وأُضيف lesson_attempt وفق D-03 / R-02)
  */
-const VALID_PUSH_ENTITY_TYPES = ['student_answer', 'lesson_progress'] as const;
+const VALID_PUSH_ENTITY_TYPES = [
+    'lesson_attempt',
+    'student_answer',
+    'lesson_progress',
+] as const;
 const VALID_PROGRESS_STATUSES = ['NOT_STARTED', 'IN_PROGRESS', 'COMPLETED'] as const;
 const MAX_SYNC_ATTEMPTS = 999;
+const MAX_ATTEMPT_QUESTIONS = 200;
+
+const PUSH_ENTITY_PRIORITY: Record<string, number> = {
+    lesson_attempt: 0,
+    student_answer: 1,
+    lesson_progress: 2,
+};
 
 interface StudentSubscriptionWindow {
     allowed: boolean;
@@ -781,7 +798,13 @@ export class StudentSyncService {
                 id: true,
                 uuid: true,
                 templateId: true,
-                template: { select: { contentRevision: true, questionsRevision: true } },
+                template: {
+                    select: {
+                        contentRevision: true,
+                        questionsRevision: true,
+                        _count: { select: { questions: true } },
+                    },
+                },
                 targets: {
                     where: { sectionId, publishedAt: { not: null } },
                     select: { publishedAt: true },
@@ -906,9 +929,26 @@ export class StudentSyncService {
             schoolId,
             ctx.studentId,
         );
-        const results: { clientChangeUuid: string; status: string; error?: string }[] = [];
+        const indexedResults = new Array<{
+            clientChangeUuid: string;
+            status: string;
+            error?: string;
+            details?: Record<string, any>;
+        }>(dto.changes.length);
 
-        for (const change of dto.changes) {
+        // API Contracts v1.5 §9.1ب: معالجة lesson_attempt قبل student_answer ثم lesson_progress مع الحفاظ على ترتيب النتائج الأصلي
+        const orderedEntries = dto.changes
+            .map((change, originalIndex) => ({ change, originalIndex }))
+            .sort((a, b) => {
+                const pa = PUSH_ENTITY_PRIORITY[a.change.entityType] ?? 9;
+                const pb = PUSH_ENTITY_PRIORITY[b.change.entityType] ?? 9;
+                return pa !== pb ? pa - pb : a.originalIndex - b.originalIndex;
+            });
+
+        const lessonAttemptDisabled =
+            process.env.SUPERVISION_DISABLE_LESSON_ATTEMPT === 'true';
+
+        for (const { change, originalIndex } of orderedEntries) {
             try {
                 if (typeof change.clientChangeUuid !== 'string' || change.clientChangeUuid.trim().length === 0) {
                     throw new BadRequestException('INVALID_CLIENT_CHANGE_UUID');
@@ -922,6 +962,9 @@ export class StudentSyncService {
                 }
                 if (!VALID_PUSH_ENTITY_TYPES.includes(change.entityType as any)) {
                     throw new BadRequestException('UNKNOWN_ENTITY_TYPE');
+                }
+                if (change.entityType === 'lesson_attempt' && lessonAttemptDisabled) {
+                    throw new BadRequestException('LESSON_ATTEMPT_TEMPORARILY_DISABLED');
                 }
 
                 // SEC-R3-03: التحقق من Idempotency وتسجيله وتنفيذ التغيير داخل معاملة ذرية واحدة
@@ -947,19 +990,34 @@ export class StudentSyncService {
                         },
                     });
 
-                    if (change.entityType === 'lesson_progress') {
+                    if (change.entityType === 'lesson_attempt') {
+                        return this.processAttemptEnvelopeChangeTx(
+                            tx,
+                            ctx,
+                            schoolId,
+                            subWindow,
+                            change,
+                        );
+                    } else if (change.entityType === 'lesson_progress') {
                         await this.processProgressChangeTx(tx, ctx, schoolId, subWindow, change);
                     } else if (change.entityType === 'student_answer') {
-                        await this.processAnswerChangeTx(tx, ctx, schoolId, subWindow, change);
+                        return this.processAnswerChangeTx(
+                            tx,
+                            ctx,
+                            schoolId,
+                            subWindow,
+                            change,
+                            lessonAttemptDisabled,
+                        );
                     }
 
                     return 'OK';
                 });
 
-                results.push({
+                indexedResults[originalIndex] = {
                     clientChangeUuid: change.clientChangeUuid,
                     status,
-                });
+                };
             } catch (error: any) {
                 // عند تزامن اتصالين متوازيين بنفس clientChangeUuid، يسقط الثاني بـ P2002 وتنتفي الازدواجية
                 const isPrismaUniqueError =
@@ -985,17 +1043,17 @@ export class StudentSyncService {
                         select: { studentId: true },
                     });
                     if (existingRow && existingRow.studentId === ctx.studentId) {
-                        results.push({
+                        indexedResults[originalIndex] = {
                             clientChangeUuid: change.clientChangeUuid,
                             status: 'ALREADY_PROCESSED',
-                        });
+                        };
                         continue;
                     }
-                    results.push({
+                    indexedResults[originalIndex] = {
                         clientChangeUuid: change.clientChangeUuid,
                         status: 'ERROR',
                         error: 'CLIENT_CHANGE_CONFLICT',
-                    });
+                    };
                     continue;
                 }
 
@@ -1003,17 +1061,34 @@ export class StudentSyncService {
                     `Failed to process change ${change.clientChangeUuid}: ${error?.message ?? 'Unknown error'}`,
                     error?.stack,
                 );
-                results.push({
+                let errorCode =
+                    error instanceof HttpException ? error.message : 'INTERNAL_SYNC_ERROR';
+                let details: Record<string, any> | undefined;
+                if (error instanceof HttpException) {
+                    const resp = error.getResponse();
+                    if (resp && typeof resp === 'object') {
+                        const r = resp as Record<string, any>;
+                        if (typeof r.errorCode === 'string') {
+                            errorCode = r.errorCode;
+                        } else if (typeof r.message === 'string') {
+                            errorCode = r.message;
+                        }
+                        if (r.details && typeof r.details === 'object') {
+                            details = r.details;
+                        }
+                    }
+                }
+                indexedResults[originalIndex] = {
                     clientChangeUuid: change.clientChangeUuid,
                     status: 'ERROR',
-                    error:
-                        error instanceof HttpException ? error.message : 'INTERNAL_SYNC_ERROR',
-                });
+                    error: errorCode,
+                    ...(details ? { details } : {}),
+                };
             }
         }
 
         return {
-            results,
+            results: indexedResults,
             serverTime: new Date(),
         };
     }
@@ -1026,6 +1101,164 @@ export class StudentSyncService {
             return Math.min(value, maxRevision);
         }
         return value;
+    }
+
+    /**
+     * D-03 / R-02 / C-01(ب): إنشاء/التحقق من غلاف محاولة أوفلاين مستقلة بمفتاح (student_id, lesson_id, attempt_uuid)
+     */
+    private async processAttemptEnvelopeChangeTx(
+        tx: Prisma.TransactionClient,
+        ctx: { studentId: number; sectionId: number },
+        schoolId: number,
+        subWindow: StudentSubscriptionWindow,
+        change: ClientChange,
+    ): Promise<'OK' | 'ALREADY_PROCESSED'> {
+        const {
+            attemptUuid: rawAttemptUuid,
+            lessonUuid,
+            questionsRevision,
+            attemptOccurredAt,
+            questionUuids,
+        } = change.payload ?? {};
+
+        const attemptUuid =
+            typeof rawAttemptUuid === 'string' ? rawAttemptUuid.trim() : '';
+        if (!attemptUuid || attemptUuid.length > 120) {
+            throw new BadRequestException('INVALID_ATTEMPT_UUID');
+        }
+        if (change.entityUuid && change.entityUuid.trim() !== attemptUuid) {
+            throw new BadRequestException('ATTEMPT_UUID_MISMATCH');
+        }
+        if (
+            typeof questionsRevision !== 'number' ||
+            !Number.isInteger(questionsRevision) ||
+            questionsRevision < 1
+        ) {
+            throw new BadRequestException('INVALID_QUESTIONS_REVISION');
+        }
+        const occurredAt =
+            parseIsoDateOrNull(attemptOccurredAt) ??
+            parseIsoDateOrNull(change.clientTimestamp);
+        if (!occurredAt) {
+            throw new BadRequestException('INVALID_ATTEMPT_OCCURRED_AT');
+        }
+        if (
+            !Array.isArray(questionUuids) ||
+            questionUuids.length === 0 ||
+            questionUuids.length > MAX_ATTEMPT_QUESTIONS
+        ) {
+            throw new BadRequestException('INVALID_ATTEMPT_QUESTION_UUIDS');
+        }
+        const normalizedQuestionUuids = Array.from(
+            new Set(
+                questionUuids
+                    .filter((u): u is string => typeof u === 'string')
+                    .map((u) => u.trim())
+                    .filter(Boolean),
+            ),
+        );
+        if (normalizedQuestionUuids.length !== questionUuids.length) {
+            throw new BadRequestException('DUPLICATE_OR_INVALID_QUESTION_UUIDS');
+        }
+
+        const lesson = await this.resolveAccessibleLessonTx(
+            tx,
+            schoolId,
+            ctx.sectionId,
+            lessonUuid,
+        );
+        const publishedAt = lesson.targets[0]?.publishedAt ?? null;
+        this.assertLessonSubscriptionAccess(subWindow, publishedAt);
+
+        const now = new Date();
+        // فحص منع النشاط قبل النشر (Reporting Data Spec v1.3 §3.2)
+        resolveEffectiveEventTime({ occurredAt, receivedAt: now, publishedAt });
+
+        if (typeof (tx as any).$executeRaw === 'function') {
+            await tx.$executeRaw(
+                Prisma.sql`SELECT pg_advisory_xact_lock(CAST(${ctx.studentId} AS INTEGER), CAST(${lesson.id} AS INTEGER))`,
+            );
+        }
+
+        const serverQuestionsRevision = lesson.template?.questionsRevision ?? 1;
+        if (questionsRevision > serverQuestionsRevision) {
+            throw new BadRequestException('INVALID_QUESTIONS_REVISION');
+        }
+        // C-01 (ب): رفض أي مراجعة أقدم من المراجعة الحالية بـ 409 QUESTIONS_REVISION_STALE
+        if (questionsRevision < serverQuestionsRevision) {
+            throw new ConflictException({
+                errorCode: 'QUESTIONS_REVISION_STALE',
+                message: 'QUESTIONS_REVISION_STALE',
+                details: {
+                    currentQuestionsRevision: serverQuestionsRevision,
+                    submittedQuestionsRevision: questionsRevision,
+                },
+            });
+        }
+
+        const activeQuestions = await tx.question.findMany({
+            where: { templateId: lesson.templateId, isDeleted: false },
+            select: { id: true, uuid: true },
+        });
+        if (activeQuestions.length === 0) {
+            throw new BadRequestException('LESSON_HAS_NO_QUESTIONS');
+        }
+
+        const activeUuidSet = new Set(activeQuestions.map((q) => q.uuid));
+        if (
+            normalizedQuestionUuids.length !== activeUuidSet.size ||
+            normalizedQuestionUuids.some((u) => !activeUuidSet.has(u))
+        ) {
+            throw new BadRequestException('ATTEMPT_QUESTIONS_MISMATCH');
+        }
+        const expectedQuestionIds = activeQuestions
+            .map((q) => q.id)
+            .sort((a, b) => a - b);
+
+        const existingEnvelope = await tx.studentSyncAttemptEnvelope.findUnique({
+            where: {
+                studentId_lessonId_attemptUuid: {
+                    studentId: ctx.studentId,
+                    lessonId: lesson.id,
+                    attemptUuid,
+                },
+            },
+        });
+
+        if (existingEnvelope) {
+            if (existingEnvelope.status === 'DERIVED') {
+                return 'ALREADY_PROCESSED';
+            }
+            if (existingEnvelope.status === 'EXPIRED') {
+                throw new ConflictException('ATTEMPT_EXPIRED');
+            }
+            const sameIds =
+                existingEnvelope.questionsRevision === questionsRevision &&
+                existingEnvelope.expectedQuestionIds.length ===
+                    expectedQuestionIds.length &&
+                existingEnvelope.expectedQuestionIds.every(
+                    (id, idx) => id === expectedQuestionIds[idx],
+                );
+            if (!sameIds) {
+                throw new ConflictException('ATTEMPT_ENVELOPE_CONFLICT');
+            }
+            return 'ALREADY_PROCESSED';
+        }
+
+        await tx.studentSyncAttemptEnvelope.create({
+            data: {
+                studentId: ctx.studentId,
+                lessonId: lesson.id,
+                attemptUuid,
+                questionsRevision,
+                expectedQuestionIds,
+                occurredAt,
+                receivedAt: now,
+                status: 'OPEN',
+            },
+        });
+
+        return 'OK';
     }
 
     private async processProgressChangeTx(
@@ -1041,6 +1274,9 @@ export class StudentSyncService {
             lastPosition,
             seenContentRevision,
             seenQuestionsRevision,
+            completedOccurredAt,
+            attemptUuid,
+            questionsRevision,
         } = change.payload ?? {};
 
         if (!VALID_PROGRESS_STATUSES.includes(status)) {
@@ -1053,8 +1289,124 @@ export class StudentSyncService {
             ctx.sectionId,
             lessonUuid,
         );
+        const publishedAt = lesson.targets[0]?.publishedAt ?? null;
+        this.assertLessonSubscriptionAccess(subWindow, publishedAt);
 
-        this.assertLessonSubscriptionAccess(subWindow, lesson.targets[0]?.publishedAt ?? null);
+        const serverContentRevision = lesson.template?.contentRevision ?? 1;
+        const serverQuestionsRevision = lesson.template?.questionsRevision ?? 1;
+        const questionCount = lesson.template?._count?.questions ?? 0;
+
+        // C-01 (ب) / P2: ربط إكمال الدروس ذات الأسئلة بـ attemptUuid ومراجعة الأسئلة
+        // - يحافظ على التوافق الكامل مع العملاء القدامى (بدون attemptUuid) ومع الدروس القرائية بلا أسئلة (questionCount === 0)
+        // - لا يُلغي أي إكمال سابق قبله الخادم، ويُعيد hadServerCompleted للعميل لحسم التراجع المحلي بدقة
+        const normalizedAttemptUuid =
+            typeof attemptUuid === 'string' && attemptUuid.trim().length > 0
+                ? attemptUuid.trim()
+                : null;
+        if (status === 'COMPLETED' && questionCount > 0 && normalizedAttemptUuid) {
+            const existingProgress = await tx.studentLessonProgress.findUnique({
+                where: {
+                    studentId_lessonId: {
+                        studentId: ctx.studentId,
+                        lessonId: lesson.id,
+                    },
+                },
+                select: { status: true },
+            });
+            const hadServerCompleted = existingProgress?.status === 'COMPLETED';
+            const submittedRev =
+                questionsRevision !== undefined &&
+                questionsRevision !== null &&
+                Number.isInteger(Number(questionsRevision)) &&
+                Number(questionsRevision) > 0
+                    ? Number(questionsRevision)
+                    : null;
+
+            // العملاء الحديثون الذين يربطون lesson_progress بـ attemptUuid يجب أن يرسلوا questionsRevision صراحةً
+            if (submittedRev === null) {
+                throw new BadRequestException({
+                    errorCode: 'QUESTIONS_REVISION_REQUIRED',
+                    message: 'QUESTIONS_REVISION_REQUIRED',
+                    details: {
+                        attemptUuid: normalizedAttemptUuid,
+                        hadServerCompleted,
+                    },
+                });
+            }
+
+            const envelope = await tx.studentSyncAttemptEnvelope.findUnique({
+                where: {
+                    studentId_lessonId_attemptUuid: {
+                        studentId: ctx.studentId,
+                        lessonId: lesson.id,
+                        attemptUuid: normalizedAttemptUuid,
+                    },
+                },
+                select: { status: true, questionsRevision: true },
+            });
+
+            // إذا قُبل غلاف المحاولة فعلاً على الخادم (DERIVED) قبل تغيير الأسئلة لاحقاً،
+            // يُقبل الإكمال المتأخر المرتبط بنفس الغلاف ومراجعته حتى لو ارتفعت مراجعة أسئلة الدرس بعد ذلك.
+            if (envelope && envelope.status === 'DERIVED') {
+                if (submittedRev !== envelope.questionsRevision) {
+                    throw new ConflictException({
+                        errorCode: 'QUESTIONS_REVISION_STALE',
+                        message: 'QUESTIONS_REVISION_STALE',
+                        details: {
+                            currentQuestionsRevision: serverQuestionsRevision,
+                            envelopeQuestionsRevision: envelope.questionsRevision,
+                            submittedQuestionsRevision: submittedRev,
+                            attemptUuid: normalizedAttemptUuid,
+                            hadServerCompleted,
+                        },
+                    });
+                }
+            } else if (submittedRev !== serverQuestionsRevision) {
+                throw new ConflictException({
+                    errorCode: 'QUESTIONS_REVISION_STALE',
+                    message: 'QUESTIONS_REVISION_STALE',
+                    details: {
+                        currentQuestionsRevision: serverQuestionsRevision,
+                        submittedQuestionsRevision: submittedRev,
+                        attemptUuid: normalizedAttemptUuid,
+                        hadServerCompleted,
+                    },
+                });
+            } else if (!envelope || envelope.status === 'EXPIRED') {
+                throw new ConflictException({
+                    errorCode: 'ATTEMPT_ENVELOPE_NOT_FOUND',
+                    message: 'ATTEMPT_ENVELOPE_NOT_FOUND',
+                    details: {
+                        currentQuestionsRevision: serverQuestionsRevision,
+                        submittedQuestionsRevision: submittedRev,
+                        attemptUuid: normalizedAttemptUuid,
+                        hadServerCompleted,
+                    },
+                });
+            } else {
+                throw new ConflictException({
+                    errorCode: 'ATTEMPT_NOT_COMMITTED',
+                    message: 'ATTEMPT_NOT_COMMITTED',
+                    details: {
+                        attemptUuid: normalizedAttemptUuid,
+                        envelopeStatus: envelope.status,
+                        hadServerCompleted,
+                    },
+                });
+            }
+        }
+
+        const now = new Date();
+        const completedClock =
+            status === 'COMPLETED'
+                ? resolveEffectiveEventTime({
+                      occurredAt:
+                          parseIsoDateOrNull(completedOccurredAt) ??
+                          parseIsoDateOrNull(change.clientTimestamp),
+                      receivedAt: now,
+                      publishedAt,
+                  })
+                : null;
 
         if (typeof (tx as any).$executeRaw === 'function') {
             await tx.$executeRaw(
@@ -1062,8 +1414,6 @@ export class StudentSyncService {
             );
         }
 
-        const serverContentRevision = lesson.template?.contentRevision ?? 1;
-        const serverQuestionsRevision = lesson.template?.questionsRevision ?? 1;
         const clampedSeenContent = this.normalizePositiveRevision(
             seenContentRevision,
             serverContentRevision,
@@ -1084,8 +1434,13 @@ export class StudentSyncService {
                   ? lastPosition
                   : JSON.stringify(lastPosition);
 
-        // Decision 1 (P4-5d): حماية COMPLETED من التراجع إلى IN_PROGRESS ذرياً على مستوى قاعدة البيانات
-        // مع تحديث تصاعدي آمن لـ seen_content_revision و seen_questions_revision
+        const compAt = completedClock ? completedClock.effectiveEventAt : null;
+        const occAt = completedClock ? completedClock.occurredAt : null;
+        const recAt = completedClock ? completedClock.receivedAt : null;
+        const accAt = completedClock ? now : null;
+        const clockStatus = completedClock ? completedClock.clockTrustStatus : null;
+
+        // Decision 1 (P4-5d) + R-02: حماية COMPLETED من التراجع وحفظ أول وقت إكمال فعلي دون تغييره لاحقاً
         if (typeof (tx as any).$executeRaw === 'function') {
             await tx.$executeRaw(Prisma.sql`
                 INSERT INTO "student_lesson_progress" (
@@ -1096,6 +1451,13 @@ export class StudentSyncService {
                     "last_position",
                     "seen_content_revision",
                     "seen_questions_revision",
+                    "completed_at",
+                    "occurred_at",
+                    "received_at",
+                    "accepted_at",
+                    "effective_completed_at",
+                    "clock_trust_status",
+                    "is_legacy_backfill",
                     "created_at",
                     "updated_at"
                 ) VALUES (
@@ -1106,6 +1468,13 @@ export class StudentSyncService {
                     ${serializedPosition},
                     ${insertSeenContent},
                     ${insertSeenQuestions},
+                    ${compAt},
+                    ${occAt},
+                    ${recAt},
+                    ${accAt},
+                    ${compAt},
+                    ${clockStatus}::"EventClockTrustStatus",
+                    false,
                     NOW(),
                     NOW()
                 )
@@ -1133,10 +1502,43 @@ export class StudentSyncService {
                             ${serverQuestionsRevision}::INTEGER
                         ELSE "student_lesson_progress"."seen_questions_revision"
                     END,
+                    "completed_at" = CASE
+                        WHEN "student_lesson_progress"."status" = 'COMPLETED' AND "student_lesson_progress"."completed_at" IS NOT NULL
+                            THEN "student_lesson_progress"."completed_at"
+                        ELSE COALESCE(EXCLUDED."completed_at", "student_lesson_progress"."completed_at")
+                    END,
+                    "occurred_at" = CASE
+                        WHEN "student_lesson_progress"."status" = 'COMPLETED' AND "student_lesson_progress"."effective_completed_at" IS NOT NULL
+                            THEN "student_lesson_progress"."occurred_at"
+                        ELSE COALESCE(EXCLUDED."occurred_at", "student_lesson_progress"."occurred_at")
+                    END,
+                    "received_at" = CASE
+                        WHEN "student_lesson_progress"."status" = 'COMPLETED' AND "student_lesson_progress"."effective_completed_at" IS NOT NULL
+                            THEN "student_lesson_progress"."received_at"
+                        ELSE COALESCE(EXCLUDED."received_at", "student_lesson_progress"."received_at")
+                    END,
+                    "accepted_at" = CASE
+                        WHEN "student_lesson_progress"."status" = 'COMPLETED' AND "student_lesson_progress"."effective_completed_at" IS NOT NULL
+                            THEN "student_lesson_progress"."accepted_at"
+                        ELSE COALESCE(EXCLUDED."accepted_at", "student_lesson_progress"."accepted_at")
+                    END,
+                    "effective_completed_at" = CASE
+                        WHEN "student_lesson_progress"."status" = 'COMPLETED' AND "student_lesson_progress"."effective_completed_at" IS NOT NULL
+                            THEN "student_lesson_progress"."effective_completed_at"
+                        ELSE COALESCE(EXCLUDED."effective_completed_at", "student_lesson_progress"."effective_completed_at")
+                    END,
+                    "clock_trust_status" = CASE
+                        WHEN "student_lesson_progress"."status" = 'COMPLETED' AND "student_lesson_progress"."effective_completed_at" IS NOT NULL
+                            THEN "student_lesson_progress"."clock_trust_status"
+                        ELSE COALESCE(EXCLUDED."clock_trust_status", "student_lesson_progress"."clock_trust_status")
+                    END,
                     "is_deleted" = false,
                     "deleted_at" = NULL,
                     "updated_at" = NOW()
             `);
+            if (status === 'COMPLETED') {
+                await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'SYNC_PROGRESS');
+            }
         } else {
             const existingProgress = await tx.studentLessonProgress?.findUnique?.({
                 where: {
@@ -1184,6 +1586,17 @@ export class StudentSyncService {
                     lastPosition: nextLastPosition,
                     seenContentRevision: nextSeenContent,
                     seenQuestionsRevision: nextSeenQuestions,
+                    ...(!isAlreadyCompleted && completedClock
+                        ? {
+                              completedAt: compAt,
+                              occurredAt: occAt,
+                              receivedAt: recAt,
+                              acceptedAt: accAt,
+                              effectiveCompletedAt: compAt,
+                              clockTrustStatus: clockStatus,
+                              isLegacyBackfill: false,
+                          }
+                        : {}),
                     isDeleted: false,
                     deletedAt: null,
                 },
@@ -1194,12 +1607,23 @@ export class StudentSyncService {
                     lastPosition: serializedPosition,
                     seenContentRevision: insertSeenContent,
                     seenQuestionsRevision: insertSeenQuestions,
+                    ...(completedClock
+                        ? {
+                              completedAt: compAt,
+                              occurredAt: occAt,
+                              receivedAt: recAt,
+                              acceptedAt: accAt,
+                              effectiveCompletedAt: compAt,
+                              clockTrustStatus: clockStatus,
+                              isLegacyBackfill: false,
+                          }
+                        : {}),
                 },
             });
         }
 
         if (status === 'COMPLETED') {
-            await this.maybeDeriveLessonResultTx(tx, ctx.studentId, lesson);
+            await this.maybeDeriveLessonResultTx(tx, ctx.studentId, lesson, completedClock);
         }
     }
 
@@ -1209,8 +1633,10 @@ export class StudentSyncService {
         schoolId: number,
         subWindow: StudentSubscriptionWindow,
         change: ClientChange,
-    ) {
-        const { questionUuid, answerValue, lessonUuid } = change.payload ?? {};
+        lessonAttemptDisabled = false,
+    ): Promise<'OK' | 'ALREADY_PROCESSED'> {
+        const { questionUuid, answerValue, lessonUuid, attemptUuid: rawAttemptUuid } =
+            change.payload ?? {};
 
         const { lesson, question } = await this.resolveAccessibleQuestionTx(
             tx,
@@ -1221,7 +1647,13 @@ export class StudentSyncService {
             ctx.yearId,
         );
 
-        this.assertLessonSubscriptionAccess(subWindow, lesson.targets[0]?.publishedAt ?? null);
+        const publishedAt = lesson.targets[0]?.publishedAt ?? null;
+        this.assertLessonSubscriptionAccess(subWindow, publishedAt);
+
+        const attemptUuid =
+            typeof rawAttemptUuid === 'string' && rawAttemptUuid.trim().length > 0
+                ? rawAttemptUuid.trim()
+                : null;
 
         if (typeof (tx as any).$executeRaw === 'function') {
             await tx.$executeRaw(
@@ -1236,6 +1668,80 @@ export class StudentSyncService {
         const serializedAnswer =
             typeof answerValue === 'string' ? answerValue : JSON.stringify(answerValue ?? null);
 
+        // المسار الحديث المعزول بغلاف المحاولة (D-03 / R-02)
+        if (attemptUuid && !lessonAttemptDisabled) {
+            const now = new Date();
+            if (publishedAt && now.getTime() < publishedAt.getTime()) {
+                throw new ForbiddenException('LESSON_NOT_ACCESSIBLE');
+            }
+
+            const envelope = await tx.studentSyncAttemptEnvelope.findUnique({
+                where: {
+                    studentId_lessonId_attemptUuid: {
+                        studentId: ctx.studentId,
+                        lessonId: lesson.id,
+                        attemptUuid,
+                    },
+                },
+            });
+
+            if (!envelope) {
+                throw new ConflictException('ATTEMPT_ENVELOPE_NOT_FOUND');
+            }
+            if (envelope.status === 'EXPIRED') {
+                throw new ConflictException('ATTEMPT_EXPIRED');
+            }
+            if (!envelope.expectedQuestionIds.includes(question.id)) {
+                throw new BadRequestException('QUESTION_NOT_IN_ATTEMPT_ENVELOPE');
+            }
+
+            const existingAns = await tx.studentSyncAttemptAnswer.findUnique({
+                where: {
+                    envelopeId_questionId: {
+                        envelopeId: envelope.id,
+                        questionId: question.id,
+                    },
+                },
+            });
+            if (existingAns) {
+                if (existingAns.answerValue === serializedAnswer) {
+                    return 'ALREADY_PROCESSED';
+                }
+                throw new ConflictException('DUPLICATE_ATTEMPT_ANSWER');
+            }
+            if (envelope.status === 'DERIVED') {
+                throw new ConflictException('ATTEMPT_ALREADY_DERIVED');
+            }
+
+            await tx.studentSyncAttemptAnswer.create({
+                data: {
+                    envelopeId: envelope.id,
+                    questionId: question.id,
+                    answerValue: serializedAnswer,
+                    correctness,
+                    isCorrect,
+                    scoreAwarded,
+                },
+            });
+
+            const answeredCount = await tx.studentSyncAttemptAnswer.count({
+                where: { envelopeId: envelope.id },
+            });
+
+            if (answeredCount === envelope.expectedQuestionIds.length) {
+                await this.deriveEnvelopeResultTx(
+                    tx,
+                    ctx.studentId,
+                    lesson,
+                    envelope,
+                    publishedAt,
+                );
+            }
+
+            return 'OK';
+        }
+
+        // المسار القديم المتوافق خلفياً (عميل بدون attemptUuid)
         await tx.studentAnswer.upsert({
             where: {
                 studentId_questionId: {
@@ -1274,6 +1780,194 @@ export class StudentSyncService {
         if (progress && !progress.isDeleted && progress.status === 'COMPLETED') {
             await this.maybeDeriveLessonResultTx(tx, ctx.studentId, lesson);
         }
+        return 'OK';
+    }
+
+    /**
+     * اشتقاق StudentLessonResult مستقلة لغلاف محاولة أوفلاين عند اكتمال إجاباته (D-03)
+     * مع إسقاط student_answers للنتيجة الفائزة الأحدث فقط وفق §4.1 من Reporting Data Spec v1.3
+     */
+    private async deriveEnvelopeResultTx(
+        tx: Prisma.TransactionClient,
+        studentId: number,
+        lesson: {
+            id: number;
+            templateId: number;
+            template?: { contentRevision?: number; questionsRevision: number } | null;
+        },
+        envelope: {
+            id: number;
+            attemptUuid: string;
+            questionsRevision: number;
+            expectedQuestionIds: number[];
+            occurredAt: Date | null;
+            receivedAt: Date;
+        },
+        publishedAt: Date | null,
+    ) {
+        const attemptCount = await tx.studentLessonResult.count({
+            where: { studentId, lessonId: lesson.id, isDeleted: false },
+        });
+        if (attemptCount >= MAX_SYNC_ATTEMPTS) {
+            throw new ConflictException('MAX_SYNC_ATTEMPTS_EXCEEDED');
+        }
+
+        const questions = await tx.question.findMany({
+            where: { id: { in: envelope.expectedQuestionIds } },
+            include: QUESTION_EVALUATION_INCLUDE,
+        });
+        const envAnswers = await tx.studentSyncAttemptAnswer.findMany({
+            where: { envelopeId: envelope.id },
+        });
+        const answerByQuestionId = new Map(envAnswers.map((a) => [a.questionId, a]));
+
+        const totalQuestions = questions.length;
+        const totalPoints = questions.reduce((sum, q) => sum + q.score, 0);
+        let correctQuestions = 0;
+        let earnedPoints = 0;
+
+        for (const q of questions) {
+            const ans = answerByQuestionId.get(q.id);
+            if (!ans) return;
+            const isCorrect = evaluateQuestionAnswer(q, ans.answerValue);
+            if (isCorrect) {
+                correctQuestions++;
+                earnedPoints += q.score;
+            }
+        }
+
+        const percent =
+            totalPoints > 0
+                ? Math.max(0, Math.min(100, (earnedPoints / totalPoints) * 100))
+                : 0;
+        const gradeLabel = getGradeLabel(percent);
+
+        const acceptedAt = new Date();
+        const clock = resolveEffectiveEventTime({
+            occurredAt: envelope.occurredAt,
+            receivedAt: envelope.receivedAt,
+            publishedAt,
+        });
+
+        const versionAgg = await tx.studentLessonResult.aggregate({
+            where: { studentId, lessonId: lesson.id },
+            _max: { version: true },
+        });
+        const nextVersion = (versionAgg._max.version ?? 0) + 1;
+
+        const newResult = await tx.studentLessonResult.create({
+            data: {
+                studentId,
+                lessonId: lesson.id,
+                totalQuestions,
+                correctQuestions,
+                totalPoints,
+                earnedPoints,
+                percent,
+                gradeLabel,
+                calculatedAt: acceptedAt,
+                version: nextVersion,
+                questionsRevisionAtSubmit: envelope.questionsRevision,
+                attemptUuid: envelope.attemptUuid,
+                occurredAt: clock.occurredAt,
+                receivedAt: clock.receivedAt,
+                acceptedAt,
+                effectiveEventAt: clock.effectiveEventAt,
+                clockTrustStatus: clock.clockTrustStatus,
+                isLegacyBackfill: false,
+            },
+        });
+
+        await tx.studentSyncAttemptEnvelope.update({
+            where: { id: envelope.id },
+            data: {
+                status: 'DERIVED',
+                derivedResultId: newResult.id,
+                effectiveEventAt: clock.effectiveEventAt,
+                clockTrustStatus: clock.clockTrustStatus,
+            },
+        });
+
+        // إسقاط الإجابات على جدول المراجعة student_answers فقط إذا كانت النتيجة الجديدة هي الفائزة الأحدث (§4.1)
+        const winningLatest = await tx.studentLessonResult.findFirst({
+            where: { studentId, lessonId: lesson.id, isDeleted: false },
+            orderBy: [
+                { effectiveEventAt: 'desc' },
+                { acceptedAt: 'desc' },
+                { version: 'desc' },
+                { id: 'desc' },
+            ],
+            select: { id: true },
+        });
+
+        if (winningLatest && winningLatest.id === newResult.id) {
+            for (const ans of envAnswers) {
+                await tx.studentAnswer.upsert({
+                    where: {
+                        studentId_questionId: {
+                            studentId,
+                            questionId: ans.questionId,
+                        },
+                    },
+                    update: {
+                        answerValue: ans.answerValue,
+                        correctness: ans.correctness,
+                        isCorrect: ans.isCorrect,
+                        scoreAwarded: ans.scoreAwarded,
+                        resultId: newResult.id,
+                        isDeleted: false,
+                        deletedAt: null,
+                    },
+                    create: {
+                        studentId,
+                        questionId: ans.questionId,
+                        answerValue: ans.answerValue,
+                        correctness: ans.correctness,
+                        isCorrect: ans.isCorrect,
+                        scoreAwarded: ans.scoreAwarded,
+                        resultId: newResult.id,
+                    },
+                });
+            }
+        }
+
+        // ترقية progress إلى COMPLETED إن لم يكن مكتملاً بعد (مع الحفاظ على أول وقت إكمال)
+        const existingProgress = await tx.studentLessonProgress.findUnique({
+            where: { studentId_lessonId: { studentId, lessonId: lesson.id } },
+            select: { status: true, effectiveCompletedAt: true },
+        });
+        if (!existingProgress || existingProgress.status !== 'COMPLETED') {
+            await tx.studentLessonProgress.upsert({
+                where: { studentId_lessonId: { studentId, lessonId: lesson.id } },
+                update: {
+                    status: 'COMPLETED',
+                    completedAt: clock.effectiveEventAt,
+                    occurredAt: clock.occurredAt,
+                    receivedAt: clock.receivedAt,
+                    acceptedAt,
+                    effectiveCompletedAt: clock.effectiveEventAt,
+                    clockTrustStatus: clock.clockTrustStatus,
+                    isLegacyBackfill: false,
+                    isDeleted: false,
+                    deletedAt: null,
+                },
+                create: {
+                    studentId,
+                    lessonId: lesson.id,
+                    status: 'COMPLETED',
+                    seenQuestionsRevision: envelope.questionsRevision,
+                    completedAt: clock.effectiveEventAt,
+                    occurredAt: clock.occurredAt,
+                    receivedAt: clock.receivedAt,
+                    acceptedAt,
+                    effectiveCompletedAt: clock.effectiveEventAt,
+                    clockTrustStatus: clock.clockTrustStatus,
+                    isLegacyBackfill: false,
+                },
+            });
+        }
+
+        await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'SYNC_ATTEMPT_DERIVED');
     }
 
     private async maybeDeriveLessonResultTx(
@@ -1284,6 +1978,12 @@ export class StudentSyncService {
             templateId: number;
             template?: { questionsRevision: number } | null;
         },
+        readingClock?: {
+            occurredAt: Date | null;
+            receivedAt: Date;
+            effectiveEventAt: Date;
+            clockTrustStatus: any;
+        } | null,
     ) {
         const latestResult = await tx.studentLessonResult.findFirst({
             where: { studentId, lessonId: lesson.id, isDeleted: false },
@@ -1296,6 +1996,7 @@ export class StudentSyncService {
         });
 
         const serverQuestionsRevision = lesson.template?.questionsRevision ?? 1;
+        const now = new Date();
 
         if (questions.length === 0) {
             if (latestResult) {
@@ -1318,9 +2019,16 @@ export class StudentSyncService {
                     earnedPoints: 0,
                     percent: 100,
                     gradeLabel: 'تمت القراءة',
-                    calculatedAt: new Date(),
+                    calculatedAt: now,
                     version: nextVersion,
                     questionsRevisionAtSubmit: serverQuestionsRevision,
+                    occurredAt: readingClock?.occurredAt ?? null,
+                    receivedAt: readingClock?.receivedAt ?? now,
+                    acceptedAt: now,
+                    effectiveEventAt: readingClock?.effectiveEventAt ?? now,
+                    clockTrustStatus:
+                        readingClock?.clockTrustStatus ?? 'FALLBACK_SERVER',
+                    isLegacyBackfill: false,
                 },
             });
             return;
@@ -1417,9 +2125,15 @@ export class StudentSyncService {
                 earnedPoints,
                 percent,
                 gradeLabel,
-                calculatedAt: new Date(),
+                calculatedAt: now,
                 version: nextVersion,
                 questionsRevisionAtSubmit: serverQuestionsRevision,
+                occurredAt: null,
+                receivedAt: now,
+                acceptedAt: now,
+                effectiveEventAt: now,
+                clockTrustStatus: 'FALLBACK_SERVER',
+                isLegacyBackfill: false,
             },
         });
 

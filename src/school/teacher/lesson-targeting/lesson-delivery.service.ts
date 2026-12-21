@@ -16,6 +16,7 @@ import {
     Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { markDirtySchoolTermByLessonBestEffort } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import { DeliveryPolicy } from '@prisma/client';
 import { computeEarliestSlotScheduledAtUtc } from '../../common/helpers/lesson-schedule-time.helper';
 import { isTimetableSlotValidForLesson } from '../../common/helpers/lesson-slot-validity.helper';
@@ -867,6 +868,10 @@ export class LessonDeliveryService {
 
         // DEC-020 §12: التحقق من الثوابت بعد كل عملية
         this.assertLessonInvariants(newStatus, targets);
+
+        if (targets.some((t: any) => t.publishedAt !== null)) {
+            await markDirtySchoolTermByLessonBestEffort(tx, lessonId, 'LESSON_PUBLISH');
+        }
 
         return newStatus;
     }

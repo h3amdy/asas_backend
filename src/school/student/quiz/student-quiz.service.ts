@@ -8,6 +8,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
+import { markDirtySchoolTermByLessonBestEffort } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import {
     QUESTION_EVALUATION_INCLUDE,
     evaluateQuestionAnswer,
@@ -484,6 +485,7 @@ export class StudentQuizService {
 
                 // الخادم هو المرجع لرقم المراجعة وقت التسليم (SEC-R3-07)
                 const serverQuestionsRevision = lesson.template?.questionsRevision ?? 1;
+                const submittedAt = new Date();
 
                 const result = await tx.studentLessonResult.create({
                     data: {
@@ -495,9 +497,16 @@ export class StudentQuizService {
                         earnedPoints,
                         percent,
                         gradeLabel,
-                        calculatedAt: new Date(),
+                        calculatedAt: submittedAt,
                         version: nextVersion,
                         questionsRevisionAtSubmit: serverQuestionsRevision,
+                        attemptUuid: clientAttemptUuid ?? null,
+                        occurredAt: submittedAt,
+                        receivedAt: submittedAt,
+                        acceptedAt: submittedAt,
+                        effectiveEventAt: submittedAt,
+                        clockTrustStatus: 'TRUSTED',
+                        isLegacyBackfill: false,
                     },
                 });
 
@@ -578,6 +587,17 @@ export class StudentQuizService {
                         status: 'COMPLETED',
                         seenContentRevision: nextSeenContent,
                         seenQuestionsRevision: nextSeenQuestions,
+                        ...(!wasCompleted
+                            ? {
+                                  completedAt: submittedAt,
+                                  occurredAt: submittedAt,
+                                  receivedAt: submittedAt,
+                                  acceptedAt: submittedAt,
+                                  effectiveCompletedAt: submittedAt,
+                                  clockTrustStatus: 'TRUSTED',
+                                  isLegacyBackfill: false,
+                              }
+                            : {}),
                         isDeleted: false,
                         deletedAt: null,
                     },
@@ -588,8 +608,17 @@ export class StudentQuizService {
                         seenContentRevision: targetContentRev,
                         seenQuestionsRevision: targetQuestionsRev,
                         lastPosition: JSON.stringify({ attemptNumber: nextVersion }),
+                        completedAt: submittedAt,
+                        occurredAt: submittedAt,
+                        receivedAt: submittedAt,
+                        acceptedAt: submittedAt,
+                        effectiveCompletedAt: submittedAt,
+                        clockTrustStatus: 'TRUSTED',
+                        isLegacyBackfill: false,
                     },
                 });
+
+                await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'QUIZ_SUBMIT');
 
                 return {
                     resultUuid: result.uuid,
@@ -935,6 +964,7 @@ export class StudentQuizService {
                     studentId_lessonId: { studentId, lessonId: lesson.id },
                 },
                 select: {
+                    status: true,
                     seenContentRevision: true,
                     seenQuestionsRevision: true,
                 },
@@ -952,6 +982,8 @@ export class StudentQuizService {
             const existing = await tx.studentLessonResult.findFirst({
                 where: { studentId, lessonId: lesson.id, isDeleted: false },
             });
+            const readAt = new Date();
+            const wasReadCompleted = existingProgress?.status === 'COMPLETED';
 
             if (existing) {
                 await tx.studentLessonProgress.upsert({
@@ -962,6 +994,17 @@ export class StudentQuizService {
                         status: 'COMPLETED',
                         seenContentRevision: nextSeenContent,
                         seenQuestionsRevision: nextSeenQuestions,
+                        ...(!wasReadCompleted
+                            ? {
+                                  completedAt: readAt,
+                                  occurredAt: readAt,
+                                  receivedAt: readAt,
+                                  acceptedAt: readAt,
+                                  effectiveCompletedAt: readAt,
+                                  clockTrustStatus: 'TRUSTED',
+                                  isLegacyBackfill: false,
+                              }
+                            : {}),
                         isDeleted: false,
                         deletedAt: null,
                     },
@@ -972,6 +1015,13 @@ export class StudentQuizService {
                         seenContentRevision: targetContentRev,
                         seenQuestionsRevision: targetQuestionsRev,
                         lastPosition: JSON.stringify({ type: 'mark_read' }),
+                        completedAt: readAt,
+                        occurredAt: readAt,
+                        receivedAt: readAt,
+                        acceptedAt: readAt,
+                        effectiveCompletedAt: readAt,
+                        clockTrustStatus: 'TRUSTED',
+                        isLegacyBackfill: false,
                     },
                 });
                 return { message: 'تم إنجاز الدرس مسبقاً', alreadyCompleted: true };
@@ -994,11 +1044,19 @@ export class StudentQuizService {
                     earnedPoints: 0,
                     percent: 100,
                     gradeLabel: 'تمت القراءة',
-                    calculatedAt: new Date(),
+                    calculatedAt: readAt,
                     version: nextVersion,
                     questionsRevisionAtSubmit: lesson.template?.questionsRevision ?? 1,
+                    occurredAt: readAt,
+                    receivedAt: readAt,
+                    acceptedAt: readAt,
+                    effectiveEventAt: readAt,
+                    clockTrustStatus: 'TRUSTED',
+                    isLegacyBackfill: false,
                 },
             });
+
+            await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'MARK_READ');
 
             // تحديث progress بالمفتاح المركّب لتفادي خطأ id: 0 (SEC-R3-01)
             await tx.studentLessonProgress.upsert({
@@ -1009,6 +1067,17 @@ export class StudentQuizService {
                     status: 'COMPLETED',
                     seenContentRevision: nextSeenContent,
                     seenQuestionsRevision: nextSeenQuestions,
+                    ...(!wasReadCompleted
+                        ? {
+                              completedAt: readAt,
+                              occurredAt: readAt,
+                              receivedAt: readAt,
+                              acceptedAt: readAt,
+                              effectiveCompletedAt: readAt,
+                              clockTrustStatus: 'TRUSTED',
+                              isLegacyBackfill: false,
+                          }
+                        : {}),
                     isDeleted: false,
                     deletedAt: null,
                 },
@@ -1019,6 +1088,13 @@ export class StudentQuizService {
                     seenContentRevision: targetContentRev,
                     seenQuestionsRevision: targetQuestionsRev,
                     lastPosition: JSON.stringify({ type: 'mark_read' }),
+                    completedAt: readAt,
+                    occurredAt: readAt,
+                    receivedAt: readAt,
+                    acceptedAt: readAt,
+                    effectiveCompletedAt: readAt,
+                    clockTrustStatus: 'TRUSTED',
+                    isLegacyBackfill: false,
                 },
             });
 

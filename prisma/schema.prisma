@@ -47,9 +47,12 @@ model User {
   school                  School?               @relation(fields: [schoolId], references: [id])
   // نظام الاشتراكات — علاقات عكسية فقط (لا أعمدة جديدة)
   studentAccessPeriods    StudentAccessPeriod[] @relation("StudentAccessPeriods")
-  createdCodeBatches      ActivationCodeBatch[] @relation("ActivationCodeBatchCreator")
-  consumedActivationCodes ActivationCode[]      @relation("ActivationCodeConsumer")
+  createdCodeBatches      ActivationCodeBatch[]    @relation("ActivationCodeBatchCreator")
+  consumedActivationCodes ActivationCode[]         @relation("ActivationCodeConsumer")
+  // نظام الإشراف والتقارير — M2 (علاقة عكسية فقط + هدف FK مركب لجلسة مدير المدرسة)
+  supervisionAuthSessions SupervisionAuthSession[] @relation("SupervisionSessionSchoolUser")
 
+  @@unique([id, schoolId], map: "users_id_school_key")
   @@index([schoolId])
   @@index([avatarMediaAssetId])
   @@map("users")
@@ -96,7 +99,12 @@ model School {
   createdAt                DateTime                    @default(now())
   updatedAt                DateTime                    @updatedAt
   logoMediaAssetId         Int?                        @map("logo_media_asset_id")
+  districtId               Int?                        @map("district_id")
+  sector                   SchoolSector?
+  isExcludedFromSupervision Boolean                    @default(false) @map("is_excluded_from_supervision")
+  studentAccountsReadyAt   DateTime?                   @map("student_accounts_ready_at") @db.Timestamptz(3)
   logoMediaAsset           MediaAsset?                 @relation("SchoolLogo", fields: [logoMediaAssetId], references: [id])
+  districtRef              District?                   @relation("SchoolDistrict", fields: [districtId], references: [id], onDelete: Restrict)
   apps                     App[]
   authSessions             AuthSession[]
   contentDistributions     ContentDistribution[]
@@ -116,11 +124,20 @@ model School {
   subscriptionSettings     SchoolSubscriptionSettings?
   paymentMethods           SchoolPaymentMethod[]
   studentAccessPeriods     StudentAccessPeriod[]
-  activationCodeBatches    ActivationCodeBatch[]
-  activationCodes          ActivationCode[]
+  activationCodeBatches       ActivationCodeBatch[]
+  activationCodes             ActivationCode[]
+  // نظام الإشراف والتقارير — M2 (علاقات عكسية فقط)
+  supervisionAuthSessions     SupervisionAuthSession[]     @relation("SupervisionSessionSchool")
+  supervisorAssignmentSchools SupervisorAssignmentSchool[] @relation("AssignmentSchool")
+  // نظام الإشراف والتقارير — M4 اللقطات الإحصائية (علاقات عكسية فقط)
+  rptTermSnapshots            RptStudentTermSnapshot[]        @relation("RptTermSnapshotSchool")
+  rptSubjectTermSnapshots     RptStudentSubjectTermSnapshot[] @relation("RptSubjectSnapshotSchool")
+  rptDirtyTerms               RptDirtySchoolTerm[]            @relation("RptDirtySchool")
 
   // SEC-MEDIA-06: /public/media يبحث بهذا العمود في كل طلب شعار
   @@index([logoMediaAssetId])
+  @@index([districtId, isDeleted, isActive, isExcludedFromSupervision], map: "school_supervision_district_idx")
+  @@index([sector, isDeleted], map: "school_sector_deleted_idx")
 }
 
 model GradeDictionary {
@@ -154,8 +171,11 @@ model Year {
   lessons     Lesson[]
   enrollments StudentEnrollment[]
   terms       Term[]
-  timetables  Timetable[]
-  school      School              @relation(fields: [schoolId], references: [id])
+  timetables              Timetable[]
+  rptTermSnapshots        RptStudentTermSnapshot[]
+  rptSubjectTermSnapshots RptStudentSubjectTermSnapshot[]
+  rptDirtyTerms           RptDirtySchoolTerm[]
+  school                  School                          @relation(fields: [schoolId], references: [id])
 
   @@index([schoolId])
   @@map("years")
@@ -175,8 +195,11 @@ model Term {
   isDeleted  Boolean     @default(false) @map("is_deleted")
   deletedAt  DateTime?   @map("deleted_at")
   lessons    Lesson[]
-  year       Year        @relation(fields: [yearId], references: [id])
-  timetables Timetable[]
+  year                    Year                            @relation(fields: [yearId], references: [id])
+  timetables              Timetable[]
+  rptTermSnapshots        RptStudentTermSnapshot[]
+  rptSubjectTermSnapshots RptStudentSubjectTermSnapshot[]
+  rptDirtyTerms           RptDirtySchoolTerm[]
 
   @@index([yearId])
   @@map("terms")
@@ -201,8 +224,10 @@ model SchoolGrade {
   school        School              @relation(fields: [schoolId], references: [id])
   sections      Section[]
   enrollments   StudentEnrollment[]
-  subjects      Subject[]
-  teacherScopes TeacherScope[]
+  subjects                Subject[]
+  teacherScopes           TeacherScope[]
+  rptTermSnapshots        RptStudentTermSnapshot[]
+  rptSubjectTermSnapshots RptStudentSubjectTermSnapshot[]
 
   @@index([schoolId])
   @@index([dictionaryId])
@@ -224,8 +249,10 @@ model Section {
   grade           SchoolGrade         @relation(fields: [gradeId], references: [id])
   enrollments     StudentEnrollment[]
   subjectSections SubjectSection[]
-  teacherScopes   TeacherScope[]
-  timetables      Timetable[]
+  teacherScopes           TeacherScope[]
+  timetables              Timetable[]
+  rptTermSnapshots        RptStudentTermSnapshot[]
+  rptSubjectTermSnapshots RptStudentSubjectTermSnapshot[]
 
   @@index([gradeId])
   @@map("sections")
@@ -241,9 +268,12 @@ model Student {
   parentLinks    ParentStudent[]
   answers        StudentAnswer[]
   enrollments    StudentEnrollment[]
-  lessonProgress StudentLessonProgress[]
-  lessonResults  StudentLessonResult[]
-  user           User                    @relation(fields: [userId], references: [id])
+  lessonProgress       StudentLessonProgress[]
+  lessonResults        StudentLessonResult[]
+  syncAttemptEnvelopes    StudentSyncAttemptEnvelope[]    @relation("SyncAttemptEnvelopeStudent")
+  rptTermSnapshots        RptStudentTermSnapshot[]
+  rptSubjectTermSnapshots RptStudentSubjectTermSnapshot[]
+  user                    User                            @relation(fields: [userId], references: [id])
 
   @@map("students")
 }
@@ -269,8 +299,9 @@ model Teacher {
   lessons                Lesson[]
   subjectSectionTeachers SubjectSectionTeacher[]
   extraPermissions       TeacherExtraPermission?
-  scopes                 TeacherScope[]
-  user                   User                    @relation(fields: [userId], references: [id])
+  scopes                       TeacherScope[]
+  user                         User                          @relation(fields: [userId], references: [id])
+  supervisorAssignmentTeachers SupervisorAssignmentTeacher[] @relation("AssignmentTeacher")
 
   @@map("teachers")
 }
@@ -375,8 +406,9 @@ model SubjectDictionary {
   schoolBooks          SchoolBook[]
   coverMediaAsset      MediaAsset?           @relation("SubjectDictCover", fields: [coverMediaAssetId], references: [id])
   gradeDictionary      GradeDictionary       @relation(fields: [gradeDictionaryId], references: [id])
-  subjects             Subject[]
-  units                Unit[]
+  subjects                     Subject[]
+  units                        Unit[]
+  supervisorAssignmentSubjects SupervisorAssignmentSubject[] @relation("AssignmentSubjectDictionary")
 
   @@index([gradeDictionaryId, sortOrder], map: "subject_dictionary_grade_sort_idx")
   @@map("subject_dictionary")
@@ -404,7 +436,8 @@ model Subject {
   dictionary        SubjectDictionary? @relation(fields: [dictionaryId], references: [id])
   grade             SchoolGrade        @relation(fields: [gradeId], references: [id])
   school            School             @relation(fields: [schoolId], references: [id])
-  units             Unit[]
+  units                   Unit[]
+  rptSubjectTermSnapshots RptStudentSubjectTermSnapshot[]
 
   @@index([schoolId, gradeId], map: "subjects_school_grade_idx")
   @@index([dictionaryId])
@@ -925,8 +958,9 @@ model Question {
   explanationImageAsset   MediaAsset?            @relation("QuestionExplanationImage", fields: [explanationImageAssetId], references: [id])
   questionAudioAsset      MediaAsset?            @relation("QuestionAudio", fields: [questionAudioAssetId], references: [id])
   questionImageAsset      MediaAsset?            @relation("QuestionImage", fields: [questionImageAssetId], references: [id])
-  template                LessonTemplate         @relation(fields: [templateId], references: [id])
+  template                LessonTemplate             @relation(fields: [templateId], references: [id])
   studentAnswers          StudentAnswer[]
+  syncAttemptAnswers      StudentSyncAttemptAnswer[] @relation("SyncAttemptAnswerQuestion")
 
   @@unique([templateId, orderIndex], map: "questions_template_order_idx")
   @@index([templateId])
@@ -1085,8 +1119,9 @@ model Lesson {
   template        LessonTemplate          @relation(fields: [templateId], references: [id])
   term            Term                    @relation(fields: [termId], references: [id])
   year            Year                    @relation(fields: [yearId], references: [id])
-  studentProgress StudentLessonProgress[]
-  studentResults  StudentLessonResult[]
+  studentProgress      StudentLessonProgress[]
+  studentResults       StudentLessonResult[]
+  syncAttemptEnvelopes StudentSyncAttemptEnvelope[] @relation("SyncAttemptEnvelopeLesson")
 
   /// Partial Unique Index in SQL: lessons_template_teacher_active_uidx ON (template_id, teacher_id) WHERE is_deleted = false AND status <> 'ARCHIVED' (DEC-027)
   @@index([templateId])
@@ -1173,10 +1208,18 @@ model StudentLessonProgress {
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
   rowVersion            Int       @default(0) @map("row_version")
-  isDeleted             Boolean   @default(false) @map("is_deleted")
-  deletedAt             DateTime? @map("deleted_at")
-  lesson                Lesson    @relation(fields: [lessonId], references: [id])
-  student               Student   @relation(fields: [studentId], references: [userId])
+  isDeleted             Boolean                @default(false) @map("is_deleted")
+  deletedAt             DateTime?              @map("deleted_at")
+  // نظام الإشراف والتقارير — M3a (دقة توقيت إكمال الدرس)
+  completedAt           DateTime?              @map("completed_at") @db.Timestamptz(3)
+  occurredAt            DateTime?              @map("occurred_at") @db.Timestamptz(3)
+  receivedAt            DateTime?              @map("received_at") @db.Timestamptz(3)
+  acceptedAt            DateTime?              @map("accepted_at") @db.Timestamptz(3)
+  effectiveCompletedAt  DateTime?              @map("effective_completed_at") @db.Timestamptz(3)
+  clockTrustStatus      EventClockTrustStatus? @map("clock_trust_status")
+  isLegacyBackfill      Boolean                @default(false) @map("is_legacy_backfill")
+  lesson                Lesson                 @relation(fields: [lessonId], references: [id])
+  student               Student                @relation(fields: [studentId], references: [userId])
 
   @@unique([studentId, lessonId], map: "student_lesson_progress_unique")
   @@index([studentId], map: "student_lesson_progress_student_idx")
@@ -1201,11 +1244,20 @@ model StudentLessonResult {
   questionsRevisionAtSubmit Int?            @map("questions_revision_at_submit")
   createdAt                 DateTime        @default(now()) @map("created_at")
   updatedAt                 DateTime        @updatedAt @map("updated_at")
-  isDeleted                 Boolean         @default(false) @map("is_deleted")
-  deletedAt                 DateTime?       @map("deleted_at")
+  isDeleted                 Boolean                     @default(false) @map("is_deleted")
+  deletedAt                 DateTime?                   @map("deleted_at")
+  // نظام الإشراف والتقارير — M3b (ثبتت NOT NULL مع DEFAULT NOW() بعد Backfill لضمان التوافق الخلفي)
+  attemptUuid               String?                     @map("attempt_uuid") @db.VarChar(120)
+  occurredAt                DateTime?                   @map("occurred_at") @db.Timestamptz(3)
+  receivedAt                DateTime                    @default(now()) @map("received_at") @db.Timestamptz(3)
+  acceptedAt                DateTime                    @default(now()) @map("accepted_at") @db.Timestamptz(3)
+  effectiveEventAt          DateTime                    @default(now()) @map("effective_event_at") @db.Timestamptz(3)
+  clockTrustStatus          EventClockTrustStatus       @default(FALLBACK_SERVER) @map("clock_trust_status")
+  isLegacyBackfill          Boolean                     @default(false) @map("is_legacy_backfill")
   answers                   StudentAnswer[]
-  lesson                    Lesson          @relation(fields: [lessonId], references: [id])
-  student                   Student         @relation(fields: [studentId], references: [userId])
+  lesson                    Lesson                      @relation(fields: [lessonId], references: [id])
+  student                   Student                     @relation(fields: [studentId], references: [userId])
+  syncAttemptEnvelope       StudentSyncAttemptEnvelope? @relation("SyncAttemptEnvelopeResult")
 
   @@index([studentId, lessonId], map: "student_lesson_results_student_lesson_idx")
   @@map("student_lesson_results")
@@ -1258,8 +1310,10 @@ model PlatformUser {
   createdLessonTemplates LessonTemplate[]      @relation("PlatformLessonCreator")
   uploadSessions         MediaUploadSession[]
   mediaAdoptionOperations MediaAdoptionOperation[]
-  authSessions           PlatformAuthSession[]
-  assignedSubjects       PlatformUserSubject[]
+  authSessions                 PlatformAuthSession[]
+  assignedSubjects             PlatformUserSubject[]
+  createdSupervisionUsers      SupervisionUser[]      @relation("SupervisionUserCreatedByPlatform")
+  createdSupervisorAssignments SupervisorAssignment[] @relation("AssignmentCreatedByPlatform")
 
   @@map("platform_users")
 }
@@ -1937,23 +1991,29 @@ model Province {
   sortOrder Int        @default(0) @map("sort_order")
   createdAt DateTime   @default(now()) @map("created_at")
   updatedAt DateTime   @updatedAt @map("updated_at")
-  districts District[]
+  districts             District[]
+  supervisionUsers      SupervisionUser[]      @relation("SupervisionUserProvince")
+  supervisorAssignments SupervisorAssignment[] @relation("AssignmentProvince")
 
   @@map("provinces")
 }
 
 model District {
-  id         Int                     @id @default(autoincrement())
-  uuid       String                  @unique @default(uuid())
-  provinceId Int                     @map("province_id")
-  name       String
-  sortOrder  Int                     @default(0) @map("sort_order")
-  createdAt  DateTime                @default(now()) @map("created_at")
-  updatedAt  DateTime                @updatedAt @map("updated_at")
-  province   Province                @relation(fields: [provinceId], references: [id])
-  routing    MafhoomDistrictRouting?
+  id                            Int                            @id @default(autoincrement())
+  uuid                          String                         @unique @default(uuid())
+  provinceId                    Int                            @map("province_id")
+  name                          String
+  sortOrder                     Int                            @default(0) @map("sort_order")
+  createdAt                     DateTime                       @default(now()) @map("created_at")
+  updatedAt                     DateTime                       @updatedAt @map("updated_at")
+  province                      Province                       @relation(fields: [provinceId], references: [id])
+  routing                       MafhoomDistrictRouting?
+  schools                       School[]                       @relation("SchoolDistrict")
+  supervisionUsers              SupervisionUser[]              @relation("SupervisionUserDistrict")
+  supervisorAssignmentDistricts SupervisorAssignmentDistrict[] @relation("AssignmentDistrict")
 
   @@unique([provinceId, name])
+  @@unique([id, provinceId], map: "districts_id_province_key")
   @@index([provinceId])
   @@map("districts")
 }
@@ -2201,4 +2261,396 @@ model LoginAttemptState {
   @@index([lastFailedAt], map: "login_attempt_states_last_failed_at_idx")
   @@index([updatedAt], map: "login_attempt_states_updated_at_idx")
   @@map("login_attempt_states")
+}
+
+// ─── نظام الإشراف والتقارير — M1 (جغرافيا وقطاع وحالة المدرسة) ───
+
+enum SchoolSector {
+  GOVERNMENT
+  PRIVATE
+}
+
+// ─── نظام الإشراف والتقارير — M2 (المصادقة والصلاحيات والتكليفات والتدقيق) ───
+
+enum SupervisionRole {
+  PROVINCE_EDUCATION_DIRECTOR
+  PROVINCE_REPORT_VIEWER
+  PROVINCE_GUIDANCE_DIRECTOR
+  DISTRICT_REPORT_VIEWER
+  SUPERVISOR
+}
+
+enum SupervisionSessionAccountKind {
+  OFFICIAL
+  SCHOOL_PRINCIPAL
+}
+
+enum SupervisorAssignmentStatus {
+  ACTIVE
+  ENDED
+  REVOKED
+}
+
+enum SupervisorGeoScopeMode {
+  SELECTED_DISTRICTS
+  SELECTED_SCHOOLS
+}
+
+enum SupervisorSubjectScopeMode {
+  ALL_SUBJECTS
+  SELECTED_SUBJECTS
+}
+
+enum SupervisorTeacherScopeMode {
+  ALL_TEACHERS
+  SELECTED_TEACHERS
+}
+
+enum SupervisionAuditActorType {
+  SUPERVISION_USER
+  PLATFORM_ADMIN
+}
+
+model SupervisionUser {
+  id                   Int                      @id @default(autoincrement())
+  uuid                 String                   @unique @default(uuid())
+  username             String                   @unique @db.VarChar(80)
+  email                String?                  @unique @db.VarChar(160)
+  phone                String?                  @db.VarChar(32)
+  name                 String                   @db.VarChar(160)
+  jobTitle             String                   @map("job_title") @db.VarChar(160)
+  role                 SupervisionRole
+  provinceId           Int                      @map("province_id")
+  districtId           Int?                     @map("district_id")
+  passwordHash         String                   @map("password_hash")
+  mustChangePassword   Boolean                  @default(true) @map("must_change_password")
+  passwordChangedAt    DateTime?                @map("password_changed_at") @db.Timestamptz(3)
+  authorizationVersion Int                      @default(1) @map("authorization_version")
+  isActive             Boolean                  @default(true) @map("is_active")
+  isDeleted            Boolean                  @default(false) @map("is_deleted")
+  deletedAt            DateTime?                @map("deleted_at") @db.Timestamptz(3)
+  lastLoginAt          DateTime?                @map("last_login_at") @db.Timestamptz(3)
+  createdByPlatformId  Int?                     @map("created_by_platform_id")
+  createdAt            DateTime                 @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt            DateTime                 @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  province           Province                 @relation("SupervisionUserProvince", fields: [provinceId], references: [id], onDelete: Restrict)
+  district           District?                @relation("SupervisionUserDistrict", fields: [districtId, provinceId], references: [id, provinceId], onDelete: Restrict)
+  createdByPlatform  PlatformUser?            @relation("SupervisionUserCreatedByPlatform", fields: [createdByPlatformId], references: [id], onDelete: Restrict)
+  sessions           SupervisionAuthSession[] @relation("SupervisionSessionOfficial")
+  assignments        SupervisorAssignment[]   @relation("SupervisorAssignments")
+  assignmentsCreated SupervisorAssignment[]   @relation("SupervisorAssignmentsCreatedBy")
+
+  @@index([provinceId, role, isActive, isDeleted], map: "supervision_users_province_role_idx")
+  @@index([districtId, role, isActive, isDeleted], map: "supervision_users_district_role_idx")
+  @@map("supervision_users")
+}
+
+model SupervisionAuthSession {
+  id                Int                           @id @default(autoincrement())
+  uuid              String                        @unique @default(uuid())
+  accountKind       SupervisionSessionAccountKind @map("account_kind")
+  supervisionUserId Int?                          @map("supervision_user_id")
+  schoolUserId      Int?                          @map("school_user_id")
+  schoolId          Int?                          @map("school_id")
+  refreshTokenHash  String                        @unique @map("refresh_token_hash")
+  createdAt         DateTime                      @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastSeenAt        DateTime?                     @map("last_seen_at") @db.Timestamptz(3)
+  expiresAt         DateTime                      @map("expires_at") @db.Timestamptz(3)
+  revokedAt         DateTime?                     @map("revoked_at") @db.Timestamptz(3)
+  revokeReason      RevokeReason?                 @map("revoke_reason")
+
+  supervisionUser SupervisionUser? @relation("SupervisionSessionOfficial", fields: [supervisionUserId], references: [id], onDelete: Restrict)
+  /// FK مركّبة: تضمن على مستوى قاعدة البيانات أن school_user_id ينتمي فعلياً إلى school_id نفسه
+  schoolUser      User?            @relation("SupervisionSessionSchoolUser", fields: [schoolUserId, schoolId], references: [id, schoolId], onDelete: Restrict, onUpdate: Restrict)
+  school          School?          @relation("SupervisionSessionSchool", fields: [schoolId], references: [id], onDelete: Restrict)
+
+  @@index([supervisionUserId, revokedAt], map: "supervision_sessions_official_revoked_idx")
+  @@index([schoolUserId, schoolId, revokedAt], map: "supervision_sessions_school_user_revoked_idx")
+  @@index([expiresAt], map: "supervision_sessions_expires_idx")
+  @@map("supervision_auth_sessions")
+}
+
+model SupervisorAssignment {
+  id                     Int                        @id @default(autoincrement())
+  uuid                   String                     @unique @default(uuid())
+  supervisorUserId       Int                        @map("supervisor_user_id")
+  provinceId             Int                        @map("province_id")
+  status                 SupervisorAssignmentStatus @default(ACTIVE)
+  geoScopeMode           SupervisorGeoScopeMode     @map("geo_scope_mode")
+  subjectScopeMode       SupervisorSubjectScopeMode @map("subject_scope_mode")
+  teacherScopeMode       SupervisorTeacherScopeMode @map("teacher_scope_mode")
+  effectiveFrom          DateTime                   @default(now()) @map("effective_from") @db.Timestamptz(3)
+  effectiveTo            DateTime?                  @map("effective_to") @db.Timestamptz(3)
+  notes                  String?
+  createdBySupervisionId Int?                       @map("created_by_supervision_id")
+  createdByPlatformId    Int?                       @map("created_by_platform_id")
+  createdAt              DateTime                   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  supervisor           SupervisionUser                @relation("SupervisorAssignments", fields: [supervisorUserId], references: [id], onDelete: Restrict)
+  province             Province                       @relation("AssignmentProvince", fields: [provinceId], references: [id], onDelete: Restrict)
+  createdBySupervision SupervisionUser?               @relation("SupervisorAssignmentsCreatedBy", fields: [createdBySupervisionId], references: [id], onDelete: Restrict)
+  createdByPlatform    PlatformUser?                  @relation("AssignmentCreatedByPlatform", fields: [createdByPlatformId], references: [id], onDelete: Restrict)
+  districts            SupervisorAssignmentDistrict[]
+  schools              SupervisorAssignmentSchool[]
+  subjectDictionaries  SupervisorAssignmentSubject[]
+  teachers             SupervisorAssignmentTeacher[]
+
+  @@index([supervisorUserId, status, effectiveFrom, effectiveTo], map: "supervisor_assignments_active_lookup_idx")
+  @@index([provinceId, status], map: "supervisor_assignments_province_status_idx")
+  @@map("supervisor_assignments")
+}
+
+model SupervisorAssignmentDistrict {
+  assignmentId Int                  @map("assignment_id")
+  districtId   Int                  @map("district_id")
+  assignment   SupervisorAssignment @relation(fields: [assignmentId], references: [id], onDelete: Restrict)
+  district     District             @relation("AssignmentDistrict", fields: [districtId], references: [id], onDelete: Restrict)
+
+  @@id([assignmentId, districtId])
+  @@index([districtId, assignmentId], map: "supervisor_assignment_districts_district_idx")
+  @@map("supervisor_assignment_districts")
+}
+
+model SupervisorAssignmentSchool {
+  assignmentId Int                  @map("assignment_id")
+  schoolId     Int                  @map("school_id")
+  assignment   SupervisorAssignment @relation(fields: [assignmentId], references: [id], onDelete: Restrict)
+  school       School               @relation("AssignmentSchool", fields: [schoolId], references: [id], onDelete: Restrict)
+
+  @@id([assignmentId, schoolId])
+  @@index([schoolId, assignmentId], map: "supervisor_assignment_schools_school_idx")
+  @@map("supervisor_assignment_schools")
+}
+
+model SupervisorAssignmentSubject {
+  assignmentId        Int                  @map("assignment_id")
+  subjectDictionaryId Int                  @map("subject_dictionary_id")
+  assignment          SupervisorAssignment @relation(fields: [assignmentId], references: [id], onDelete: Restrict)
+  subjectDictionary   SubjectDictionary    @relation("AssignmentSubjectDictionary", fields: [subjectDictionaryId], references: [id], onDelete: Restrict)
+
+  @@id([assignmentId, subjectDictionaryId])
+  @@index([subjectDictionaryId, assignmentId], map: "supervisor_assignment_subjects_dict_idx")
+  @@map("supervisor_assignment_subjects")
+}
+
+model SupervisorAssignmentTeacher {
+  assignmentId  Int                  @map("assignment_id")
+  teacherUserId Int                  @map("teacher_user_id")
+  assignment    SupervisorAssignment @relation(fields: [assignmentId], references: [id], onDelete: Restrict)
+  teacher       Teacher              @relation("AssignmentTeacher", fields: [teacherUserId], references: [userId], onDelete: Restrict)
+
+  @@id([assignmentId, teacherUserId])
+  @@index([teacherUserId, assignmentId], map: "supervisor_assignment_teachers_teacher_idx")
+  @@map("supervisor_assignment_teachers")
+}
+
+/// سجل تدقيق إشرافي غير قابل للتعديل أو الحذف (مفروض عبر Triggers في M2)
+model SupervisionAuditEvent {
+  id               BigInt                    @id @default(autoincrement())
+  eventUuid        String                    @unique @default(uuid()) @map("event_uuid")
+  actorType        SupervisionAuditActorType @map("actor_type")
+  actorId          Int                       @map("actor_id")
+  actorRoleAtEvent SupervisionRole?          @map("actor_role_at_event")
+  action           String                    @db.VarChar(80)
+  targetType       String                    @map("target_type") @db.VarChar(60)
+  targetId         String                    @map("target_id") @db.VarChar(80)
+  provinceId       Int?                      @map("province_id")
+  districtId       Int?                      @map("district_id")
+  schoolId         Int?                      @map("school_id")
+  result           String                    @db.VarChar(20)
+  reasonCode       String?                   @map("reason_code") @db.VarChar(80)
+  requestId        String?                   @map("request_id") @db.VarChar(80)
+  beforeSafe       Json?                     @map("before_safe")
+  afterSafe        Json?                     @map("after_safe")
+  occurredAt       DateTime                  @default(now()) @map("occurred_at") @db.Timestamptz(3)
+
+  @@index([provinceId, action, occurredAt(sort: Desc)], map: "supervision_audit_province_action_idx")
+  @@index([actorType, actorId, occurredAt(sort: Desc)], map: "supervision_audit_actor_idx")
+  @@index([targetType, targetId, occurredAt(sort: Desc)], map: "supervision_audit_target_idx")
+  @@map("supervision_audit_events")
+}
+
+// ─── نظام الإشراف والتقارير — M3 (ثلاثية الأوقات وأغلفة المحاولات الأوفلاين D-03 / R-02) ───
+
+enum EventClockTrustStatus {
+  TRUSTED
+  CLAMPED_FUTURE
+  CLAMPED_BEFORE_PUBLISH
+  CLAMPED_BACKDATE
+  FALLBACK_SERVER
+}
+
+enum SyncAttemptEnvelopeStatus {
+  OPEN
+  DERIVED
+  EXPIRED
+}
+
+/// غلاف محاولة أوفلاين مستقل ومضمون التكرّر الآمن (Idempotent) لكل (طالب × درس × attempt_uuid)
+model StudentSyncAttemptEnvelope {
+  id                  Int                       @id @default(autoincrement())
+  studentId           Int                       @map("student_id")
+  lessonId            Int                       @map("lesson_id")
+  attemptUuid         String                    @map("attempt_uuid") @db.VarChar(120)
+  questionsRevision   Int                       @map("questions_revision")
+  /// قائمة معرفات الأسئلة المثبّتة خادمياً عند فتح الغلاف (C-01 ب)
+  expectedQuestionIds Int[]                     @map("expected_question_ids")
+  occurredAt          DateTime?                 @map("occurred_at") @db.Timestamptz(3)
+  receivedAt          DateTime                  @default(now()) @map("received_at") @db.Timestamptz(3)
+  effectiveEventAt    DateTime?                 @map("effective_event_at") @db.Timestamptz(3)
+  clockTrustStatus    EventClockTrustStatus?    @map("clock_trust_status")
+  status              SyncAttemptEnvelopeStatus @default(OPEN)
+  derivedResultId     Int?                      @unique @map("derived_result_id")
+  createdAt           DateTime                  @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt           DateTime                  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  student       Student                    @relation("SyncAttemptEnvelopeStudent", fields: [studentId], references: [userId], onDelete: Restrict)
+  lesson        Lesson                     @relation("SyncAttemptEnvelopeLesson", fields: [lessonId], references: [id], onDelete: Restrict)
+  derivedResult StudentLessonResult?       @relation("SyncAttemptEnvelopeResult", fields: [derivedResultId], references: [id], onDelete: Restrict)
+  answers       StudentSyncAttemptAnswer[]
+
+  @@unique([studentId, lessonId, attemptUuid], map: "student_sync_attempt_envelopes_idemp_uidx")
+  @@index([studentId, lessonId, status], map: "student_sync_attempt_envelopes_open_idx")
+  @@index([status, updatedAt], map: "student_sync_attempt_envelopes_cleanup_idx")
+  @@map("student_sync_attempt_envelopes")
+}
+
+/// إجابات كل محاولة معزولة داخل غلافها حتى اشتقاق StudentLessonResult دون تلويث محاولة أخرى
+model StudentSyncAttemptAnswer {
+  envelopeId   Int                        @map("envelope_id")
+  questionId   Int                        @map("question_id")
+  answerValue  String                     @map("answer_value")
+  correctness  String
+  isCorrect    Boolean?                   @map("is_correct")
+  scoreAwarded Float                      @map("score_awarded")
+  createdAt    DateTime                   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime                   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  envelope StudentSyncAttemptEnvelope @relation(fields: [envelopeId], references: [id], onDelete: Restrict)
+  question Question                   @relation("SyncAttemptAnswerQuestion", fields: [questionId], references: [id], onDelete: Restrict)
+
+  @@id([envelopeId, questionId])
+  @@index([questionId], map: "student_sync_attempt_answers_question_idx")
+  @@map("student_sync_attempt_answers")
+}
+
+// ============================================================================
+// نظام الإشراف والتقارير — M4: جداول اللقطات الإحصائية وقائمة المدارس المتأثرة (R-07)
+// ============================================================================
+
+/// لقطة إجمالية لكل طالب في فصل (للوحة المحافظة/المديرية/المدرسة دون فلتر مادة)
+model RptStudentTermSnapshot {
+  schoolId              Int       @map("school_id")
+  yearId                Int       @map("year_id")
+  termId                Int       @map("term_id")
+  studentId             Int       @map("student_id")
+  gradeId               Int       @map("grade_id")
+  sectionId             Int       @map("section_id")
+  hasLoggedIn           Boolean   @map("has_logged_in")
+  dueLessonsCount       Int       @map("due_lessons_count")
+  completedDueCount     Int       @map("completed_due_count")
+  /// NULL عندما dueLessonsCount = 0 (NO_DUE_LESSONS)
+  completionPercent     Decimal?  @map("completion_percent") @db.Decimal(6, 3)
+  evaluatedLessonsCount Int       @map("evaluated_lessons_count")
+  earnedPointsSum       Float     @map("earned_points_sum")
+  totalPointsSum        Float     @map("total_points_sum")
+  /// NULL عندما evaluatedLessonsCount = 0 (NO_RESULTS)
+  understandingPercent  Decimal?  @map("understanding_percent") @db.Decimal(6, 3)
+  lastStudentReceivedAt DateTime? @map("last_student_received_at") @db.Timestamptz(3)
+  aggregatedAt          DateTime  @default(now()) @map("aggregated_at") @db.Timestamptz(3)
+
+  school  School      @relation("RptTermSnapshotSchool", fields: [schoolId], references: [id], onDelete: Restrict)
+  year    Year        @relation(fields: [yearId], references: [id], onDelete: Restrict)
+  term    Term        @relation(fields: [termId], references: [id], onDelete: Restrict)
+  student Student     @relation(fields: [studentId], references: [userId], onDelete: Restrict)
+  grade   SchoolGrade @relation(fields: [gradeId], references: [id], onDelete: Restrict)
+  section Section     @relation(fields: [sectionId], references: [id], onDelete: Restrict)
+
+  @@id([schoolId, yearId, termId, studentId])
+  @@index([schoolId, termId, sectionId], map: "rpt_student_term_school_section_idx")
+  @@index([schoolId, termId, gradeId], map: "rpt_student_term_school_grade_idx")
+  @@index([aggregatedAt], map: "rpt_student_term_agg_idx")
+  @@map("rpt_student_term_snapshots")
+}
+
+/// لقطة على مستوى (الطالب × المادة) لدعم فلتر المادة وتقارير الموجهين بسرعة عالية
+model RptStudentSubjectTermSnapshot {
+  schoolId              Int      @map("school_id")
+  yearId                Int      @map("year_id")
+  termId                Int      @map("term_id")
+  studentId             Int      @map("student_id")
+  subjectId             Int      @map("subject_id")
+  subjectDictionaryId   Int?     @map("subject_dictionary_id")
+  gradeId               Int      @map("grade_id")
+  sectionId             Int      @map("section_id")
+  dueLessonsCount       Int      @map("due_lessons_count")
+  completedDueCount     Int      @map("completed_due_count")
+  completionPercent     Decimal? @map("completion_percent") @db.Decimal(6, 3)
+  evaluatedLessonsCount Int      @map("evaluated_lessons_count")
+  earnedPointsSum       Float    @map("earned_points_sum")
+  totalPointsSum        Float    @map("total_points_sum")
+  understandingPercent  Decimal? @map("understanding_percent") @db.Decimal(6, 3)
+  aggregatedAt          DateTime @default(now()) @map("aggregated_at") @db.Timestamptz(3)
+
+  school  School      @relation("RptSubjectSnapshotSchool", fields: [schoolId], references: [id], onDelete: Restrict)
+  year    Year        @relation(fields: [yearId], references: [id], onDelete: Restrict)
+  term    Term        @relation(fields: [termId], references: [id], onDelete: Restrict)
+  student Student     @relation(fields: [studentId], references: [userId], onDelete: Restrict)
+  subject Subject     @relation(fields: [subjectId], references: [id], onDelete: Restrict)
+  grade   SchoolGrade @relation(fields: [gradeId], references: [id], onDelete: Restrict)
+  section Section     @relation(fields: [sectionId], references: [id], onDelete: Restrict)
+
+  @@id([schoolId, yearId, termId, studentId, subjectId])
+  @@index([schoolId, termId, subjectDictionaryId], map: "rpt_student_subj_school_dict_idx")
+  @@index([schoolId, termId, subjectId, sectionId], map: "rpt_student_subj_school_subj_sec_idx")
+  @@map("rpt_student_subject_term_snapshots")
+}
+
+/// قائمة المدارس/الفصول المتأثرة بحدث نشر أو إكمال أو مزامنة متأخرة (Dirty Queue)
+model RptDirtySchoolTerm {
+  schoolId      Int      @map("school_id")
+  yearId        Int      @map("year_id")
+  termId        Int      @map("term_id")
+  firstMarkedAt DateTime @default(now()) @map("first_marked_at") @db.Timestamptz(3)
+  lastMarkedAt  DateTime @default(now()) @map("last_marked_at") @db.Timestamptz(3)
+  reason        String   @db.VarChar(40)
+
+  school School @relation("RptDirtySchool", fields: [schoolId], references: [id], onDelete: Restrict)
+  year   Year   @relation(fields: [yearId], references: [id], onDelete: Restrict)
+  term   Term   @relation(fields: [termId], references: [id], onDelete: Restrict)
+
+  @@id([schoolId, yearId, termId])
+  @@index([lastMarkedAt], map: "rpt_dirty_school_terms_marked_idx")
+  @@map("rpt_dirty_school_terms")
+}
+
+enum SupervisionPdfJobStatus {
+  PENDING
+  RUNNING
+  READY
+  FAILED
+}
+
+/// مهام تصدير تقارير PDF غير المتزامنة (تخزين مشترك دائم في PostgreSQL عبر إعادة التشغيل وتعدد العمليات)
+model SupervisionPdfExportJob {
+  id               Int                           @id @default(autoincrement())
+  jobUuid          String                        @unique @default(uuid()) @map("job_uuid")
+  ownerAccountKind SupervisionSessionAccountKind @map("owner_account_kind")
+  ownerUserId      Int                           @map("owner_user_id")
+  reportType       String                        @map("report_type") @db.VarChar(40)
+  status           SupervisionPdfJobStatus       @default(PENDING)
+  rowCount         Int                           @default(0) @map("row_count")
+  fileName         String                        @map("file_name") @db.VarChar(200)
+  storageKey       String?                       @map("storage_key") @db.VarChar(255)
+  errorMessage     String?                       @map("error_message") @db.VarChar(500)
+  createdAt        DateTime                      @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime                      @updatedAt @map("updated_at") @db.Timestamptz(3)
+  expiresAt        DateTime                      @map("expires_at") @db.Timestamptz(3)
+
+  @@index([ownerAccountKind, ownerUserId, createdAt], map: "supervision_pdf_jobs_owner_idx")
+  @@index([status, expiresAt], map: "supervision_pdf_jobs_status_exp_idx")
+  @@index([expiresAt], map: "supervision_pdf_jobs_exp_idx")
+  @@map("supervision_pdf_export_jobs")
 }

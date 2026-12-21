@@ -274,6 +274,15 @@ export class SchoolsService {
             where: { userId: existingManagerId, revokedAt: null },
             data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
           });
+          if (
+            tx.supervisionAuthSession &&
+            typeof tx.supervisionAuthSession.updateMany === 'function'
+          ) {
+            await tx.supervisionAuthSession.updateMany({
+              where: { schoolUserId: existingManagerId, revokedAt: null },
+              data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
+            });
+          }
           if (tx.userDevice && typeof tx.userDevice.updateMany === 'function') {
             await tx.userDevice.updateMany({
               where: { userId: existingManagerId, pushToken: { not: null } },
@@ -335,6 +344,15 @@ export class SchoolsService {
         where: { userId: manager.id, revokedAt: null },
         data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
       });
+      if (
+        tx.supervisionAuthSession &&
+        typeof tx.supervisionAuthSession.updateMany === 'function'
+      ) {
+        await tx.supervisionAuthSession.updateMany({
+          where: { schoolUserId: manager.id, revokedAt: null },
+          data: { revokedAt: new Date(), revokeReason: 'PASSWORD_CHANGED' },
+        });
+      }
       if (tx.userDevice && typeof tx.userDevice.updateMany === 'function') {
         await tx.userDevice.updateMany({
           where: { userId: manager.id, pushToken: { not: null } },
