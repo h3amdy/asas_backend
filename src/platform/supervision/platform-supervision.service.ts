@@ -10,6 +10,7 @@ import { randomBytes } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SupervisionAuditService } from '../../supervision/audit/supervision-audit.service';
 import { CreateSupervisionUserDto } from './dto/create-supervision-user.dto';
+import { ResetSupervisionUserPasswordDto } from './dto/reset-supervision-user-password.dto';
 import { UpdateSupervisionUserDto } from './dto/update-supervision-user.dto';
 import { UpdateSchoolSupervisionProfileDto } from './dto/update-school-supervision-profile.dto';
 import { SupervisionRole, UserType } from '@prisma/client';
@@ -399,6 +400,89 @@ export class PlatformSupervisionService {
       authorizationVersion: updated.authorizationVersion,
       province: updated.province,
       district: updated.district,
+    };
+  }
+
+  async resetUserPassword(
+    platformUserUuid: string,
+    targetUuid: string,
+    dto?: ResetSupervisionUserPasswordDto,
+    requestId?: string,
+  ) {
+    const adminId = await this.resolvePlatformAdminId(platformUserUuid);
+    const existing = await this.prisma.supervisionUser.findUnique({
+      where: { uuid: targetUuid },
+    });
+    if (!existing || existing.isDeleted) {
+      throw new NotFoundException('الحساب الإشرافي غير موجود');
+    }
+
+    const customPassword = dto?.initialPassword?.trim() || '';
+    const tempPassword = customPassword || generateStrongTempPassword();
+    const passwordHash = await bcrypt.hash(tempPassword, 10);
+    const now = new Date();
+
+    const { user, sessionsRevokedCount } = await this.prisma.$transaction(
+      async (tx) => {
+        const updatedUser = await tx.supervisionUser.update({
+          where: { id: existing.id },
+          data: {
+            passwordHash,
+            mustChangePassword: true,
+            authorizationVersion: { increment: 1 },
+          },
+          include: {
+            province: { select: { id: true, name: true } },
+            district: { select: { id: true, name: true } },
+          },
+        });
+
+        const revoked = await tx.supervisionAuthSession.updateMany({
+          where: { supervisionUserId: existing.id, revokedAt: null },
+          data: { revokedAt: now, revokeReason: 'PASSWORD_CHANGED' },
+        });
+
+        await this.audit.recordTx(tx, {
+          actorType: 'PLATFORM_ADMIN',
+          actorId: adminId,
+          action: 'SUPERVISION_USER_PASSWORD_RESET',
+          targetType: 'SUPERVISION_USER',
+          targetId: updatedUser.uuid,
+          provinceId: updatedUser.provinceId,
+          districtId: updatedUser.districtId,
+          result: 'SUCCESS',
+          requestId,
+          afterSafe: {
+            username: updatedUser.username,
+            role: updatedUser.role,
+            mustChangePassword: true,
+            sessionsRevokedCount: revoked.count,
+            generatedAutomatically: customPassword.length === 0,
+          },
+        });
+
+        return { user: updatedUser, sessionsRevokedCount: revoked.count };
+      },
+    );
+
+    return {
+      user: {
+        uuid: user.uuid,
+        username: user.username,
+        name: user.name,
+        jobTitle: user.jobTitle,
+        role: user.role,
+        email: user.email,
+        phone: user.phone,
+        isActive: user.isActive,
+        mustChangePassword: user.mustChangePassword,
+        province: user.province,
+        district: user.district,
+      },
+      // تُعاد كلمة المرور المؤقتة مرة واحدة فقط مع Cache-Control: no-store ولا تُحفظ في سجل التدقيق
+      temporaryPassword: tempPassword,
+      mustChangePassword: true,
+      sessionsRevokedCount,
     };
   }
 

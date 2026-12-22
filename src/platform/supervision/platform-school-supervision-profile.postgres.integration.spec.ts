@@ -1,6 +1,7 @@
 // src/platform/supervision/platform-school-supervision-profile.postgres.integration.spec.ts
 import 'dotenv/config';
 import { BadRequestException } from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
 import { AppType, SchoolSector } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
@@ -322,5 +323,79 @@ describe('Platform School Supervision Profile, Mandatory Create Audit, Decoupled
     expect(listed.items).toHaveLength(1);
     expect(listed.items[0].activeAssignmentsCount).toBe(0);
     expect(listed.items[0].assignmentStatus).toBe('AWAITING_ASSIGNMENT');
+  });
+
+  it('resets a supervision user password, revokes active sessions, forces password change, and audits without storing any password/hash', async () => {
+    const created = await platformSupervisionService.createUser(
+      platformAdminUuid,
+      {
+        username: `dir_reset_${runId}`,
+        name: 'مدير تجربة إعادة التعيين',
+        jobTitle: 'مدير عام التربية',
+        role: 'PROVINCE_EDUCATION_DIRECTOR',
+        provinceId,
+      },
+      `req_dir_create_${runId}`,
+    );
+    createdSupervisionUserUuids.push(created.user.uuid);
+
+    const dbUserBefore = await prisma.supervisionUser.findUniqueOrThrow({
+      where: { uuid: created.user.uuid },
+    });
+    const session = await prisma.supervisionAuthSession.create({
+      data: {
+        accountKind: 'OFFICIAL',
+        supervisionUser: { connect: { id: dbUserBefore.id } },
+        refreshTokenHash: `rt_hash_${runId}`,
+        expiresAt: new Date(Date.now() + 3600_000),
+      },
+    });
+
+    const resetRes = await platformSupervisionService.resetUserPassword(
+      platformAdminUuid,
+      created.user.uuid,
+      {},
+      `req_dir_reset_${runId}`,
+    );
+    expect(resetRes.temporaryPassword).toBeTruthy();
+    expect(resetRes.temporaryPassword).not.toBe(created.temporaryPassword);
+    expect(resetRes.mustChangePassword).toBe(true);
+    expect(resetRes.sessionsRevokedCount).toBe(1);
+
+    const dbUserAfter = await prisma.supervisionUser.findUniqueOrThrow({
+      where: { uuid: created.user.uuid },
+    });
+    expect(dbUserAfter.mustChangePassword).toBe(true);
+    expect(dbUserAfter.authorizationVersion).toBe(
+      dbUserBefore.authorizationVersion + 1,
+    );
+    expect(
+      await bcrypt.compare(resetRes.temporaryPassword, dbUserAfter.passwordHash),
+    ).toBe(true);
+    expect(
+      await bcrypt.compare(created.temporaryPassword, dbUserAfter.passwordHash),
+    ).toBe(false);
+
+    const sessionAfter = await prisma.supervisionAuthSession.findUniqueOrThrow({
+      where: { id: session.id },
+    });
+    expect(sessionAfter.revokedAt).not.toBeNull();
+    expect(sessionAfter.revokeReason).toBe('PASSWORD_CHANGED');
+
+    const auditEv = await prisma.supervisionAuditEvent.findFirst({
+      where: {
+        targetId: created.user.uuid,
+        requestId: `req_dir_reset_${runId}`,
+        action: 'SUPERVISION_USER_PASSWORD_RESET',
+      },
+    });
+    expect(auditEv).not.toBeNull();
+    const serializedAudit = JSON.stringify(auditEv, (_k, v) =>
+      typeof v === 'bigint' ? v.toString() : v,
+    );
+    expect(serializedAudit).not.toContain(resetRes.temporaryPassword);
+    expect(serializedAudit).not.toContain(dbUserAfter.passwordHash);
+    expect((auditEv!.afterSafe as any)?.sessionsRevokedCount).toBe(1);
+    expect((auditEv!.afterSafe as any)?.generatedAutomatically).toBe(true);
   });
 });

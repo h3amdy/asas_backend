@@ -18,6 +18,7 @@ import { PlatformAdminGuard } from '../auth/guards/platform-admin.guard';
 import { SupervisionAuditService } from '../../supervision/audit/supervision-audit.service';
 import { PlatformSupervisionService } from './platform-supervision.service';
 import { CreateSupervisionUserDto } from './dto/create-supervision-user.dto';
+import { ResetSupervisionUserPasswordDto } from './dto/reset-supervision-user-password.dto';
 import { UpdateSupervisionUserDto } from './dto/update-supervision-user.dto';
 import { UpdateSchoolSupervisionProfileDto } from './dto/update-school-supervision-profile.dto';
 
@@ -65,6 +66,18 @@ export class PlatformSupervisionController {
   ) {
     const requestId = String(req.headers['x-request-id'] || '') || undefined;
     return this.service.updateUser(req.user.sub, uuid, dto, requestId);
+  }
+
+  @Post('supervision/users/:uuid/reset-password')
+  async resetUserPassword(
+    @Req() req: Request & { user: { sub: string } },
+    @Param('uuid') uuid: string,
+    @Body() dto: ResetSupervisionUserPasswordDto,
+    @Res({ passthrough: true }) res: Response,
+  ) {
+    res.setHeader('Cache-Control', 'no-store');
+    const requestId = String(req.headers['x-request-id'] || '') || undefined;
+    return this.service.resetUserPassword(req.user.sub, uuid, dto, requestId);
   }
 
   @Get('supervision/geography')
