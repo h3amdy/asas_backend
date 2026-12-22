@@ -129,8 +129,13 @@ export class SupervisionSnapshotsService {
         `;
 
         // 2) بناء لقطة (الطالب × المادة) أولاً وفق Reporting Data Spec v1.3 (§5.3 & §5.5)
+        // تحسين أداء حرج:
+        // - قيادة القراءة من active_students لاستغلال فهارس student_id (slp_student_eff_comp_idx و slr_latest_attempt_idx)
+        //   بدلاً من فحص كامل لجدول student_lesson_results (لا يوجد عليه فهرس على lesson_id).
+        // - دمج المستحق والإكمال والفهم عبر UNION ALL + HashAggregate GROUP BY بدلاً من LEFT JOIN
+        //   لتفادي خطة Nested Loop المكلفة عند انخفاض تقدير عدد الصفوف في مخطّط PostgreSQL.
         const subjectInserted = await tx.$executeRaw`
-          WITH active_students AS (
+          WITH active_students AS MATERIALIZED (
             SELECT
               e.student_id,
               e.grade_id,
@@ -145,74 +150,99 @@ export class SupervisionSnapshotsService {
               AND e.status = 'ACTIVE'
               AND e.is_deleted = false
           ),
-          due_lessons AS (
+          section_lessons AS MATERIALIZED (
             SELECT
-              as_stu.student_id,
-              as_stu.grade_id,
-              as_stu.section_id,
+              lt.section_id,
               l.subject_id,
               sub.dictionary_id AS subject_dictionary_id,
               lt.lesson_id,
               lt.published_at
-            FROM active_students as_stu
-            JOIN lesson_targets lt ON lt.section_id = as_stu.section_id
-            JOIN lessons l ON l.id = lt.lesson_id
+            FROM lessons l
             JOIN lesson_templates tpl ON tpl.id = l.template_id
             JOIN subjects sub ON sub.id = l.subject_id
-            WHERE lt.published_at IS NOT NULL
-              AND lt.published_at < ${effectiveCutoff}
-              AND l.school_id = ${schoolId}
+            JOIN lesson_targets lt ON lt.lesson_id = l.id
+            WHERE l.school_id = ${schoolId}
               AND l.year_id = ${yearId}
               AND l.term_id = ${termId}
               AND l.is_deleted = false
               AND l.is_active = true
               AND tpl.is_deleted = false
+              AND lt.published_at IS NOT NULL
+              AND lt.published_at < ${effectiveCutoff}
           ),
-          due_and_completed AS (
+          due_by_section_subject AS MATERIALIZED (
             SELECT
-              d.student_id,
-              d.grade_id,
-              d.section_id,
-              d.subject_id,
-              d.subject_dictionary_id,
-              COUNT(*)::int AS due_lessons_count,
-              COUNT(*) FILTER (
-                WHERE p.id IS NOT NULL
-              )::int AS completed_due_count
-            FROM due_lessons d
-            LEFT JOIN student_lesson_progress p
-              ON p.student_id = d.student_id
-             AND p.lesson_id = d.lesson_id
+              section_id,
+              subject_id,
+              subject_dictionary_id,
+              COUNT(*)::int AS due_lessons_count
+            FROM section_lessons
+            GROUP BY section_id, subject_id, subject_dictionary_id
+          ),
+          student_progress AS MATERIALIZED (
+            SELECT
+              p.student_id,
+              as_stu.section_id,
+              p.lesson_id,
+              p.effective_completed_at
+            FROM active_students as_stu
+            JOIN student_lesson_progress p
+              ON p.student_id = as_stu.student_id
              AND p.is_deleted = false
              AND p.status = 'COMPLETED'
-             AND p.effective_completed_at >= d.published_at
              AND p.effective_completed_at < ${effectiveCutoff}
-            GROUP BY d.student_id, d.grade_id, d.section_id, d.subject_id, d.subject_dictionary_id
           ),
-          latest_attempts AS (
-            SELECT DISTINCT ON (r.student_id, r.lesson_id)
+          completed_by_student_subject AS MATERIALIZED (
+            SELECT
+              sp.student_id,
+              sl.subject_id,
+              COUNT(*)::int AS completed_due_count
+            FROM student_progress sp
+            JOIN section_lessons sl
+              ON sl.lesson_id = sp.lesson_id
+             AND sl.section_id = sp.section_id
+             AND sp.effective_completed_at >= sl.published_at
+            GROUP BY sp.student_id, sl.subject_id
+          ),
+          student_results AS MATERIALIZED (
+            SELECT
+              r.id,
               r.student_id,
-              d.subject_id,
+              as_stu.section_id,
               r.lesson_id,
               r.earned_points,
-              r.total_points
-            FROM due_lessons d
+              r.total_points,
+              r.effective_event_at,
+              r.accepted_at,
+              r.version
+            FROM active_students as_stu
             JOIN student_lesson_results r
-              ON r.student_id = d.student_id
-             AND r.lesson_id = d.lesson_id
-            WHERE r.is_deleted = false
-              AND r.total_points > 0
-              AND r.effective_event_at >= d.published_at
-              AND r.effective_event_at < ${effectiveCutoff}
-            ORDER BY
-              r.student_id,
-              r.lesson_id,
-              r.effective_event_at DESC,
-              r.accepted_at DESC,
-              r.version DESC,
-              r.id DESC
+              ON r.student_id = as_stu.student_id
+             AND r.is_deleted = false
+             AND r.total_points > 0
+             AND r.effective_event_at < ${effectiveCutoff}
           ),
-          understanding_by_subject AS (
+          latest_attempts AS (
+            SELECT DISTINCT ON (sr.student_id, sr.lesson_id)
+              sr.student_id,
+              sl.subject_id,
+              sr.lesson_id,
+              sr.earned_points,
+              sr.total_points
+            FROM student_results sr
+            JOIN section_lessons sl
+              ON sl.lesson_id = sr.lesson_id
+             AND sl.section_id = sr.section_id
+             AND sr.effective_event_at >= sl.published_at
+            ORDER BY
+              sr.student_id,
+              sr.lesson_id,
+              sr.effective_event_at DESC,
+              sr.accepted_at DESC,
+              sr.version DESC,
+              sr.id DESC
+          ),
+          understanding_by_subject AS MATERIALIZED (
             SELECT
               student_id,
               subject_id,
@@ -221,6 +251,64 @@ export class SupervisionSnapshotsService {
               COALESCE(SUM(total_points), 0)::double precision AS total_points_sum
             FROM latest_attempts
             GROUP BY student_id, subject_id
+          ),
+          combined_metrics AS (
+            SELECT
+              as_stu.student_id,
+              ds.subject_id,
+              ds.subject_dictionary_id,
+              as_stu.grade_id,
+              as_stu.section_id,
+              ds.due_lessons_count,
+              0::int AS completed_due_count,
+              0::int AS evaluated_lessons_count,
+              0::double precision AS earned_points_sum,
+              0::double precision AS total_points_sum
+            FROM active_students as_stu
+            JOIN due_by_section_subject ds
+              ON ds.section_id = as_stu.section_id
+            UNION ALL
+            SELECT
+              c.student_id,
+              c.subject_id,
+              NULL::int,
+              NULL::int,
+              NULL::int,
+              0::int,
+              c.completed_due_count,
+              0::int,
+              0::double precision,
+              0::double precision
+            FROM completed_by_student_subject c
+            UNION ALL
+            SELECT
+              u.student_id,
+              u.subject_id,
+              NULL::int,
+              NULL::int,
+              NULL::int,
+              0::int,
+              0::int,
+              u.evaluated_lessons_count,
+              u.earned_points_sum,
+              u.total_points_sum
+            FROM understanding_by_subject u
+          ),
+          merged_metrics AS (
+            SELECT
+              student_id,
+              subject_id,
+              MAX(subject_dictionary_id) AS subject_dictionary_id,
+              MAX(grade_id) AS grade_id,
+              MAX(section_id) AS section_id,
+              SUM(due_lessons_count)::int AS due_lessons_count,
+              SUM(completed_due_count)::int AS completed_due_count,
+              SUM(evaluated_lessons_count)::int AS evaluated_lessons_count,
+              SUM(earned_points_sum)::double precision AS earned_points_sum,
+              SUM(total_points_sum)::double precision AS total_points_sum
+            FROM combined_metrics
+            GROUP BY student_id, subject_id
+            HAVING SUM(due_lessons_count) > 0
           )
           INSERT INTO rpt_student_subject_term_snapshots (
             school_id, year_id, term_id, student_id, subject_id, subject_dictionary_id,
@@ -233,34 +321,31 @@ export class SupervisionSnapshotsService {
             ${schoolId},
             ${yearId},
             ${termId},
-            dc.student_id,
-            dc.subject_id,
-            dc.subject_dictionary_id,
-            dc.grade_id,
-            dc.section_id,
-            dc.due_lessons_count,
-            dc.completed_due_count,
+            m.student_id,
+            m.subject_id,
+            m.subject_dictionary_id,
+            m.grade_id,
+            m.section_id,
+            m.due_lessons_count,
+            m.completed_due_count,
             CASE
-              WHEN dc.due_lessons_count = 0 THEN NULL
-              ELSE LEAST(100.000, GREATEST(0.000, ROUND((dc.completed_due_count::numeric / dc.due_lessons_count::numeric) * 100.0, 3)))
+              WHEN m.due_lessons_count = 0 THEN NULL
+              ELSE LEAST(100.000, GREATEST(0.000, ROUND((m.completed_due_count::numeric / m.due_lessons_count::numeric) * 100.0, 3)))
             END AS completion_percent,
-            COALESCE(u.evaluated_lessons_count, 0),
-            COALESCE(u.earned_points_sum, 0),
-            COALESCE(u.total_points_sum, 0),
+            m.evaluated_lessons_count,
+            m.earned_points_sum,
+            m.total_points_sum,
             CASE
-              WHEN COALESCE(u.evaluated_lessons_count, 0) = 0 OR COALESCE(u.total_points_sum, 0) <= 0 THEN NULL
-              ELSE LEAST(100.000, GREATEST(0.000, ROUND((u.earned_points_sum::numeric / u.total_points_sum::numeric) * 100.0, 3)))
+              WHEN m.evaluated_lessons_count = 0 OR m.total_points_sum <= 0 THEN NULL
+              ELSE LEAST(100.000, GREATEST(0.000, ROUND((m.earned_points_sum::numeric / m.total_points_sum::numeric) * 100.0, 3)))
             END AS understanding_percent,
             ${aggregatedAt}
-          FROM due_and_completed dc
-          LEFT JOIN understanding_by_subject u
-            ON u.student_id = dc.student_id
-           AND u.subject_id = dc.subject_id
+          FROM merged_metrics m
         `;
 
         // 3) بناء اللقطة الإجمالية للطالب في الفصل (شاملة الطلاب الذين due_lessons_count = 0 مع completion_percent = NULL)
         const termInserted = await tx.$executeRaw`
-          WITH active_students AS (
+          WITH active_students AS MATERIALIZED (
             SELECT
               e.student_id,
               e.grade_id,
@@ -276,7 +361,14 @@ export class SupervisionSnapshotsService {
               AND e.status = 'ACTIVE'
               AND e.is_deleted = false
           ),
-          per_student_agg AS (
+          school_lessons AS MATERIALIZED (
+            SELECT l.id
+            FROM lessons l
+            WHERE l.school_id = ${schoolId}
+              AND l.year_id = ${yearId}
+              AND l.term_id = ${termId}
+          ),
+          per_student_agg AS MATERIALIZED (
             SELECT
               student_id,
               SUM(due_lessons_count)::int AS due_lessons_count,
@@ -288,30 +380,95 @@ export class SupervisionSnapshotsService {
             WHERE school_id = ${schoolId} AND year_id = ${yearId} AND term_id = ${termId}
             GROUP BY student_id
           ),
-          last_sync AS (
+          student_prog_sync AS MATERIALIZED (
+            SELECT p.student_id, p.lesson_id, p.received_at
+            FROM active_students as_stu
+            JOIN student_lesson_progress p
+              ON p.student_id = as_stu.student_id
+             AND p.is_deleted = false
+             AND p.received_at IS NOT NULL
+          ),
+          student_res_sync AS MATERIALIZED (
+            SELECT r.student_id, r.lesson_id, r.received_at
+            FROM active_students as_stu
+            JOIN student_lesson_results r
+              ON r.student_id = as_stu.student_id
+             AND r.is_deleted = false
+             AND r.received_at IS NOT NULL
+          ),
+          last_sync AS MATERIALIZED (
             SELECT
               stu_id AS student_id,
               MAX(rec_at) AS last_student_received_at
             FROM (
-              SELECT p.student_id AS stu_id, p.received_at AS rec_at
-              FROM student_lesson_progress p
-              JOIN lessons l ON l.id = p.lesson_id
-              WHERE l.school_id = ${schoolId}
-                AND l.year_id = ${yearId}
-                AND l.term_id = ${termId}
-                AND p.is_deleted = false
-                AND p.received_at IS NOT NULL
+              SELECT sp.student_id AS stu_id, sp.received_at AS rec_at
+              FROM student_prog_sync sp
+              JOIN school_lessons l ON l.id = sp.lesson_id
               UNION ALL
-              SELECT r.student_id AS stu_id, r.received_at AS rec_at
-              FROM student_lesson_results r
-              JOIN lessons l ON l.id = r.lesson_id
-              WHERE l.school_id = ${schoolId}
-                AND l.year_id = ${yearId}
-                AND l.term_id = ${termId}
-                AND r.is_deleted = false
-                AND r.received_at IS NOT NULL
+              SELECT sr.student_id AS stu_id, sr.received_at AS rec_at
+              FROM student_res_sync sr
+              JOIN school_lessons l ON l.id = sr.lesson_id
             ) combined
             GROUP BY stu_id
+          ),
+          term_combined AS (
+            SELECT
+              as_stu.student_id,
+              as_stu.grade_id,
+              as_stu.section_id,
+              as_stu.has_logged_in,
+              0::int AS due_lessons_count,
+              0::int AS completed_due_count,
+              0::int AS evaluated_lessons_count,
+              0::double precision AS earned_points_sum,
+              0::double precision AS total_points_sum,
+              NULL::timestamptz AS last_student_received_at,
+              1::int AS is_active_student
+            FROM active_students as_stu
+            UNION ALL
+            SELECT
+              agg.student_id,
+              NULL::int,
+              NULL::int,
+              NULL::boolean,
+              agg.due_lessons_count,
+              agg.completed_due_count,
+              agg.evaluated_lessons_count,
+              agg.earned_points_sum,
+              agg.total_points_sum,
+              NULL::timestamptz,
+              0::int
+            FROM per_student_agg agg
+            UNION ALL
+            SELECT
+              ls.student_id,
+              NULL::int,
+              NULL::int,
+              NULL::boolean,
+              0::int,
+              0::int,
+              0::int,
+              0::double precision,
+              0::double precision,
+              ls.last_student_received_at,
+              0::int
+            FROM last_sync ls
+          ),
+          term_merged AS (
+            SELECT
+              student_id,
+              MAX(grade_id) AS grade_id,
+              MAX(section_id) AS section_id,
+              BOOL_OR(COALESCE(has_logged_in, false)) AS has_logged_in,
+              SUM(due_lessons_count)::int AS due_lessons_count,
+              SUM(completed_due_count)::int AS completed_due_count,
+              SUM(evaluated_lessons_count)::int AS evaluated_lessons_count,
+              SUM(earned_points_sum)::double precision AS earned_points_sum,
+              SUM(total_points_sum)::double precision AS total_points_sum,
+              MAX(last_student_received_at) AS last_student_received_at
+            FROM term_combined
+            GROUP BY student_id
+            HAVING MAX(is_active_student) = 1
           )
           INSERT INTO rpt_student_term_snapshots (
             school_id, year_id, term_id, student_id, grade_id, section_id,
@@ -323,28 +480,26 @@ export class SupervisionSnapshotsService {
             ${schoolId},
             ${yearId},
             ${termId},
-            as_stu.student_id,
-            as_stu.grade_id,
-            as_stu.section_id,
-            as_stu.has_logged_in,
-            COALESCE(agg.due_lessons_count, 0),
-            COALESCE(agg.completed_due_count, 0),
+            tm.student_id,
+            tm.grade_id,
+            tm.section_id,
+            tm.has_logged_in,
+            tm.due_lessons_count,
+            tm.completed_due_count,
             CASE
-              WHEN COALESCE(agg.due_lessons_count, 0) = 0 THEN NULL
-              ELSE LEAST(100.000, GREATEST(0.000, ROUND((agg.completed_due_count::numeric / agg.due_lessons_count::numeric) * 100.0, 3)))
+              WHEN tm.due_lessons_count = 0 THEN NULL
+              ELSE LEAST(100.000, GREATEST(0.000, ROUND((tm.completed_due_count::numeric / tm.due_lessons_count::numeric) * 100.0, 3)))
             END AS completion_percent,
-            COALESCE(agg.evaluated_lessons_count, 0),
-            COALESCE(agg.earned_points_sum, 0),
-            COALESCE(agg.total_points_sum, 0),
+            tm.evaluated_lessons_count,
+            tm.earned_points_sum,
+            tm.total_points_sum,
             CASE
-              WHEN COALESCE(agg.evaluated_lessons_count, 0) = 0 OR COALESCE(agg.total_points_sum, 0) <= 0 THEN NULL
-              ELSE LEAST(100.000, GREATEST(0.000, ROUND((agg.earned_points_sum::numeric / agg.total_points_sum::numeric) * 100.0, 3)))
+              WHEN tm.evaluated_lessons_count = 0 OR tm.total_points_sum <= 0 THEN NULL
+              ELSE LEAST(100.000, GREATEST(0.000, ROUND((tm.earned_points_sum::numeric / tm.total_points_sum::numeric) * 100.0, 3)))
             END AS understanding_percent,
-            ls.last_student_received_at,
+            tm.last_student_received_at,
             ${aggregatedAt}
-          FROM active_students as_stu
-          LEFT JOIN per_student_agg agg ON agg.student_id = as_stu.student_id
-          LEFT JOIN last_sync ls ON ls.student_id = as_stu.student_id
+          FROM term_merged tm
         `;
 
         if (hooks?.onBeforeDirtyDelete) {
