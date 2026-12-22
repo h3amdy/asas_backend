@@ -8,7 +8,7 @@ import { SchoolsService } from '../../owner/schools/schools.service';
 import { SupervisionAuditService } from '../../supervision/audit/supervision-audit.service';
 import { PlatformSupervisionService } from './platform-supervision.service';
 
-describe('Platform School Supervision Profile, Mandatory Create Audit, 100% Coverage Readiness & Supervisor Status (PostgreSQL)', () => {
+describe('Platform School Supervision Profile, Mandatory Create Audit, Decoupled Delivery Approval & Supervisor Status (PostgreSQL)', () => {
   let prisma: PrismaService;
   let schoolsService: SchoolsService;
   let platformSupervisionService: PlatformSupervisionService;
@@ -107,7 +107,7 @@ describe('Platform School Supervision Profile, Mandatory Create Audit, 100% Cove
     expect(leaked).toBeNull();
   });
 
-  it('always audits school creation unconditionally (even without district/sector), blocks unaudited edits, and enforces 100% student enrollment coverage + delivery attestation', async () => {
+  it('always audits school creation unconditionally, blocks unaudited edits, blocks delivery approval with 0 students, and allows delivery approval at partial coverage without district/sector while recording coverage metrics in audit', async () => {
     // 1) Create school WITHOUT district/sector -> still creates SCHOOL_CREATED audit unconditionally
     const bare = await schoolsService.create(
       { name: `BareSchool_${runId}`, appType: AppType.PUBLIC },
@@ -123,6 +123,127 @@ describe('Platform School Supervision Profile, Mandatory Create Audit, 100% Cove
       },
     });
     expect(bareAudit).not.toBeNull();
+
+    // 1b) With 0 active student accounts -> eligibleForApproval=false and approval MUST be rejected
+    const zeroProfile =
+      await platformSupervisionService.getSchoolSupervisionProfile(bare.uuid);
+    expect(zeroProfile.readiness.totalStudentAccounts).toBe(0);
+    expect(zeroProfile.readiness.eligibleForApproval).toBe(false);
+    await expect(
+      platformSupervisionService.updateSchoolSupervisionProfile(
+        platformAdminUuid,
+        bare.uuid,
+        {
+          studentAccountsReadyAt: new Date().toISOString(),
+          confirmCredentialsDelivered: true,
+        },
+        `req_fail_zero_students_${runId}`,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // 1c) Add TWO active students to bare school (NO district, NO sector, NO principal) and enroll ONLY ONE (50% coverage)
+    const bareBaseCode = 9700000 + Math.floor(Math.random() * 100000);
+    const bareYear = await prisma.year.create({
+      data: { schoolId: bare.id, name: `YB_${runId}`, isCurrent: true },
+    });
+    const bareGrade = await prisma.schoolGrade.create({
+      data: { schoolId: bare.id, displayName: 'GB1', sortOrder: 1 },
+    });
+    const bareSection = await prisma.section.create({
+      data: { gradeId: bareGrade.id, name: 'A', orderIndex: 1 },
+    });
+    const bareStudent1 = await prisma.user.create({
+      data: {
+        schoolId: bare.id,
+        userType: 'STUDENT',
+        code: bareBaseCode + 1,
+        name: `BareStudent1 ${runId}`,
+        passwordHash: 'hash',
+        isActive: true,
+        isDeleted: false,
+      },
+    });
+    await prisma.student.create({ data: { userId: bareStudent1.id } });
+    await prisma.studentEnrollment.create({
+      data: {
+        studentId: bareStudent1.id,
+        yearId: bareYear.id,
+        gradeId: bareGrade.id,
+        sectionId: bareSection.id,
+        status: 'ACTIVE',
+        isCurrent: true,
+      },
+    });
+    const bareStudent2 = await prisma.user.create({
+      data: {
+        schoolId: bare.id,
+        userType: 'STUDENT',
+        code: bareBaseCode + 2,
+        name: `BareStudent2 ${runId}`,
+        passwordHash: 'hash',
+        isActive: true,
+        isDeleted: false,
+      },
+    });
+    await prisma.student.create({ data: { userId: bareStudent2.id } });
+
+    // Profile shows partial 50% coverage warning + independent profile indicators false, yet eligibleForApproval=true
+    const partialProfile =
+      await platformSupervisionService.getSchoolSupervisionProfile(bare.uuid);
+    expect(partialProfile.readiness.totalStudentAccounts).toBe(2);
+    expect(partialProfile.readiness.activeEnrolledStudentsCount).toBe(1);
+    expect(partialProfile.readiness.unenrolledStudentAccounts).toBe(1);
+    expect(partialProfile.readiness.enrollmentCoveragePercent).toBe(50);
+    expect(partialProfile.readiness.requiredEnrollmentCoveragePercent).toBeNull();
+    expect(partialProfile.readiness.criteria.districtLinked).toBe(false);
+    expect(partialProfile.readiness.criteria.sectorSet).toBe(false);
+    expect(partialProfile.readiness.criteria.fullEnrollmentCoverage).toBe(false);
+    expect(partialProfile.readiness.warnings.length).toBeGreaterThan(0);
+    expect(partialProfile.readiness.eligibleForApproval).toBe(true);
+
+    // Still rejected if delivery attestation is missing/false
+    await expect(
+      platformSupervisionService.updateSchoolSupervisionProfile(
+        platformAdminUuid,
+        bare.uuid,
+        {
+          studentAccountsReadyAt: new Date().toISOString(),
+          confirmCredentialsDelivered: false,
+        },
+        `req_fail_no_attest_${runId}`,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // SUCCEEDS at 50% coverage WITHOUT district/sector when confirmCredentialsDelivered=true, and records counts + % in audit
+    const partialApproved =
+      await platformSupervisionService.updateSchoolSupervisionProfile(
+        platformAdminUuid,
+        bare.uuid,
+        {
+          studentAccountsReadyAt: new Date().toISOString(),
+          confirmCredentialsDelivered: true,
+        },
+        `req_ready_50pct_${runId}`,
+      );
+    expect(partialApproved.studentAccountsReadyAt).not.toBeNull();
+    expect(partialApproved.readiness.enrollmentCoveragePercent).toBe(50);
+    expect(partialApproved.readiness.unenrolledStudentAccounts).toBe(1);
+
+    const partialAudit = await prisma.supervisionAuditEvent.findFirst({
+      where: {
+        targetId: bare.uuid,
+        requestId: `req_ready_50pct_${runId}`,
+        action: 'SCHOOL_SUPERVISION_PROFILE_UPDATED',
+      },
+    });
+    expect(partialAudit).not.toBeNull();
+    expect((partialAudit!.afterSafe as any)?.deliveryAttested).toBe(true);
+    expect((partialAudit!.afterSafe as any)?.enrollmentCoveragePercent).toBe(50);
+    expect((partialAudit!.afterSafe as any)?.verifiedStudentAccounts).toBe(2);
+    expect((partialAudit!.afterSafe as any)?.verifiedEnrolledStudents).toBe(1);
+    expect((partialAudit!.afterSafe as any)?.verifiedUnenrolledStudents).toBe(1);
+    expect((partialAudit!.afterSafe as any)?.districtLinkedAtApproval).toBe(false);
+    expect((partialAudit!.afterSafe as any)?.sectorSetAtApproval).toBe(false);
 
     // 2) Create school with حكومي -> GOVERNMENT + districtAId
     const created = await schoolsService.create(
@@ -164,141 +285,19 @@ describe('Platform School Supervision Profile, Mandatory Create Audit, 100% Cove
     expect(afterRegularUpdate.districtId).toBe(districtAId);
     expect(afterRegularUpdate.isExcludedFromSupervision).toBe(true);
 
-    // 4) Add active principal + Year/Grade/Section + TWO active students, enroll ONLY ONE (50% coverage < 100%)
-    const baseCode = 9800000 + Math.floor(Math.random() * 100000);
-    await prisma.user.create({
-      data: {
-        schoolId: created.id,
-        userType: 'ADMIN',
-        code: baseCode + 1,
-        name: `Principal ${runId}`,
-        passwordHash: 'hash',
-        isActive: true,
-        isDeleted: false,
-      },
-    });
-    const year = await prisma.year.create({
-      data: { schoolId: created.id, name: `Y_${runId}`, isCurrent: true },
-    });
-    const grade = await prisma.schoolGrade.create({
-      data: { schoolId: created.id, displayName: 'G1', sortOrder: 1 },
-    });
-    const section = await prisma.section.create({
-      data: { gradeId: grade.id, name: 'A', orderIndex: 1 },
-    });
-
-    const student1 = await prisma.user.create({
-      data: {
-        schoolId: created.id,
-        userType: 'STUDENT',
-        code: baseCode + 2,
-        name: `Student1 ${runId}`,
-        passwordHash: 'hash',
-        isActive: true,
-        isDeleted: false,
-      },
-    });
-    await prisma.student.create({ data: { userId: student1.id } });
-    await prisma.studentEnrollment.create({
-      data: {
-        studentId: student1.id,
-        yearId: year.id,
-        gradeId: grade.id,
-        sectionId: section.id,
-        status: 'ACTIVE',
-        isCurrent: true,
-      },
-    });
-
-    const student2 = await prisma.user.create({
-      data: {
-        schoolId: created.id,
-        userType: 'STUDENT',
-        code: baseCode + 3,
-        name: `Student2 ${runId}`,
-        passwordHash: 'hash',
-        isActive: true,
-        isDeleted: false,
-      },
-    });
-    await prisma.student.create({ data: { userId: student2.id } });
-
-    // Profile must report 1/2 = 50% coverage, 1 unenrolled, eligibleForApproval = false
-    const halfProfile =
-      await platformSupervisionService.getSchoolSupervisionProfile(created.uuid);
-    expect(halfProfile.readiness.totalStudentAccounts).toBe(2);
-    expect(halfProfile.readiness.activeEnrolledStudentsCount).toBe(1);
-    expect(halfProfile.readiness.unenrolledStudentAccounts).toBe(1);
-    expect(halfProfile.readiness.enrollmentCoveragePercent).toBe(50);
-    expect(halfProfile.readiness.requiredEnrollmentCoveragePercent).toBe(100);
-    expect(halfProfile.readiness.criteria.fullEnrollmentCoverage).toBe(false);
-    expect(halfProfile.readiness.eligibleForApproval).toBe(false);
-
-    // Partial coverage (50%) MUST be rejected even with confirmCredentialsDelivered=true!
-    await expect(
-      platformSupervisionService.updateSchoolSupervisionProfile(
-        platformAdminUuid,
-        created.uuid,
-        {
-          studentAccountsReadyAt: new Date().toISOString(),
-          confirmCredentialsDelivered: true,
-        },
-        `req_fail_50pct_${runId}`,
-      ),
-    ).rejects.toThrow(BadRequestException);
-
-    // 5) Enroll 2nd student -> 2/2 = 100% coverage! Still fails without attestation
-    await prisma.studentEnrollment.create({
-      data: {
-        studentId: student2.id,
-        yearId: year.id,
-        gradeId: grade.id,
-        sectionId: section.id,
-        status: 'ACTIVE',
-        isCurrent: true,
-      },
-    });
-    await expect(
-      platformSupervisionService.updateSchoolSupervisionProfile(
-        platformAdminUuid,
-        created.uuid,
-        {
-          studentAccountsReadyAt: new Date().toISOString(),
-          confirmCredentialsDelivered: false,
-        },
-        `req_fail_no_attest_${runId}`,
-      ),
-    ).rejects.toThrow(BadRequestException);
-
-    // 6) With 100% coverage + attestation -> SUCCEEDS and records 100% in audit
-    const afterReady =
+    // 4) Update district + sector via audited endpoint cleanly
+    const afterGeoUpdate =
       await platformSupervisionService.updateSchoolSupervisionProfile(
         platformAdminUuid,
         created.uuid,
         {
           districtId: districtBId,
           sector: SchoolSector.PRIVATE,
-          studentAccountsReadyAt: new Date().toISOString(),
-          confirmCredentialsDelivered: true,
         },
-        `req_ready_100pct_${runId}`,
+        `req_geo_update_${runId}`,
       );
-    expect(afterReady.readiness.enrollmentCoveragePercent).toBe(100);
-    expect(afterReady.readiness.unenrolledStudentAccounts).toBe(0);
-    expect(afterReady.readiness.eligibleForApproval).toBe(true);
-    expect(afterReady.studentAccountsReadyAt).not.toBeNull();
-
-    const readyAudit = await prisma.supervisionAuditEvent.findFirst({
-      where: {
-        targetId: created.uuid,
-        requestId: `req_ready_100pct_${runId}`,
-        action: 'SCHOOL_SUPERVISION_PROFILE_UPDATED',
-      },
-    });
-    expect(readyAudit).not.toBeNull();
-    expect((readyAudit!.afterSafe as any)?.deliveryAttested).toBe(true);
-    expect((readyAudit!.afterSafe as any)?.enrollmentCoveragePercent).toBe(100);
-    expect((readyAudit!.afterSafe as any)?.verifiedEnrolledStudents).toBe(2);
+    expect(afterGeoUpdate.district?.id).toBe(districtBId);
+    expect(afterGeoUpdate.sector).toBe(SchoolSector.PRIVATE);
   });
 
   it('marks newly created SUPERVISOR accounts as AWAITING_ASSIGNMENT in listUsers', async () => {

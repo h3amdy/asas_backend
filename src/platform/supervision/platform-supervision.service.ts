@@ -501,26 +501,25 @@ export class PlatformSupervisionService {
         : Math.round(
             (activeEnrolledStudentsCount / totalStudentAccounts) * 1000,
           ) / 10;
-    const requiredEnrollmentCoveragePercent = 100;
+    const requiredEnrollmentCoveragePercent = null;
     const fullEnrollmentCoverage =
       hasActiveStudents &&
       activeEnrolledStudentsCount === totalStudentAccounts;
 
+    // الشروط الإلزامية لاعتماد تسليم حسابات الطلاب (studentAccountsReadyAt) فقط:
+    // وجود حسابات طلاب نشطين مُعدّة للتسليم + إقرار صريح بالتسليم (confirmCredentialsDelivered=true).
+    // أما المديرية والقطاع والمدير ونسبة تغطية القيد فتُعرض كمؤشرات مستقلة لملف المدرسة ولا تمنع اعتماد التسليم.
     const missingPrerequisites: string[] = [];
-    if (!districtLinked) {
-      missingPrerequisites.push('ربط المدرسة بمحافظة ومديرية رسمية');
-    }
-    if (!sectorSet) {
-      missingPrerequisites.push('تحديد القطاع التعليمي (حكومي أو أهلي)');
-    }
-    if (!hasActivePrincipal) {
-      missingPrerequisites.push('وجود حساب مدير مدرسة نشط');
-    }
     if (!hasActiveStudents) {
-      missingPrerequisites.push('إنشاء حسابات طلاب نشطين في المدرسة');
-    } else if (!fullEnrollmentCoverage) {
       missingPrerequisites.push(
-        `قيد جميع الطلاب النشطين في شعب السنة الدراسية الحالية بنسبة 100% (المقيّدون حالياً: ${activeEnrolledStudentsCount} / ${totalStudentAccounts} — ${enrollmentCoveragePercent}%، المتبقي دون قيد: ${unenrolledStudentAccounts})`,
+        'إنشاء حسابات طلاب نشطين في المدرسة قبل اعتماد التسليم',
+      );
+    }
+
+    const warnings: string[] = [];
+    if (hasActiveStudents && !fullEnrollmentCoverage) {
+      warnings.push(
+        `تغطية قيد الطلاب في شعب السنة الحالية غير مكتملة: ${activeEnrolledStudentsCount} / ${totalStudentAccounts} (${enrollmentCoveragePercent}% — متبقي ${unenrolledStudentAccounts} دون قيد). هذا تحذير معلوماتي يُوثَّق في التدقيق ولا يمنع اعتماد تسليم الحسابات.`,
       );
     }
 
@@ -544,6 +543,7 @@ export class PlatformSupervisionService {
         hasActiveStudents,
         fullEnrollmentCoverage,
       },
+      warnings,
       eligibleForApproval,
       missingPrerequisites,
     };
@@ -630,8 +630,10 @@ export class PlatformSupervisionService {
     const effectiveSector =
       dto.sector !== undefined ? dto.sector : existing.sector;
 
-    // معيار الجاهزية الموحّد (خادم + واجهة) لاعتماد studentAccountsReadyAt:
-    // 1) ربط المديرية، 2) تحديد القطاع، 3) مدير نشط، 4) طلاب نشطون، 5) طلاب مقيدون في السنة الحالية، 6) إقرار صريح بتسليم البيانات
+    // معيار اعتماد تسليم حسابات الطلاب (studentAccountsReadyAt):
+    // 1) وجود حسابات طلاب نشطين مُعدّة للتسليم (totalStudentAccounts >= 1)،
+    // 2) إقرار صريح بتسليم بيانات الدخول للمدرسة (confirmCredentialsDelivered=true).
+    // ربط المديرية والقطاع وتغطية القيد مؤشرات مستقلة تُحفظ لقطتها في التدقيق دون أن تمنع اعتماد التسليم.
     let readinessSnapshot: Awaited<
       ReturnType<PlatformSupervisionService['computeSchoolReadiness']>
     > | null = null;
@@ -646,12 +648,12 @@ export class PlatformSupervisionService {
       );
       if (!readinessSnapshot.eligibleForApproval) {
         throw new BadRequestException(
-          `لا تستوفي المدرسة معايير اعتماد الجاهزية بعد؛ ينقصها: ${readinessSnapshot.missingPrerequisites.join('، ')}.`,
+          `لا يمكن اعتماد تسليم حسابات الطلاب لعدم وجود حسابات طلاب نشطين مُعدّة للتسليم في المدرسة.`,
         );
       }
       if (dto.confirmCredentialsDelivered !== true) {
         throw new BadRequestException(
-          'يتطلب اعتماد جاهزية حسابات الطلاب إقراراً صريحاً بتسليم بيانات الدخول للمدرسة (confirmCredentialsDelivered=true).',
+          'يتطلب اعتماد تسليم حسابات الطلاب إقراراً صريحاً بتسليم بيانات الدخول للمدرسة (confirmCredentialsDelivered=true).',
         );
       }
     }
@@ -739,8 +741,13 @@ export class PlatformSupervisionService {
                 verifiedStudentAccounts: readinessSnapshot.totalStudentAccounts,
                 verifiedEnrolledStudents:
                   readinessSnapshot.activeEnrolledStudentsCount,
+                verifiedUnenrolledStudents:
+                  readinessSnapshot.unenrolledStudentAccounts,
                 verifiedLoggedInStudents: readinessSnapshot.loggedInStudents,
                 verifiedActiveAdmins: readinessSnapshot.activeAdminCount,
+                districtLinkedAtApproval:
+                  readinessSnapshot.criteria.districtLinked,
+                sectorSetAtApproval: readinessSnapshot.criteria.sectorSet,
               }
             : {}),
         },
