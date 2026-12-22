@@ -27,12 +27,15 @@ export async function markDirtySchoolTermByLessonBestEffort(
     const safeReason = reason.slice(0, 40);
     await executor.$executeRaw(Prisma.sql`
       INSERT INTO rpt_dirty_school_terms (school_id, year_id, term_id, first_marked_at, last_marked_at, reason)
-      SELECT l.school_id, l.year_id, l.term_id, NOW(), NOW(), ${safeReason}
+      SELECT l.school_id, l.year_id, l.term_id, clock_timestamp(), clock_timestamp(), ${safeReason}
       FROM lessons l
       WHERE l.id = ${lessonId}
       ON CONFLICT (school_id, year_id, term_id)
       DO UPDATE SET
-        last_marked_at = NOW(),
+        last_marked_at = GREATEST(
+          rpt_dirty_school_terms.last_marked_at + INTERVAL '1 microsecond',
+          clock_timestamp()
+        ),
         reason = EXCLUDED.reason
     `);
     return true;

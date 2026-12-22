@@ -13,9 +13,15 @@ import { PrismaModule } from './prisma/prisma.module';
 import { SharedMediaModule } from './shared/media/shared-media.module';
 import { VideoMediaConfig } from './shared/media/video-media.config';
 import { MediaWorkerService } from './shared/media/worker/media-worker.service';
+import { SupervisionSnapshotsWorkerModule } from './supervision/reporting/supervision-snapshots-worker.module';
+import { SupervisionSnapshotsWorkerService } from './supervision/reporting/supervision-snapshots-worker.service';
 
 @Module({
-  imports: [PrismaModule, SharedMediaModule],
+  imports: [
+    PrismaModule,
+    SharedMediaModule,
+    SupervisionSnapshotsWorkerModule,
+  ],
 })
 export class MediaWorkerAppModule {}
 
@@ -57,7 +63,11 @@ export async function bootstrapVideoWorker(): Promise<void> {
 
   const workerService = app.get(MediaWorkerService);
   await workerService.start();
-  logger.log('عامل معالجة الفيديو الخلفي يعمل وجاهز لسحب المهام.');
+
+  const snapshotWorker = app.get(SupervisionSnapshotsWorkerService);
+  snapshotWorker.start();
+
+  logger.log('عامل الخلفية (الوسائط + لقطات الإشراف) يعمل وجاهز لسحب المهام.');
 }
 
 if (require.main === module) {

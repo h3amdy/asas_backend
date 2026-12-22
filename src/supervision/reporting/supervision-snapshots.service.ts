@@ -10,7 +10,16 @@ export interface SnapshotRefreshResult {
   studentTermRows: number;
   studentSubjectRows: number;
   durationMs: number;
+  skippedLocked: boolean;
+  dirtyCleared: boolean;
 }
+
+export interface SnapshotRefreshHooks {
+  /** خطاف اختياري للاختبارات التزامنية فقط (يُستدعى داخل المعاملة قبل الحذف المشروط من rpt_dirty_school_terms) */
+  onBeforeDirtyDelete?: () => Promise<void>;
+}
+
+const SNAPSHOT_LOCK_NAMESPACE = 'asas:supervision_snapshot_refresh';
 
 /**
  * خدمة اللقطات الإحصائية وقائمة المدارس المتأثرة (M4 / R-07).
@@ -36,10 +45,13 @@ export class SupervisionSnapshotsService {
       const safeReason = reason.slice(0, 40);
       await this.prisma.$executeRaw`
         INSERT INTO rpt_dirty_school_terms (school_id, year_id, term_id, first_marked_at, last_marked_at, reason)
-        VALUES (${schoolId}, ${yearId}, ${termId}, NOW(), NOW(), ${safeReason})
+        VALUES (${schoolId}, ${yearId}, ${termId}, clock_timestamp(), clock_timestamp(), ${safeReason})
         ON CONFLICT (school_id, year_id, term_id)
         DO UPDATE SET
-          last_marked_at = NOW(),
+          last_marked_at = GREATEST(
+            rpt_dirty_school_terms.last_marked_at + INTERVAL '1 microsecond',
+            clock_timestamp()
+          ),
           reason = EXCLUDED.reason
       `;
     } catch (error: any) {
@@ -52,17 +64,60 @@ export class SupervisionSnapshotsService {
   /**
    * إعادة بناء ذرية للقطتي rpt_student_term_snapshots و rpt_student_subject_term_snapshots
    * لمدرسة وسنة وفصل محددين وفق معادلات Reporting Data Spec v1.3 (§5.3, §5.5).
+   *
+   * ضمانات التزامن وسلامة قائمة الانتظار:
+   * 1) قفل PostgreSQL لكل (schoolId, yearId, termId) عبر pg_try_advisory_xact_lock لمنع عاملَين من تحديث الصف نفسه بالتوازي.
+   * 2) قراءة علامة last_marked_at قبل قراءة الجداول المصدرية، ثم حذف مشروط (last_marked_at <= observedLastMarkedAt)
+   *    فقط في نهاية المعاملة، حتى لا تضيع أي إشارة تغيير تصل أثناء إعادة الحساب.
    */
   async refreshSchoolTermSnapshot(
     schoolId: number,
     yearId: number,
     termId: number,
-    cutoffAt = new Date(),
+    cutoffAt?: Date,
+    hooks?: SnapshotRefreshHooks,
   ): Promise<SnapshotRefreshResult> {
     const startedAt = Date.now();
+    const lockTargetKey = `${schoolId}:${yearId}:${termId}`;
 
-    const { studentTermRows, studentSubjectRows } = await this.prisma.$transaction(
+    const txResult = await this.prisma.$transaction(
       async (tx) => {
+        // 0) قفل PostgreSQL غير حاجب لمنع عاملين من تحديث نفس (school, year, term) بالتوازي
+        const lockRows = await tx.$queryRaw<Array<{ acquired: boolean }>>`
+          SELECT pg_try_advisory_xact_lock(
+            hashtext(${SNAPSHOT_LOCK_NAMESPACE}),
+            hashtext(${lockTargetKey})
+          ) AS acquired
+        `;
+        if (!lockRows[0]?.acquired) {
+          return {
+            studentTermRows: 0,
+            studentSubjectRows: 0,
+            skippedLocked: true,
+            dirtyCleared: false,
+          };
+        }
+
+        // 0.5) التقاط علامة آخر تغيير مرئية في قائمة الانتظار + توقيت الخادم قبل قراءة الجداول المصدرية
+        const dirtyWatermarkRows = await tx.$queryRaw<
+          Array<{ last_marked_at: Date }>
+        >`
+          SELECT last_marked_at
+          FROM rpt_dirty_school_terms
+          WHERE school_id = ${schoolId}
+            AND year_id = ${yearId}
+            AND term_id = ${termId}
+        `;
+        const observedLastMarkedAt =
+          dirtyWatermarkRows[0]?.last_marked_at ?? null;
+
+        const dbClockRows = await tx.$queryRaw<Array<{ db_now: Date }>>`
+          SELECT clock_timestamp() AS db_now
+        `;
+        const dbNow = dbClockRows[0]?.db_now ?? new Date();
+        const effectiveCutoff = cutoffAt ?? dbNow;
+        const aggregatedAt = cutoffAt ? dbNow : effectiveCutoff;
+
         // 1) مسح اللقطات القديمة لنفس (school, year, term) داخل المعاملة الذرية
         await tx.$executeRaw`
           DELETE FROM rpt_student_subject_term_snapshots
@@ -105,7 +160,7 @@ export class SupervisionSnapshotsService {
             JOIN lesson_templates tpl ON tpl.id = l.template_id
             JOIN subjects sub ON sub.id = l.subject_id
             WHERE lt.published_at IS NOT NULL
-              AND lt.published_at < ${cutoffAt}
+              AND lt.published_at < ${effectiveCutoff}
               AND l.school_id = ${schoolId}
               AND l.year_id = ${yearId}
               AND l.term_id = ${termId}
@@ -131,7 +186,7 @@ export class SupervisionSnapshotsService {
              AND p.is_deleted = false
              AND p.status = 'COMPLETED'
              AND p.effective_completed_at >= d.published_at
-             AND p.effective_completed_at < ${cutoffAt}
+             AND p.effective_completed_at < ${effectiveCutoff}
             GROUP BY d.student_id, d.grade_id, d.section_id, d.subject_id, d.subject_dictionary_id
           ),
           latest_attempts AS (
@@ -148,7 +203,7 @@ export class SupervisionSnapshotsService {
             WHERE r.is_deleted = false
               AND r.total_points > 0
               AND r.effective_event_at >= d.published_at
-              AND r.effective_event_at < ${cutoffAt}
+              AND r.effective_event_at < ${effectiveCutoff}
             ORDER BY
               r.student_id,
               r.lesson_id,
@@ -196,7 +251,7 @@ export class SupervisionSnapshotsService {
               WHEN COALESCE(u.evaluated_lessons_count, 0) = 0 OR COALESCE(u.total_points_sum, 0) <= 0 THEN NULL
               ELSE LEAST(100.000, GREATEST(0.000, ROUND((u.earned_points_sum::numeric / u.total_points_sum::numeric) * 100.0, 3)))
             END AS understanding_percent,
-            NOW()
+            ${aggregatedAt}
           FROM due_and_completed dc
           LEFT JOIN understanding_by_subject u
             ON u.student_id = dc.student_id
@@ -286,21 +341,36 @@ export class SupervisionSnapshotsService {
               ELSE LEAST(100.000, GREATEST(0.000, ROUND((agg.earned_points_sum::numeric / agg.total_points_sum::numeric) * 100.0, 3)))
             END AS understanding_percent,
             ls.last_student_received_at,
-            NOW()
+            ${aggregatedAt}
           FROM active_students as_stu
           LEFT JOIN per_student_agg agg ON agg.student_id = as_stu.student_id
           LEFT JOIN last_sync ls ON ls.student_id = as_stu.student_id
         `;
 
-        // 4) إزالة المدرسة/الفصل من قائمة الانتظار بعد نجاح التحديث
-        await tx.$executeRaw`
-          DELETE FROM rpt_dirty_school_terms
-          WHERE school_id = ${schoolId} AND year_id = ${yearId} AND term_id = ${termId}
-        `;
+        if (hooks?.onBeforeDirtyDelete) {
+          await hooks.onBeforeDirtyDelete();
+        }
+
+        // 4) حذف مشروط فقط لعلامة قائمة الانتظار المرئية عند بدء المعاملة
+        // إذا وصلت إشارة تغيير أحدث أثناء إعادة الحساب (last_marked_at > observedLastMarkedAt) أو لم تكن هناك إشارة مبدئية،
+        // فلن تُحذف الإشارة الجديدة وتبقى محفوظة للدورة القادمة.
+        let dirtyCleared = false;
+        if (observedLastMarkedAt !== null) {
+          const deletedCount = await tx.$executeRaw`
+            DELETE FROM rpt_dirty_school_terms
+            WHERE school_id = ${schoolId}
+              AND year_id = ${yearId}
+              AND term_id = ${termId}
+              AND last_marked_at <= ${observedLastMarkedAt}
+          `;
+          dirtyCleared = Number(deletedCount) > 0;
+        }
 
         return {
           studentTermRows: Number(termInserted),
           studentSubjectRows: Number(subjectInserted),
+          skippedLocked: false,
+          dirtyCleared,
         };
       },
       { timeout: 30000 },
@@ -310,23 +380,37 @@ export class SupervisionSnapshotsService {
       schoolId,
       yearId,
       termId,
-      studentTermRows,
-      studentSubjectRows,
+      studentTermRows: txResult.studentTermRows,
+      studentSubjectRows: txResult.studentSubjectRows,
       durationMs: Date.now() - startedAt,
+      skippedLocked: txResult.skippedLocked,
+      dirtyCleared: txResult.dirtyCleared,
     };
   }
 
   /** معالجة دفعة من المدارس/الفصول المتأثرة في قائمة rpt_dirty_school_terms */
-  async processDirtyQueue(limit = 50): Promise<SnapshotRefreshResult[]> {
+  async processDirtyQueue(
+    limit = 15,
+    options?: { shouldContinue?: () => boolean },
+  ): Promise<SnapshotRefreshResult[]> {
     const dirtyRows = await this.prisma.rptDirtySchoolTerm.findMany({
       orderBy: { lastMarkedAt: 'asc' },
       take: limit,
     });
     const results: SnapshotRefreshResult[] = [];
     for (const row of dirtyRows) {
-      results.push(
-        await this.refreshSchoolTermSnapshot(row.schoolId, row.yearId, row.termId),
-      );
+      if (options?.shouldContinue && !options.shouldContinue()) {
+        break;
+      }
+      try {
+        results.push(
+          await this.refreshSchoolTermSnapshot(row.schoolId, row.yearId, row.termId),
+        );
+      } catch (error: any) {
+        this.logger.error(
+          `Failed to refresh dirty snapshot (${row.schoolId}/${row.yearId}/${row.termId}): ${error?.message ?? error}`,
+        );
+      }
     }
     return results;
   }

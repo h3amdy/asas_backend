@@ -1923,9 +1923,14 @@ export class SupervisionReportingService {
       for (const st of staleRows) {
         await this.prisma.$executeRaw(Prisma.sql`
           INSERT INTO rpt_dirty_school_terms (school_id, year_id, term_id, first_marked_at, last_marked_at, reason)
-          VALUES (${st.school_id}, ${st.year_id}, ${st.term_id}, NOW(), NOW(), 'AUTO_STALE_DETECTED')
+          VALUES (${st.school_id}, ${st.year_id}, ${st.term_id}, clock_timestamp(), clock_timestamp(), 'AUTO_STALE_DETECTED')
           ON CONFLICT (school_id, year_id, term_id)
-          DO UPDATE SET last_marked_at = NOW(), reason = 'AUTO_STALE_DETECTED'
+          DO UPDATE SET
+            last_marked_at = GREATEST(
+              rpt_dirty_school_terms.last_marked_at + INTERVAL '1 microsecond',
+              clock_timestamp()
+            ),
+            reason = 'AUTO_STALE_DETECTED'
         `).catch(() => undefined);
       }
       return { ready: false, oldestAggregatedAt: null };
