@@ -28,4 +28,11 @@ export class UpdateSchoolSupervisionProfileDto {
   @IsOptional()
   @IsDateString()
   studentAccountsReadyAt?: string | null;
+
+  /**
+   * إقرار صريح من المالك بتسليم بيانات الدخول والتحقق من جاهزية المدرسة عند تعيين studentAccountsReadyAt.
+   */
+  @IsOptional()
+  @IsBoolean()
+  confirmCredentialsDelivered?: boolean;
 }

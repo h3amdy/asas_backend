@@ -12,7 +12,8 @@ import { SupervisionAuditService } from '../../supervision/audit/supervision-aud
 import { CreateSupervisionUserDto } from './dto/create-supervision-user.dto';
 import { UpdateSupervisionUserDto } from './dto/update-supervision-user.dto';
 import { UpdateSchoolSupervisionProfileDto } from './dto/update-school-supervision-profile.dto';
-import { SupervisionRole } from '@prisma/client';
+import { SupervisionRole, UserType } from '@prisma/client';
+import { mapSchoolSectorToEducationType } from '../../owner/schools/school-sector.util';
 
 function generateStrongTempPassword(): string {
   const alphabet =
@@ -85,18 +86,42 @@ export class PlatformSupervisionService {
   async listUsers(query: {
     provinceId?: number;
     role?: SupervisionRole;
+    search?: string;
     page?: number;
     limit?: number;
   }) {
     const page = Math.max(1, query.page ?? 1);
     const limit = Math.min(100, Math.max(1, query.limit ?? 25));
+    const trimmedSearch = query.search?.trim();
     const where = {
       isDeleted: false,
       ...(query.provinceId ? { provinceId: query.provinceId } : {}),
       ...(query.role ? { role: query.role } : {}),
+      ...(trimmedSearch
+        ? {
+            OR: [
+              { name: { contains: trimmedSearch, mode: 'insensitive' as const } },
+              {
+                username: {
+                  contains: trimmedSearch,
+                  mode: 'insensitive' as const,
+                },
+              },
+              {
+                jobTitle: {
+                  contains: trimmedSearch,
+                  mode: 'insensitive' as const,
+                },
+              },
+              { phone: { contains: trimmedSearch, mode: 'insensitive' as const } },
+              { email: { contains: trimmedSearch, mode: 'insensitive' as const } },
+            ],
+          }
+        : {}),
     };
 
-    const [total, items] = await Promise.all([
+    const now = new Date();
+    const [total, rawItems] = await Promise.all([
       this.prisma.supervisionUser.count({ where }),
       this.prisma.supervisionUser.findMany({
         where,
@@ -114,12 +139,38 @@ export class PlatformSupervisionService {
           createdAt: true,
           province: { select: { id: true, name: true } },
           district: { select: { id: true, name: true } },
+          assignments: {
+            where: {
+              status: 'ACTIVE',
+              effectiveFrom: { lte: now },
+              OR: [{ effectiveTo: null }, { effectiveTo: { gt: now } }],
+            },
+            select: { id: true },
+          },
         },
         orderBy: [{ createdAt: 'desc' }],
         skip: (page - 1) * limit,
         take: limit,
       }),
     ]);
+
+    const items = rawItems.map(({ assignments, ...user }) => {
+      const activeAssignmentsCount = assignments.length;
+      const assignmentStatus:
+        | 'NOT_APPLICABLE'
+        | 'AWAITING_ASSIGNMENT'
+        | 'ASSIGNED' =
+        user.role !== 'SUPERVISOR'
+          ? 'NOT_APPLICABLE'
+          : activeAssignmentsCount > 0
+            ? 'ASSIGNED'
+            : 'AWAITING_ASSIGNMENT';
+      return {
+        ...user,
+        activeAssignmentsCount,
+        assignmentStatus,
+      };
+    });
 
     return {
       items,
@@ -351,6 +402,193 @@ export class PlatformSupervisionService {
     };
   }
 
+  async getGeography() {
+    const provinces = await this.prisma.province.findMany({
+      orderBy: { name: 'asc' },
+      select: {
+        id: true,
+        name: true,
+        districts: {
+          orderBy: { name: 'asc' },
+          select: { id: true, name: true },
+        },
+      },
+    });
+    return { provinces };
+  }
+
+  private async computeSchoolReadiness(
+    schoolId: number,
+    effectiveDistrictId: number | null,
+    effectiveSector: string | null,
+  ) {
+    const [
+      totalStudentAccounts,
+      activeEnrolledStudentsCount,
+      loggedInStudents,
+      activeAdminCount,
+      activeTeachersCount,
+      subjectDictionaryTotal,
+      subjectDictionaryLinked,
+    ] = await Promise.all([
+      this.prisma.user.count({
+        where: {
+          schoolId,
+          userType: UserType.STUDENT,
+          isDeleted: false,
+          isActive: true,
+        },
+      }),
+      this.prisma.studentEnrollment.count({
+        where: {
+          isDeleted: false,
+          status: 'ACTIVE',
+          year: { schoolId, isCurrent: true },
+          student: {
+            user: {
+              schoolId,
+              userType: UserType.STUDENT,
+              isDeleted: false,
+              isActive: true,
+            },
+          },
+        },
+      }),
+      this.prisma.user.count({
+        where: {
+          schoolId,
+          userType: UserType.STUDENT,
+          isDeleted: false,
+          isActive: true,
+          lastLoginAt: { not: null },
+        },
+      }),
+      this.prisma.user.count({
+        where: {
+          schoolId,
+          userType: UserType.ADMIN,
+          isDeleted: false,
+          isActive: true,
+        },
+      }),
+      this.prisma.user.count({
+        where: {
+          schoolId,
+          userType: UserType.TEACHER,
+          isDeleted: false,
+          isActive: true,
+        },
+      }),
+      this.prisma.subject.count({
+        where: { schoolId, isDeleted: false },
+      }),
+      this.prisma.subject.count({
+        where: { schoolId, isDeleted: false, dictionaryId: { not: null } },
+      }),
+    ]);
+
+    const districtLinked = effectiveDistrictId !== null;
+    const sectorSet = effectiveSector !== null;
+    const hasActivePrincipal = activeAdminCount >= 1;
+    const hasActiveStudents = totalStudentAccounts >= 1;
+    const unenrolledStudentAccounts = Math.max(
+      0,
+      totalStudentAccounts - activeEnrolledStudentsCount,
+    );
+    const enrollmentCoveragePercent =
+      totalStudentAccounts === 0
+        ? 0
+        : Math.round(
+            (activeEnrolledStudentsCount / totalStudentAccounts) * 1000,
+          ) / 10;
+    const requiredEnrollmentCoveragePercent = 100;
+    const fullEnrollmentCoverage =
+      hasActiveStudents &&
+      activeEnrolledStudentsCount === totalStudentAccounts;
+
+    const missingPrerequisites: string[] = [];
+    if (!districtLinked) {
+      missingPrerequisites.push('ربط المدرسة بمحافظة ومديرية رسمية');
+    }
+    if (!sectorSet) {
+      missingPrerequisites.push('تحديد القطاع التعليمي (حكومي أو أهلي)');
+    }
+    if (!hasActivePrincipal) {
+      missingPrerequisites.push('وجود حساب مدير مدرسة نشط');
+    }
+    if (!hasActiveStudents) {
+      missingPrerequisites.push('إنشاء حسابات طلاب نشطين في المدرسة');
+    } else if (!fullEnrollmentCoverage) {
+      missingPrerequisites.push(
+        `قيد جميع الطلاب النشطين في شعب السنة الدراسية الحالية بنسبة 100% (المقيّدون حالياً: ${activeEnrolledStudentsCount} / ${totalStudentAccounts} — ${enrollmentCoveragePercent}%، المتبقي دون قيد: ${unenrolledStudentAccounts})`,
+      );
+    }
+
+    const eligibleForApproval = missingPrerequisites.length === 0;
+
+    return {
+      totalStudentAccounts,
+      activeEnrolledStudentsCount,
+      unenrolledStudentAccounts,
+      enrollmentCoveragePercent,
+      requiredEnrollmentCoveragePercent,
+      loggedInStudents,
+      activeAdminCount,
+      activeTeachersCount,
+      subjectDictionaryTotal,
+      subjectDictionaryLinked,
+      criteria: {
+        districtLinked,
+        sectorSet,
+        hasActivePrincipal,
+        hasActiveStudents,
+        fullEnrollmentCoverage,
+      },
+      eligibleForApproval,
+      missingPrerequisites,
+    };
+  }
+
+  async getSchoolSupervisionProfile(schoolUuid: string) {
+    const school = await this.prisma.school.findUnique({
+      where: { uuid: schoolUuid },
+      include: {
+        districtRef: {
+          include: { province: { select: { id: true, name: true } } },
+        },
+      },
+    });
+    if (!school || school.isDeleted) {
+      throw new NotFoundException('المدرسة غير موجودة');
+    }
+
+    const readiness = await this.computeSchoolReadiness(
+      school.id,
+      school.districtId,
+      school.sector,
+    );
+
+    return {
+      schoolUuid: school.uuid,
+      schoolCode: school.schoolCode,
+      name: school.name,
+      provinceText: school.province,
+      educationType: school.educationType,
+      district: school.districtRef
+        ? {
+            id: school.districtRef.id,
+            name: school.districtRef.name,
+            province: school.districtRef.province,
+          }
+        : null,
+      sector: school.sector,
+      isExcludedFromSupervision: school.isExcludedFromSupervision,
+      studentAccountsReadyAt:
+        school.studentAccountsReadyAt?.toISOString() ?? null,
+      readiness,
+    };
+  }
+
   async updateSchoolSupervisionProfile(
     platformUserUuid: string,
     schoolUuid: string,
@@ -367,16 +605,61 @@ export class PlatformSupervisionService {
     }
 
     let nextProvinceId = existing.districtRef?.provinceId ?? null;
-    if (dto.districtId !== undefined && dto.districtId !== null) {
-      const district = await this.prisma.district.findUnique({
-        where: { id: dto.districtId },
-        select: { id: true, provinceId: true },
-      });
-      if (!district) {
-        throw new BadRequestException('المديرية المحددة غير موجودة');
+    let syncedProvinceName: string | undefined;
+    let syncedDistrictName: string | null | undefined;
+    if (dto.districtId !== undefined) {
+      if (dto.districtId === null) {
+        nextProvinceId = null;
+        syncedDistrictName = null;
+      } else {
+        const district = await this.prisma.district.findUnique({
+          where: { id: dto.districtId },
+          include: { province: { select: { id: true, name: true } } },
+        });
+        if (!district) {
+          throw new BadRequestException('المديرية المحددة غير موجودة');
+        }
+        nextProvinceId = district.provinceId;
+        syncedProvinceName = district.province.name;
+        syncedDistrictName = district.name;
       }
-      nextProvinceId = district.provinceId;
     }
+
+    const effectiveDistrictId =
+      dto.districtId !== undefined ? dto.districtId : existing.districtId;
+    const effectiveSector =
+      dto.sector !== undefined ? dto.sector : existing.sector;
+
+    // معيار الجاهزية الموحّد (خادم + واجهة) لاعتماد studentAccountsReadyAt:
+    // 1) ربط المديرية، 2) تحديد القطاع، 3) مدير نشط، 4) طلاب نشطون، 5) طلاب مقيدون في السنة الحالية، 6) إقرار صريح بتسليم البيانات
+    let readinessSnapshot: Awaited<
+      ReturnType<PlatformSupervisionService['computeSchoolReadiness']>
+    > | null = null;
+    if (
+      dto.studentAccountsReadyAt !== undefined &&
+      dto.studentAccountsReadyAt !== null
+    ) {
+      readinessSnapshot = await this.computeSchoolReadiness(
+        existing.id,
+        effectiveDistrictId,
+        effectiveSector,
+      );
+      if (!readinessSnapshot.eligibleForApproval) {
+        throw new BadRequestException(
+          `لا تستوفي المدرسة معايير اعتماد الجاهزية بعد؛ ينقصها: ${readinessSnapshot.missingPrerequisites.join('، ')}.`,
+        );
+      }
+      if (dto.confirmCredentialsDelivered !== true) {
+        throw new BadRequestException(
+          'يتطلب اعتماد جاهزية حسابات الطلاب إقراراً صريحاً بتسليم بيانات الدخول للمدرسة (confirmCredentialsDelivered=true).',
+        );
+      }
+    }
+
+    const syncedEducationType =
+      dto.sector !== undefined
+        ? mapSchoolSectorToEducationType(dto.sector)
+        : undefined;
 
     const now = new Date();
     const updated = await this.prisma.$transaction(async (tx) => {
@@ -386,7 +669,16 @@ export class PlatformSupervisionService {
           ...(dto.districtId !== undefined
             ? { districtId: dto.districtId }
             : {}),
+          ...(syncedProvinceName !== undefined
+            ? { province: syncedProvinceName }
+            : {}),
+          ...(syncedDistrictName !== undefined
+            ? { district: syncedDistrictName }
+            : {}),
           ...(dto.sector !== undefined ? { sector: dto.sector } : {}),
+          ...(syncedEducationType !== undefined && syncedEducationType !== null
+            ? { educationType: syncedEducationType }
+            : {}),
           ...(dto.isExcludedFromSupervision !== undefined
             ? { isExcludedFromSupervision: dto.isExcludedFromSupervision }
             : {}),
@@ -439,15 +731,38 @@ export class PlatformSupervisionService {
           studentAccountsReadyAt:
             school.studentAccountsReadyAt?.toISOString() ?? null,
           revokedPrincipalSessions,
+          ...(readinessSnapshot
+            ? {
+                deliveryAttested: true,
+                enrollmentCoveragePercent:
+                  readinessSnapshot.enrollmentCoveragePercent,
+                verifiedStudentAccounts: readinessSnapshot.totalStudentAccounts,
+                verifiedEnrolledStudents:
+                  readinessSnapshot.activeEnrolledStudentsCount,
+                verifiedLoggedInStudents: readinessSnapshot.loggedInStudents,
+                verifiedActiveAdmins: readinessSnapshot.activeAdminCount,
+              }
+            : {}),
         },
       });
 
       return school;
     });
 
+    const readiness =
+      readinessSnapshot ??
+      (await this.computeSchoolReadiness(
+        updated.id,
+        updated.districtId,
+        updated.sector,
+      ));
+
     return {
       schoolUuid: updated.uuid,
+      schoolCode: updated.schoolCode,
       name: updated.name,
+      provinceText: updated.province,
+      educationType: updated.educationType,
       district: updated.districtRef
         ? {
             id: updated.districtRef.id,
@@ -459,6 +774,7 @@ export class PlatformSupervisionService {
       isExcludedFromSupervision: updated.isExcludedFromSupervision,
       studentAccountsReadyAt:
         updated.studentAccountsReadyAt?.toISOString() ?? null,
+      readiness,
     };
   }
 }

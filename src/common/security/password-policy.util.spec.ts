@@ -14,6 +14,7 @@ import {
 import { ProfileController } from '../../school/profile/profile.controller';
 import { ProfileService } from '../../school/profile/profile.service';
 import { SchoolsService } from '../../owner/schools/schools.service';
+import { SupervisionAuditService } from '../../supervision/audit/supervision-audit.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UserCodeGeneratorService } from '../user-code/user-code-generator.service';
 import { CreateStudentDto } from '../../school/manager/students/dto/students.dto';
@@ -307,6 +308,7 @@ describe('Password Policy & Unified Numeric Generator (Phase 1)', () => {
       const service = new SchoolsService(
         prismaMock as unknown as PrismaService,
         {} as unknown as UserCodeGeneratorService,
+        { recordTx: jest.fn() } as unknown as SupervisionAuditService,
       );
 
       const res = await service.resetManagerPasswordForSchool('school-uuid-1');

@@ -52,6 +52,9 @@ export class SchoolsSyncService {
       where,
       orderBy: { updatedAt: 'asc' }, // أفضل من createdAt لمزامنة التغييرات
       include: {
+        districtRef: {
+          include: { province: { select: { id: true, name: true } } },
+        },
         users: {
           where: {
             userType: UserType.ADMIN,
@@ -153,6 +156,7 @@ export class SchoolsSyncService {
         );
       }
 
+      // ⚠️ لا نعدّل province/districtId/sector/educationType عبر المزامنة غير المُدقَّقة؛ تُدار حصراً عبر platform/supervision
       await this.prisma.school.update({
         where: { uuid: change.uuid },
         data: {
@@ -160,8 +164,6 @@ export class SchoolsSyncService {
           phone: change.phone ?? existing.phone,
           email: change.email ?? existing.email,
           address: change.address ?? existing.address,
-          province: change.province ?? existing.province,
-          educationType: change.educationType ?? existing.educationType,
           ownerNotes: change.ownerNotes ?? existing.ownerNotes,
           primaryColor: change.primaryColor ?? existing.primaryColor,
           secondaryColor: change.secondaryColor ?? existing.secondaryColor,

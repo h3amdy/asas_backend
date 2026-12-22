@@ -7,8 +7,10 @@ import {
   Patch,
   Post,
   Delete,
+  Req,
   UseGuards,
 } from '@nestjs/common';
+import type { Request } from 'express';
 import { SchoolsService } from './schools.service';
 import { CreateSchoolDto } from './dto/create-school.dto';
 import { UpdateSchoolDto } from './dto/update-school.dto';
@@ -38,8 +40,12 @@ export class SchoolsController {
   }
 
   @Post()
-  create(@Body() dto: CreateSchoolDto) {
-    return this.schoolsService.create(dto);
+  create(
+    @Req() req: Request & { user: { sub: string } },
+    @Body() dto: CreateSchoolDto,
+  ) {
+    const requestId = String(req.headers['x-request-id'] || '') || undefined;
+    return this.schoolsService.create(dto, req.user.sub, requestId);
   }
 
   @Patch(':uuid')

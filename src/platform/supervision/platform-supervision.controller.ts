@@ -33,12 +33,14 @@ export class PlatformSupervisionController {
   listUsers(
     @Query('provinceId') provinceId?: string,
     @Query('role') role?: SupervisionRole,
+    @Query('search') search?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
     return this.service.listUsers({
       provinceId: provinceId ? Number(provinceId) : undefined,
       role,
+      search,
       page: page ? Number(page) : undefined,
       limit: limit ? Number(limit) : undefined,
     });
@@ -63,6 +65,16 @@ export class PlatformSupervisionController {
   ) {
     const requestId = String(req.headers['x-request-id'] || '') || undefined;
     return this.service.updateUser(req.user.sub, uuid, dto, requestId);
+  }
+
+  @Get('supervision/geography')
+  getGeography() {
+    return this.service.getGeography();
+  }
+
+  @Get('schools/:schoolUuid/supervision-profile')
+  getSchoolProfile(@Param('schoolUuid') schoolUuid: string) {
+    return this.service.getSchoolSupervisionProfile(schoolUuid);
   }
 
   @Patch('schools/:schoolUuid/supervision-profile')

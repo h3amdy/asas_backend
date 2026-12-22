@@ -1,6 +1,14 @@
 // src/owner/schools/dto/create-school.dto.ts
-import { IsString, IsOptional, IsEnum, IsEmail } from 'class-validator';
-import { AppType } from '@prisma/client';
+import {
+  IsString,
+  IsOptional,
+  IsEnum,
+  IsEmail,
+  IsInt,
+  Min,
+} from 'class-validator';
+import { Type } from 'class-transformer';
+import { AppType, SchoolSector } from '@prisma/client';
 
 export class CreateSchoolDto {
   @IsString()
@@ -27,8 +35,18 @@ export class CreateSchoolDto {
   province?: string;
 
   @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  districtId?: number;
+
+  @IsOptional()
   @IsString()
   educationType?: string; // حكومي / أهلي
+
+  @IsOptional()
+  @IsEnum(SchoolSector)
+  sector?: SchoolSector; // GOVERNMENT / PRIVATE
 
   @IsOptional()
   @IsString()

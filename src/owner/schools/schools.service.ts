@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
+import { SupervisionAuditService } from '../../supervision/audit/supervision-audit.service';
 import { Prisma, AppType, UserType } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import {
@@ -17,12 +18,17 @@ import {
 import { CreateSchoolDto } from './dto/create-school.dto';
 import { UpdateSchoolDto } from './dto/update-school.dto';
 import { CreateSchoolManagerDto } from './dto/create-school-manager.dto';
+import {
+  mapEducationTypeToSchoolSector,
+  mapSchoolSectorToEducationType,
+} from './school-sector.util';
 
 @Injectable()
 export class SchoolsService {
   constructor(
     private prisma: PrismaService,
     private readonly userCodeGenerator: UserCodeGeneratorService,
+    private readonly supervisionAudit: SupervisionAuditService,
   ) { }
 
   // ✅ (1) تم التعديل: حساب الإحصائيات للمدارس غير المحذوفة فقط
@@ -50,12 +56,22 @@ export class SchoolsService {
     return this.prisma.school.findMany({
       where: { isDeleted: false },
       orderBy: { createdAt: 'desc' },
+      include: {
+        districtRef: {
+          include: { province: { select: { id: true, name: true } } },
+        },
+      },
     });
   }
 
   async findByUuid(uuid: string) {
     const school = await this.prisma.school.findUnique({
       where: { uuid },
+      include: {
+        districtRef: {
+          include: { province: { select: { id: true, name: true } } },
+        },
+      },
     });
 
     if (!school || school.isDeleted) {
@@ -75,8 +91,49 @@ export class SchoolsService {
     return base + 1;
   }
 
-  async create(dto: CreateSchoolDto) {
+  async create(
+    dto: CreateSchoolDto,
+    platformUserUuid: string,
+    requestId?: string,
+  ) {
+    if (!platformUserUuid || !platformUserUuid.trim()) {
+      throw new BadRequestException(
+        'تعذّر التحقق من هوية مدير المنصة؛ لا يمكن إنشاء مدرسة دون توثيق في سجل التدقيق.',
+      );
+    }
+
+    const platformAdmin = await this.prisma.platformUser.findUnique({
+      where: { uuid: platformUserUuid },
+      select: { id: true, isActive: true, isDeleted: true },
+    });
+    if (!platformAdmin || platformAdmin.isDeleted || !platformAdmin.isActive) {
+      throw new BadRequestException(
+        'حساب مدير المنصة غير متاح؛ لا يمكن إنشاء مدرسة دون سجل تدقيق معتمد.',
+      );
+    }
+
     const nextCode = await this.generateNextSchoolCode();
+
+    let resolvedProvince = dto.province ?? null;
+    let resolvedProvinceId: number | null = null;
+    let resolvedDistrictName: string | null = null;
+    if (dto.districtId !== undefined) {
+      const district = await this.prisma.district.findUnique({
+        where: { id: dto.districtId },
+        include: { province: { select: { id: true, name: true } } },
+      });
+      if (!district) {
+        throw new BadRequestException('المديرية المحددة غير موجودة');
+      }
+      resolvedProvinceId = district.province.id;
+      resolvedProvince = district.province.name;
+      resolvedDistrictName = district.name;
+    }
+
+    const resolvedSector =
+      dto.sector ?? mapEducationTypeToSchoolSector(dto.educationType);
+    const resolvedEducationType =
+      dto.educationType ?? mapSchoolSectorToEducationType(resolvedSector);
 
     const data: Prisma.SchoolCreateInput = {
       name: dto.name,
@@ -86,29 +143,69 @@ export class SchoolsService {
       phone: dto.phone ?? null,
       email: dto.email ?? null,
       address: dto.address ?? null,
-      province: dto.province ?? null,
-      educationType: dto.educationType ?? null,
+      province: resolvedProvince,
+      district: resolvedDistrictName,
+      ...(dto.districtId !== undefined
+        ? { districtRef: { connect: { id: dto.districtId } } }
+        : {}),
+      educationType: resolvedEducationType,
+      sector: resolvedSector,
       ownerNotes: dto.ownerNotes ?? null,
       primaryColor: dto.primaryColor ?? null,
       secondaryColor: dto.secondaryColor ?? null,
       backgroundColor: dto.backgroundColor ?? null,
     };
 
-    const school = await this.prisma.school.create({ data });
+    // معاملة ذرّية واحدة وإلزامية: إنشاء المدرسة + توثيق الحدث في سجل التدقيق دائماً (أي فشل يُلغي الإنشاء بالكامل)
+    const school = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.school.create({
+        data,
+        include: {
+          districtRef: {
+            include: { province: { select: { id: true, name: true } } },
+          },
+        },
+      });
+
+      await this.supervisionAudit.recordTx(tx, {
+        actorType: 'PLATFORM_ADMIN',
+        actorId: platformAdmin.id,
+        action: 'SCHOOL_CREATED',
+        targetType: 'SCHOOL',
+        targetId: created.uuid,
+        provinceId: resolvedProvinceId,
+        districtId: created.districtId,
+        schoolId: created.id,
+        result: 'SUCCESS',
+        requestId,
+        beforeSafe: null,
+        afterSafe: {
+          schoolCode: created.schoolCode,
+          name: created.name,
+          districtId: created.districtId,
+          sector: created.sector,
+          isExcludedFromSupervision: created.isExcludedFromSupervision,
+          studentAccountsReadyAt: null,
+        },
+      });
+
+      return created;
+    });
     return school;
   }
 
   async update(uuid: string, dto: UpdateSchoolDto) {
     await this.ensureExists(uuid);
 
+    // ⚠️ حقول ملف الإشراف (districtId, sector, isExcludedFromSupervision, studentAccountsReadyAt)
+    // تُعدَّل حصراً في معاملة ذرّية واحدة عبر PATCH /platform/schools/:schoolUuid/supervision-profile
+    // ولا يُسمح بتغييرها عبر مسار التعديل العام حتى لا يحدث حفظ مزدوج أو تفويت للتدقيق.
     const data: Prisma.SchoolUpdateInput = {
       name: dto.name,
       appType: dto.appType as AppType,
       phone: dto.phone,
       email: dto.email,
       address: dto.address,
-      province: dto.province,
-      educationType: dto.educationType,
       ownerNotes: dto.ownerNotes,
       primaryColor: dto.primaryColor,
       secondaryColor: dto.secondaryColor,
@@ -118,6 +215,11 @@ export class SchoolsService {
     return this.prisma.school.update({
       where: { uuid },
       data,
+      include: {
+        districtRef: {
+          include: { province: { select: { id: true, name: true } } },
+        },
+      },
     });
   }
 
