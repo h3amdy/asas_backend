@@ -30,8 +30,16 @@ async function bootstrap() {
   expressApp.set('trust proxy', 'loopback');
 
   // 🛡️ تفعيل CORS بقائمة نطاقات صريحة + credentials: true لدعم Cookies بوابة الإشراف (C-04 أ)
-  // مع السماح للطلبات بلا Origin (تطبيقات الجوال Flutter والأدوات الخادمية)
-  const allowedCorsOrigins = new Set(getSupervisionAllowedOrigins());
+  // مع فصل CORS_ALLOWED_ORIGINS (مثل لوحة المالك والموقع) عن SUPERVISION_ALLOWED_ORIGINS الخاصة بـ CSRF بوابة الإشراف
+  // والسماح للطلبات بلا Origin (تطبيقات الجوال Flutter والأدوات الخادمية)
+  const extraCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const allowedCorsOrigins = new Set([
+    ...getSupervisionAllowedOrigins(),
+    ...extraCorsOrigins,
+  ]);
   app.enableCors({
     origin: (origin, callback) => {
       if (!origin) {
@@ -48,6 +56,7 @@ async function bootstrap() {
     credentials: true,
     allowedHeaders: [
       'Content-Type',
+      'Accept',
       'Authorization',
       'X-CSRF-Token',
       'X-Request-Id',
