@@ -1023,6 +1023,7 @@ export class SupervisionReportingService {
         subject_dictionary_id: number | null;
         subject_name: string;
         grade_name: string;
+        grade_sort: number;
         section_id: number;
       }>
     >(Prisma.sql`
@@ -1037,6 +1038,7 @@ export class SupervisionReportingService {
         sub.dictionary_id AS subject_dictionary_id,
         sub.display_name AS subject_name,
         sg.display_name AS grade_name,
+        sg.sort_order AS grade_sort,
         ss.section_id
       FROM subject_section_teachers sst
       JOIN subject_sections ss ON ss.id = sst.subject_section_id AND ss.is_deleted = false
@@ -1076,7 +1078,17 @@ export class SupervisionReportingService {
         schoolId: number;
         schoolUuid: string;
         schoolName: string;
-        subjects: Map<number, { subjectId: number; subjectDictionaryId: number | null; name: string }>;
+        subjects: Map<
+          number,
+          {
+            subjectId: number;
+            subjectDictionaryId: number | null;
+            name: string;
+            gradeName: string;
+            gradeSort: number;
+            sectionIds: Set<number>;
+          }
+        >;
         grades: Set<string>;
         sectionIds: Set<number>;
       }
@@ -1098,11 +1110,19 @@ export class SupervisionReportingService {
         };
         teacherMap.set(r.teacher_id, entry);
       }
-      entry.subjects.set(r.subject_id, {
-        subjectId: r.subject_id,
-        subjectDictionaryId: r.subject_dictionary_id,
-        name: r.subject_name,
-      });
+      let subj = entry.subjects.get(r.subject_id);
+      if (!subj) {
+        subj = {
+          subjectId: r.subject_id,
+          subjectDictionaryId: r.subject_dictionary_id,
+          name: r.subject_name,
+          gradeName: r.grade_name,
+          gradeSort: r.grade_sort,
+          sectionIds: new Set(),
+        };
+        entry.subjects.set(r.subject_id, subj);
+      }
+      subj.sectionIds.add(r.section_id);
       entry.grades.add(r.grade_name);
       entry.sectionIds.add(r.section_id);
     }
@@ -1315,7 +1335,19 @@ export class SupervisionReportingService {
         teacherUuid: t.teacherUuid,
         name: t.name,
         school: { schoolUuid: t.schoolUuid, name: t.schoolName },
-        subjects: Array.from(t.subjects.values()),
+        subjects: Array.from(t.subjects.values())
+          .sort(
+            (a, b) =>
+              a.gradeSort - b.gradeSort ||
+              a.name.localeCompare(b.name, 'ar'),
+          )
+          .map((s) => ({
+            subjectId: s.subjectId,
+            subjectDictionaryId: s.subjectDictionaryId,
+            name: s.name,
+            gradeName: s.gradeName,
+            sectionsCount: s.sectionIds.size,
+          })),
         assignedGrades: Array.from(t.grades),
         assignedSectionsCount: t.sectionIds.size,
         publishingStatus:

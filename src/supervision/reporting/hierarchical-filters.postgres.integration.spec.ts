@@ -531,11 +531,17 @@ describe('Hierarchical Cascading Filters — Students & Teachers (PostgreSQL)', 
   });
 
   it('listTeachers: gradeId, sectionId, and subjectId strictly filter BOTH included teachers AND lesson/student metrics', async () => {
-    // 1) بدون تصفية: المعلم المتعدد يظهر بـ 3 دروس و3 شعب
+    // 1) بدون تصفية: المعلم المتعدد يظهر بـ 3 دروس و3 شعب ومع كل مادة الصف وعدد الشعب
     const full = await reporting.listTeachers(mkDirector(), { schoolUuid: schoolGovUuid });
     const fullMulti = full.data.items.find((t) => t.teacherUuid === teacherMultiUuid)!;
     expect(fullMulti.publishedLessonsCount).toBe(3);
     expect(fullMulti.assignedSectionsCount).toBe(3);
+    const math7Subj = fullMulti.subjects.find((s) => s.subjectId === subMath7GovId)!;
+    const sci8Subj = fullMulti.subjects.find((s) => s.subjectId === subSci8GovId)!;
+    expect(math7Subj.gradeName).toBe('الصف السابع');
+    expect(math7Subj.sectionsCount).toBe(2);
+    expect(sci8Subj.gradeName).toBe('الصف الثامن');
+    expect(sci8Subj.sectionsCount).toBe(1);
 
     // 2) تصفية بالصف السابع + شعبة أ + رياضيات: يظهر المعلم المتعدد فقط بمؤشرات درس 7أ وحده (1 درس، 100% إنجاز، 90% فهم)
     const filtered7AMath = await reporting.listTeachers(mkDirector(), {
