@@ -502,7 +502,13 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
         const res = await this.reporting.getTeacherLessons(
           actor,
           dto.teacherUuid,
-          { ...baseQuery, sectionId: dto.sectionId, page: 1, limit: 100 },
+          {
+            ...baseQuery,
+            subjectId: dto.subjectId,
+            sectionId: dto.sectionId,
+            page: 1,
+            limit: 100,
+          },
         );
         meta = res.meta;
         title = `تقرير دروس المعلم: ${res.data.teacherSummary.name}`;
@@ -782,7 +788,12 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
       }
       if (dto.subjectId !== undefined) {
         const sub = opts.subjects.find((x) => x.id === dto.subjectId);
-        if (sub) pairs.push(['المادة', sub.name]);
+        if (sub) {
+          pairs.push([
+            'المادة',
+            sub.gradeName ? `${sub.name} — ${sub.gradeName}` : sub.name,
+          ]);
+        }
       } else if (dto.subjectDictionaryId !== undefined) {
         const sd = opts.subjectDictionaries.find((x) => x.id === dto.subjectDictionaryId);
         if (sd) {

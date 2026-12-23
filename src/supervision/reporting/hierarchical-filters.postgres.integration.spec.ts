@@ -636,4 +636,61 @@ describe('Hierarchical Cascading Filters — Students & Teachers (PostgreSQL)', 
     expect(builtStudents.rowCount).toBe(1);
     expect(builtStudents.html).toContain('الرياضيات 7');
   });
+
+  it('getTeacherLessons: returns assignedSubjects separated by grade, filters by subjectId/sectionId, and isolates SUPERVISOR scope', async () => {
+    const allRes = await reporting.getTeacherLessons(mkDirector(), teacherMultiUuid, {});
+    expect(allRes.data.assignedSubjects.length).toBe(2);
+    const mathSub = allRes.data.assignedSubjects.find((s) => s.subjectId === subMath7GovId)!;
+    const sciSub = allRes.data.assignedSubjects.find((s) => s.subjectId === subSci8GovId)!;
+    expect(mathSub).toBeDefined();
+    expect(mathSub.gradeId).toBe(grade7GovId);
+    expect(mathSub.sections.length).toBe(2);
+    expect(mathSub.publishedLessonsCount).toBe(2);
+    expect(sciSub).toBeDefined();
+    expect(sciSub.gradeId).toBe(grade8GovId);
+    expect(sciSub.sections.length).toBe(1);
+    expect(sciSub.publishedLessonsCount).toBe(1);
+
+    // تصفية حسب subjectId فقط (الرياضيات 7)
+    const mathOnly = await reporting.getTeacherLessons(mkDirector(), teacherMultiUuid, {
+      subjectId: subMath7GovId,
+    });
+    expect(mathOnly.data.assignedSubjects.length).toBe(2);
+    expect(mathOnly.data.items.length).toBe(2);
+    expect(mathOnly.data.teacherSummary.publishedLessonsCount).toBe(2);
+
+    // تصفية حسب subjectId + sectionId (الرياضيات 7 - شعبة أ)
+    const mathSecA = await reporting.getTeacherLessons(mkDirector(), teacherMultiUuid, {
+      subjectId: subMath7GovId,
+      sectionId: sec7AId,
+    });
+    expect(mathSecA.data.items.length).toBe(1);
+    expect(mathSecA.data.items[0].sectionId).toBe(sec7AId);
+    expect(mathSecA.data.teacherSummary.avgUnderstandingPercent).toBe(90);
+
+    // عزل نطاق الموجه: يرى الرياضيات 7 فقط ولا يرى العلوم 8
+    const supRes = await reporting.getTeacherLessons(mkSupervisor(), teacherMultiUuid, {});
+    expect(supRes.data.assignedSubjects.map((s) => s.subjectId)).toEqual([subMath7GovId]);
+    expect(supRes.data.items.every((i) => i.subject.subjectId === subMath7GovId)).toBe(true);
+
+    // الموجه لا يستطيع الاستعلام بمادة خارج نطاقه (404 Anti-Enumeration)
+    await expect(
+      reporting.getTeacherLessons(mkSupervisor(), teacherMultiUuid, {
+        subjectId: subSci8GovId,
+      }),
+    ).rejects.toThrow(NotFoundException);
+
+    // PDF export يحترم subjectId وsectionId ويعرض اسم المادة مع الصف
+    const builtTeacherPdf = await pdfService.buildReportHtml(mkDirector(), {
+      reportType: 'TEACHER_LESSONS',
+      mode: 'DETAILED',
+      teacherUuid: teacherMultiUuid,
+      schoolUuid: schoolGovUuid,
+      gradeId: grade7GovId,
+      subjectId: subMath7GovId,
+      sectionId: sec7AId,
+    });
+    expect(builtTeacherPdf.rowCount).toBe(1);
+    expect(builtTeacherPdf.html).toContain('الصف السابع');
+  });
 });

@@ -221,6 +221,12 @@ export class TeacherLessonsQueryDto extends PaginatedReportingQueryDto {
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  subjectId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
   sectionId?: number;
 }
 

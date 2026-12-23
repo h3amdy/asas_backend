@@ -1506,6 +1506,9 @@ export class SupervisionReportingService {
       }
     }
 
+    if (query.subjectId !== undefined) {
+      await this.ctxService.assertSubjectInScope([schoolId], query.subjectId);
+    }
     if (query.sectionId !== undefined) {
       await this.ctxService.assertGradeAndSectionInScope(
         [schoolId],
@@ -1517,6 +1520,10 @@ export class SupervisionReportingService {
     const dictFilterSub = ctx.subjectDictionaryId
       ? Prisma.sql`AND sub.dictionary_id = ${ctx.subjectDictionaryId}`
       : Prisma.empty;
+    const subjectFilter =
+      query.subjectId !== undefined
+        ? Prisma.sql`AND sub.id = ${query.subjectId}`
+        : Prisma.empty;
     const sectionFilter =
       query.sectionId !== undefined
         ? Prisma.sql`AND lt.section_id = ${query.sectionId}`
@@ -1527,6 +1534,100 @@ export class SupervisionReportingService {
     const periodStartResCond = ctx.period.startAt
       ? Prisma.sql`AND r.effective_event_at >= ${ctx.period.startAt}`
       : Prisma.empty;
+
+    // جميع المواد المسندة فعلياً للمعلم ضمن نطاق الصلاحيات (غير مقيدة بـ subjectId / sectionId / subjectDictionaryId)
+    const assignedSubjectRows = await this.prisma.$queryRaw<
+      Array<{
+        subject_id: number;
+        subject_dictionary_id: number | null;
+        subject_name: string;
+        grade_id: number;
+        grade_name: string;
+        grade_sort: number;
+        section_id: number;
+        section_name: string;
+        section_order: number;
+      }>
+    >(Prisma.sql`
+      SELECT DISTINCT
+        sub.id AS subject_id,
+        sub.dictionary_id AS subject_dictionary_id,
+        COALESCE(NULLIF(BTRIM(sub.display_name), ''), sd.default_name) AS subject_name,
+        sg.id AS grade_id,
+        sg.display_name AS grade_name,
+        sg.sort_order AS grade_sort,
+        sec.id AS section_id,
+        sec.name AS section_name,
+        sec.order_index AS section_order
+      FROM subject_section_teachers sst
+      JOIN subject_sections ss ON ss.id = sst.subject_section_id AND ss.is_deleted = false
+      JOIN subjects sub ON sub.id = ss.subject_id AND sub.is_deleted = false AND sub.is_active = true
+      JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false AND sg.is_active = true
+      JOIN sections sec ON sec.id = ss.section_id AND sec.is_deleted = false AND sec.is_active = true
+      LEFT JOIN subject_dictionary sd ON sd.id = sub.dictionary_id
+      WHERE sst.teacher_id = ${teacherUser.id}
+        AND sst.is_active = true
+        AND sst.is_deleted = false
+        AND ${correlatedTeacherSql}
+      ORDER BY sg.sort_order ASC, sg.display_name ASC, subject_name ASC, sec.order_index ASC, sec.name ASC
+    `);
+
+    const assignedSubjectMap = new Map<
+      number,
+      {
+        subjectId: number;
+        subjectDictionaryId: number | null;
+        name: string;
+        gradeId: number;
+        gradeName: string;
+        sections: Array<{ id: number; name: string }>;
+        sectionIds: Set<number>;
+        publishedLessonsCount: number;
+      }
+    >();
+    for (const r of assignedSubjectRows) {
+      let entry = assignedSubjectMap.get(r.subject_id);
+      if (!entry) {
+        entry = {
+          subjectId: r.subject_id,
+          subjectDictionaryId: r.subject_dictionary_id,
+          name: r.subject_name,
+          gradeId: r.grade_id,
+          gradeName: r.grade_name,
+          sections: [],
+          sectionIds: new Set<number>(),
+          publishedLessonsCount: 0,
+        };
+        assignedSubjectMap.set(r.subject_id, entry);
+      }
+      if (!entry.sectionIds.has(r.section_id)) {
+        entry.sectionIds.add(r.section_id);
+        entry.sections.push({ id: r.section_id, name: r.section_name });
+      }
+    }
+
+    if (query.subjectId !== undefined && ctx.scope.role === 'SUPERVISOR' && !assignedSubjectMap.has(query.subjectId)) {
+      const lessonSubjectAllowed = await this.prisma.$queryRaw<Array<{ allowed: boolean }>>(
+        Prisma.sql`
+          SELECT EXISTS (
+            SELECT 1
+            FROM lessons l
+            JOIN subjects sub ON sub.id = l.subject_id
+            WHERE l.teacher_id = ${teacherUser.id}
+              AND l.school_id = ${schoolId}
+              AND l.subject_id = ${query.subjectId}
+              AND l.is_deleted = false
+              AND ${correlatedLessonSql}
+          ) AS allowed
+        `,
+      );
+      if (!lessonSubjectAllowed[0]?.allowed) {
+        throw new NotFoundException({
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: SUPERVISION_NOT_FOUND_MESSAGE,
+        });
+      }
+    }
 
     const assignedSecRows = await this.prisma.$queryRaw<Array<{ cnt: number }>>(
       Prisma.sql`
@@ -1539,11 +1640,23 @@ export class SupervisionReportingService {
           AND sst.is_deleted = false
           AND ${correlatedTeacherSql}
           ${dictFilterSub}
+          ${subjectFilter}
       `,
     );
     const assignedSectionsCount = assignedSecRows[0]?.cnt ?? 0;
 
     const schoolTerm = ctx.schoolTerms.get(schoolId);
+    const serializeAssignedSubjects = () =>
+      Array.from(assignedSubjectMap.values()).map((s) => ({
+        subjectId: s.subjectId,
+        subjectDictionaryId: s.subjectDictionaryId,
+        name: s.name,
+        gradeId: s.gradeId,
+        gradeName: s.gradeName,
+        sections: s.sections,
+        publishedLessonsCount: s.publishedLessonsCount,
+      }));
+
     if (!schoolTerm) {
       const meta = await this.ctxService.buildMeta(ctx, {
         dataFreshnessMode: 'LIVE',
@@ -1566,10 +1679,42 @@ export class SupervisionReportingService {
             avgUnderstandingPercent: null,
             studentsWithResultsCount: 0,
           },
+          assignedSubjects: serializeAssignedSubjects(),
           items: [],
         },
         meta,
       };
+    }
+
+    // عدد الدروس المنشورة خلال الفترة المختارة لكل مادة مسندة (غير مقيد بـ subjectId / sectionId)
+    const subjectLessonCountRows = await this.prisma.$queryRaw<
+      Array<{ subject_id: number; cnt: number }>
+    >(Prisma.sql`
+      SELECT
+        l.subject_id,
+        COUNT(*)::int AS cnt
+      FROM lesson_targets lt
+      JOIN lessons l ON l.id = lt.lesson_id
+      JOIN lesson_templates tpl ON tpl.id = l.template_id
+      JOIN subjects sub ON sub.id = l.subject_id
+      WHERE l.teacher_id = ${teacherUser.id}
+        AND l.school_id = ${schoolId}
+        AND l.year_id = ${schoolTerm.yearId}
+        AND l.term_id = ${schoolTerm.termId}
+        AND l.is_deleted = false
+        AND l.is_active = true
+        AND tpl.is_deleted = false
+        AND lt.published_at IS NOT NULL
+        AND lt.published_at < ${ctx.period.cutoffAt}
+        ${periodStartCond}
+        AND ${correlatedLessonSql}
+      GROUP BY l.subject_id
+    `);
+    for (const row of subjectLessonCountRows) {
+      const entry = assignedSubjectMap.get(row.subject_id);
+      if (entry) {
+        entry.publishedLessonsCount = row.cnt;
+      }
     }
 
     const deliveryRows = await this.prisma.$queryRaw<
@@ -1622,6 +1767,7 @@ export class SupervisionReportingService {
           ${periodStartCond}
           AND ${correlatedLessonSql}
           ${dictFilterSub}
+          ${subjectFilter}
           ${sectionFilter}
       ),
       delivery_students AS (
@@ -1771,6 +1917,7 @@ export class SupervisionReportingService {
           ${periodStartCond}
           AND ${correlatedLessonSql}
           ${dictFilterSub}
+          ${subjectFilter}
           ${sectionFilter}
       ),
       delivery_students AS (
@@ -1867,6 +2014,7 @@ export class SupervisionReportingService {
           avgUnderstandingPercent: round1(summaryAgg?.avg_understanding_percent),
           studentsWithResultsCount: summaryAgg?.students_with_results_count ?? 0,
         },
+        assignedSubjects: serializeAssignedSubjects(),
         items: paged,
       },
       meta,
