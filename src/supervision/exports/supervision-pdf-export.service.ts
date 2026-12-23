@@ -36,6 +36,30 @@ const DEFAULT_SYNC_ROW_LIMIT = 500;
 const HARD_MAX_PDF_ROWS = 2000;
 const SAFE_STORAGE_KEY_REGEX = /^[a-f0-9-]{36}\.pdf$/i;
 
+let cachedLogoDataUri: string | null | undefined;
+
+async function loadMafhooomLogoDataUri(): Promise<string | null> {
+  if (cachedLogoDataUri !== undefined) return cachedLogoDataUri;
+  const candidates = [
+    path.resolve(__dirname, '../../../assets/mafhooom-logo.png'),
+    path.resolve(__dirname, '../../../../assets/mafhooom-logo.png'),
+    path.resolve(process.cwd(), 'assets/mafhooom-logo.png'),
+  ];
+  for (const filePath of candidates) {
+    try {
+      const buf = await fs.readFile(filePath);
+      if (buf.length > 0) {
+        cachedLogoDataUri = `data:image/png;base64,${buf.toString('base64')}`;
+        return cachedLogoDataUri;
+      }
+    } catch {
+      // جرّب المسار التالي
+    }
+  }
+  cachedLogoDataUri = null;
+  return null;
+}
+
 interface BuiltReportHtml {
   title: string;
   fileName: string;
@@ -618,6 +642,11 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
         });
     }
 
+    const logoDataUri = await loadMafhooomLogoDataUri();
+    const brandMarkHtml = logoDataUri
+      ? `<img src="${logoDataUri}" alt="شعار منصة مفهوم" class="brand-logo" />`
+      : '';
+
     const html = `<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -626,9 +655,13 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
   <style>
     @page { size: A4; margin: 14mm 12mm 16mm 12mm; }
     body { font-family: 'DejaVu Sans', 'Noto Naskh Arabic', Arial, sans-serif; color: #0f172a; font-size: 11px; direction: rtl; margin: 0; }
-    .header { border-bottom: 2px solid #0ea5e9; padding-bottom: 10px; margin-bottom: 14px; }
-    .header h1 { margin: 0 0 6px 0; font-size: 17px; color: #0369a1; }
-    .meta-grid { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 10px; color: #334155; }
+    .header { border-bottom: 2px solid #15354c; padding-bottom: 10px; margin-bottom: 14px; }
+    .brand-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+    .brand-logo { width: 42px; height: 42px; object-fit: contain; flex-shrink: 0; }
+    .brand-text { display: flex; flex-direction: column; gap: 2px; }
+    .brand-eyebrow { font-size: 9.5px; font-weight: 700; color: #276b87; letter-spacing: 0.1px; }
+    .header h1 { margin: 0; font-size: 16px; color: #15354c; }
+    .meta-grid { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 9.8px; color: #334155; }
     .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
     .kpi-card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; background: #f8fafc; }
     .kpi-label { font-size: 9.5px; color: #475569; margin-bottom: 3px; }
@@ -643,7 +676,13 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
 </head>
 <body>
   <div class="header">
-    <h1>${escapeHtml(title)}</h1>
+    <div class="brand-row">
+      ${brandMarkHtml}
+      <div class="brand-text">
+        <div class="brand-eyebrow">منصة مفهوم — بوابة الإشراف والتقارير</div>
+        <h1>${escapeHtml(title)}</h1>
+      </div>
+    </div>
     <div class="meta-grid">
       <div><strong>المُصدِر:</strong> ${escapeHtml(actor.name)} (${escapeHtml(actor.jobTitle)})</div>
       <div><strong>المحافظة:</strong> ${escapeHtml(meta?.appliedScope?.provinceName ?? '—')}</div>
