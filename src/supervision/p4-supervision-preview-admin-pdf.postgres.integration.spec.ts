@@ -666,12 +666,96 @@ describe('P4 Lesson Preview, Media Isolation, Guidance/Admin Management, PDF Exp
       lessonA1MathUuid,
     );
     expect(preview.data.lesson.title).toBe('الكسور العشرية');
+    expect(preview.data.lesson.totalScore).toBe(10);
+    expect(preview.data.lesson.questionsCount).toBe(1);
+    expect(preview.data.lesson.blocksCount).toBe(1);
+    expect(preview.data.lesson.mediaCount).toBe(1);
+    expect(preview.data.lesson.coverAsset?.kind).toBe('IMAGE');
+    expect(preview.data.lesson.coverAsset?.mimeType).toBe('image/png');
+    expect(preview.data.lesson.coverAsset?.contentType).toBe('image/png');
+    expect(preview.data.lesson.coverAsset?.availableVariants).toEqual(['medium']);
     expect(preview.data.blocks).toHaveLength(1);
     expect(preview.data.questions).toHaveLength(1);
     expect(preview.data.questions[0].options).toHaveLength(2);
     expect(preview.data.teacherContact.whatsappAvailable).toBe(true);
     expect(preview.data.teacherContact.whatsappPhoneE164).toBe('967771112223');
     expect(preview.data.teacherContact.prefilledMessage).toContain('الكسور العشرية');
+
+    // 1.5) تحقق manifest الفيديو (schema_version: 1) + بديل lesson_contents للدروس القديمة
+    const legacyVideo = await prisma.mediaAsset.create({
+      data: {
+        schoolId: schoolAId,
+        ownerType: 'SCHOOL',
+        kind: 'VIDEO',
+        contentType: 'video/mp4',
+        sizeBytes: 54321,
+        sha256: `sha_vid_${runSuffix}`,
+        storageProvider: 'R2',
+        processingStatus: 'DONE',
+        variantsJson: JSON.stringify({
+          schema_version: 1,
+          quality_ladder: [360, 480],
+          preferred_variant: '480p',
+          thumb: { status: 'VERIFIED', storage_key: `t_${runSuffix}.jpg` },
+          variants: {
+            '360p': { status: 'VERIFIED', storage_key: `v360_${runSuffix}.mp4` },
+            '480p': { status: 'VERIFIED', storage_key: `v480_${runSuffix}.mp4` },
+            '720p': { status: 'PENDING', storage_key: `v720_${runSuffix}.mp4` },
+          },
+        }),
+      },
+    });
+    const tplLegacy = await prisma.lessonTemplate.create({
+      data: {
+        subjectId: subjAMathId,
+        title: 'درس قديم بالفيديو',
+        orderIndex: 99,
+      },
+    });
+    await prisma.lessonContent.create({
+      data: {
+        templateId: tplLegacy.id,
+        type: 'VIDEO',
+        title: 'مقطع شرح قديم',
+        contentText: 'شرح إضافي للدرس القديم',
+        mediaAssetId: legacyVideo.id,
+        orderIndex: 1,
+      },
+    });
+    const lLegacy = await prisma.lesson.create({
+      data: {
+        schoolId: schoolAId,
+        subjectId: subjAMathId,
+        templateId: tplLegacy.id,
+        yearId: yearAId,
+        termId: termA1Id,
+        teacherId: teacherA1Id,
+        status: 'PUBLISHED',
+        targets: { create: { sectionId: sectionA1Id, publishedAt: octPub } },
+      },
+    });
+    const legacyPreview = await previewService.getLessonPreview(
+      supervisor1Actor,
+      lLegacy.uuid,
+    );
+    expect(legacyPreview.data.blocks).toHaveLength(1);
+    expect(legacyPreview.data.blocks[0].title).toBe('مقطع شرح قديم');
+    expect(legacyPreview.data.blocks[0].items[0].textContent).toBe('شرح إضافي للدرس القديم');
+    const vidRef = legacyPreview.data.blocks[0].items[0].media;
+    expect(vidRef?.kind).toBe('VIDEO');
+    expect(vidRef?.mimeType).toBe('video/mp4');
+    expect(vidRef?.contentType).toBe('video/mp4');
+    expect(vidRef?.availableVariants).toEqual(['360p', '480p']);
+    expect(vidRef?.preferredVariant).toBe('480p');
+    expect(vidRef?.hasThumb).toBe(true);
+    expect(legacyPreview.data.lesson.mediaCount).toBe(1);
+
+    // تنظيف فوري لسجلات الدرس القديم المؤقتة داخل الاختبار نفسه
+    await prisma.lessonTarget.deleteMany({ where: { lessonId: lLegacy.id } });
+    await prisma.lesson.delete({ where: { id: lLegacy.id } });
+    await prisma.lessonContent.deleteMany({ where: { templateId: tplLegacy.id } });
+    await prisma.lessonTemplate.delete({ where: { id: tplLegacy.id } });
+    await prisma.mediaAsset.delete({ where: { id: legacyVideo.id } });
 
     // صفر كتابة في student_lesson_progress
     const progressAfter = await prisma.studentLessonProgress.count({
@@ -978,6 +1062,11 @@ describe('P4 Lesson Preview, Media Isolation, Guidance/Admin Management, PDF Exp
     expect(pngHeaders.contentType).toBe('image/png');
     expect(pngHeaders.contentDisposition).toBe('inline');
     expect(pngHeaders.csp).toContain('sandbox');
+
+    const opusHeaders = resolveSafeMediaResponseHeaders('audio/opus', 'asset-opus-1');
+    expect(opusHeaders.contentType).toBe('audio/opus');
+    expect(opusHeaders.contentDisposition).toBe('inline');
+    expect(opusHeaders.csp).toContain('sandbox');
 
     // محاكاة امتلاء طابور PDF + إثبات الذرّية عند التزامن (pg_advisory_xact_lock -> يقبل طلباً واحداً ويرفض الثاني بـ 503!)
     const prevMaxQueue = process.env.SUPERVISION_PDF_MAX_QUEUE;

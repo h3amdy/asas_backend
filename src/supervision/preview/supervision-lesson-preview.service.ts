@@ -172,10 +172,34 @@ export class SupervisionLessonPreviewService {
             coverMediaAsset: {
               select: {
                 uuid: true,
+                kind: true,
                 contentType: true,
                 storageProvider: true,
                 processingStatus: true,
                 variantsJson: true,
+                isDeleted: true,
+              },
+            },
+            contents: {
+              where: { isDeleted: false },
+              orderBy: [{ orderIndex: 'asc' }, { id: 'asc' }],
+              select: {
+                uuid: true,
+                type: true,
+                title: true,
+                contentText: true,
+                orderIndex: true,
+                mediaAsset: {
+                  select: {
+                    uuid: true,
+                    kind: true,
+                    contentType: true,
+                    storageProvider: true,
+                    processingStatus: true,
+                    variantsJson: true,
+                    isDeleted: true,
+                  },
+                },
               },
             },
             contentBlocks: {
@@ -197,6 +221,7 @@ export class SupervisionLessonPreviewService {
                     mediaAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -222,6 +247,7 @@ export class SupervisionLessonPreviewService {
                 questionImageAsset: {
                   select: {
                     uuid: true,
+                    kind: true,
                     contentType: true,
                     storageProvider: true,
                     processingStatus: true,
@@ -232,6 +258,7 @@ export class SupervisionLessonPreviewService {
                 questionAudioAsset: {
                   select: {
                     uuid: true,
+                    kind: true,
                     contentType: true,
                     storageProvider: true,
                     processingStatus: true,
@@ -242,6 +269,7 @@ export class SupervisionLessonPreviewService {
                 explanationImageAsset: {
                   select: {
                     uuid: true,
+                    kind: true,
                     contentType: true,
                     storageProvider: true,
                     processingStatus: true,
@@ -252,6 +280,7 @@ export class SupervisionLessonPreviewService {
                 explanationAudioAsset: {
                   select: {
                     uuid: true,
+                    kind: true,
                     contentType: true,
                     storageProvider: true,
                     processingStatus: true,
@@ -270,6 +299,7 @@ export class SupervisionLessonPreviewService {
                     imageAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -280,6 +310,7 @@ export class SupervisionLessonPreviewService {
                     audioAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -302,6 +333,7 @@ export class SupervisionLessonPreviewService {
                     leftImageAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -312,6 +344,7 @@ export class SupervisionLessonPreviewService {
                     leftAudioAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -322,6 +355,7 @@ export class SupervisionLessonPreviewService {
                     rightImageAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -332,6 +366,7 @@ export class SupervisionLessonPreviewService {
                     rightAudioAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -352,6 +387,7 @@ export class SupervisionLessonPreviewService {
                     imageAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -362,6 +398,7 @@ export class SupervisionLessonPreviewService {
                     audioAsset: {
                       select: {
                         uuid: true,
+                        kind: true,
                         contentType: true,
                         storageProvider: true,
                         processingStatus: true,
@@ -402,6 +439,7 @@ export class SupervisionLessonPreviewService {
       asset:
         | {
             uuid: string;
+            kind: string;
             contentType: string;
             storageProvider: string;
             processingStatus: string;
@@ -412,23 +450,85 @@ export class SupervisionLessonPreviewService {
         | undefined,
     ) => {
       if (!asset || asset.isDeleted) return null;
+      const kind = String(asset.kind || '').toUpperCase();
       let availableVariants: string[] = [];
+      let preferredVariant: string | null = null;
+      let hasThumb = false;
+
       if (asset.variantsJson) {
         try {
           const parsed = JSON.parse(asset.variantsJson);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            availableVariants = Object.keys(parsed);
+            const rec = parsed as Record<string, unknown>;
+            // الفيديو يستخدم manifest متداخل (schema_version: 1)
+            if (
+              kind === 'VIDEO' &&
+              rec.variants &&
+              typeof rec.variants === 'object' &&
+              !Array.isArray(rec.variants)
+            ) {
+              const tierMap = rec.variants as Record<string, unknown>;
+              availableVariants = Object.entries(tierMap)
+                .filter(([, meta]) => {
+                  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+                    return false;
+                  }
+                  return (meta as Record<string, unknown>).status === 'VERIFIED';
+                })
+                .map(([tier]) => tier);
+              const rawPref =
+                typeof rec.preferred_variant === 'string'
+                  ? rec.preferred_variant.trim()
+                  : '';
+              if (rawPref && availableVariants.includes(rawPref)) {
+                preferredVariant = rawPref;
+              } else if (availableVariants.length > 0) {
+                preferredVariant = availableVariants[availableVariants.length - 1];
+              }
+              const thumbObj = rec.thumb;
+              hasThumb = Boolean(
+                thumbObj &&
+                  typeof thumbObj === 'object' &&
+                  !Array.isArray(thumbObj) &&
+                  (thumbObj as Record<string, unknown>).status === 'VERIFIED',
+              );
+            } else {
+              // الأنواع المسطحة (IMAGE / AUDIO / DOCUMENT)
+              const entries = Object.entries(rec).filter(
+                ([, meta]) =>
+                  meta && typeof meta === 'object' && !Array.isArray(meta),
+              );
+              const hasExplicitStatus = entries.some(
+                ([, meta]) =>
+                  typeof (meta as Record<string, unknown>).status === 'string',
+              );
+              availableVariants = entries
+                .filter(([, meta]) =>
+                  hasExplicitStatus
+                    ? (meta as Record<string, unknown>).status === 'VERIFIED'
+                    : true,
+                )
+                .map(([k]) => k);
+              hasThumb = availableVariants.includes('thumb');
+            }
           }
         } catch {
           availableVariants = [];
+          preferredVariant = null;
+          hasThumb = false;
         }
       }
+
       return {
         assetUuid: asset.uuid,
+        kind,
         mimeType: asset.contentType,
+        contentType: asset.contentType,
         storageProvider: asset.storageProvider,
         status: asset.processingStatus,
         availableVariants,
+        preferredVariant,
+        hasThumb,
         metaUrl: `/api/v1/supervision/lessons/${lesson.uuid}/media/${asset.uuid}/meta`,
         downloadUrlEndpoint: `/api/v1/supervision/lessons/${lesson.uuid}/media/${asset.uuid}/download-url`,
       };
@@ -437,6 +537,126 @@ export class SupervisionLessonPreviewService {
     const teacherName = lesson.teacher?.user?.name ?? '';
     const teacherPhone = normalizeWhatsappPhone(lesson.teacher?.user?.phone);
     const lessonTitle = lesson.template.title;
+
+    // استخدام contentBlocks إن وُجدت، وإلا التحويل التلقائي من lesson_contents القديمة (4 دروس منشورة)
+    const normalizedBlocks =
+      lesson.template.contentBlocks.length > 0
+        ? lesson.template.contentBlocks.map((b) => ({
+            blockUuid: b.uuid,
+            title: b.title,
+            orderIndex: b.orderIndex,
+            items: b.items.map((it) => ({
+              itemUuid: it.uuid,
+              itemType: it.itemType,
+              orderIndex: it.orderIndex,
+              textContent: it.textContent,
+              caption: it.caption,
+              media: formatMediaRef(it.mediaAsset),
+            })),
+          }))
+        : lesson.template.contents.map((c) => ({
+            blockUuid: c.uuid,
+            title: c.title,
+            orderIndex: c.orderIndex,
+            items: [
+              {
+                itemUuid: c.uuid,
+                itemType: c.type,
+                orderIndex: 0,
+                textContent: c.contentText,
+                caption: null,
+                media: formatMediaRef(c.mediaAsset),
+              },
+            ],
+          }));
+
+    const formattedQuestions = lesson.template.questions.map((q) => ({
+      questionUuid: q.uuid,
+      orderIndex: q.orderIndex,
+      type: q.type,
+      score: q.score,
+      instructionText: q.instructionText,
+      questionText: q.questionText,
+      questionImage: formatMediaRef(q.questionImageAsset),
+      questionAudio: formatMediaRef(q.questionAudioAsset),
+      options: q.options.map((o) => ({
+        optionUuid: o.uuid,
+        orderIndex: o.orderIndex,
+        optionText: o.optionText,
+        isCorrect: o.isCorrect,
+        image: formatMediaRef(o.imageAsset),
+        audio: formatMediaRef(o.audioAsset),
+      })),
+      matchingPairs: q.matchingPairs.map((m) => ({
+        pairUuid: m.uuid,
+        pairKey: m.pairKey,
+        leftText: m.leftText,
+        rightText: m.rightText,
+        leftOrderIndex: m.leftOrderIndex,
+        rightOrderIndex: m.rightOrderIndex,
+        leftImage: formatMediaRef(m.leftImageAsset),
+        leftAudio: formatMediaRef(m.leftAudioAsset),
+        rightImage: formatMediaRef(m.rightImageAsset),
+        rightAudio: formatMediaRef(m.rightAudioAsset),
+      })),
+      orderingItems: q.orderingItems.map((oi) => ({
+        itemUuid: oi.uuid,
+        itemText: oi.itemText,
+        orderIndex: oi.orderIndex,
+        correctIndex: oi.correctIndex,
+        image: formatMediaRef(oi.imageAsset),
+        audio: formatMediaRef(oi.audioAsset),
+      })),
+      fillBlanks: q.fillBlanks.map((fb) => ({
+        blankUuid: fb.uuid,
+        blankKey: fb.blankKey,
+        orderIndex: fb.orderIndex,
+        placeholder: fb.placeholder,
+      })),
+      fillAnswers: q.fillAnswers.map((fa) => ({
+        answerUuid: fa.uuid,
+        blankKey: fa.blankKey,
+        answerText: fa.answerText,
+        isPrimary: fa.isPrimary,
+      })),
+      explanationText: q.explanationText,
+      explanationImage: formatMediaRef(q.explanationImageAsset),
+      explanationAudio: formatMediaRef(q.explanationAudioAsset),
+    }));
+
+    const coverAsset = formatMediaRef(lesson.template.coverMediaAsset);
+    const totalScore = formattedQuestions.reduce(
+      (sum, q) => sum + (Number.isFinite(Number(q.score)) ? Number(q.score) : 0),
+      0,
+    );
+    const mediaAssetUuids = new Set<string>();
+    const trackMedia = (m: { assetUuid: string } | null) => {
+      if (m?.assetUuid) mediaAssetUuids.add(m.assetUuid);
+    };
+    trackMedia(coverAsset);
+    for (const b of normalizedBlocks) {
+      for (const it of b.items) trackMedia(it.media);
+    }
+    for (const q of formattedQuestions) {
+      trackMedia(q.questionImage);
+      trackMedia(q.questionAudio);
+      trackMedia(q.explanationImage);
+      trackMedia(q.explanationAudio);
+      for (const o of q.options) {
+        trackMedia(o.image);
+        trackMedia(o.audio);
+      }
+      for (const m of q.matchingPairs) {
+        trackMedia(m.leftImage);
+        trackMedia(m.leftAudio);
+        trackMedia(m.rightImage);
+        trackMedia(m.rightAudio);
+      }
+      for (const oi of q.orderingItems) {
+        trackMedia(oi.image);
+        trackMedia(oi.audio);
+      }
+    }
 
     return {
       data: {
@@ -447,6 +667,10 @@ export class SupervisionLessonPreviewService {
           subjectName: lesson.subject.displayName,
           unitTitle: lesson.template.unit?.title ?? null,
           schoolName: lesson.school.displayName || lesson.school.name,
+          totalScore,
+          questionsCount: formattedQuestions.length,
+          blocksCount: normalizedBlocks.length,
+          mediaCount: mediaAssetUuids.size,
           publishedSections: lesson.targets.map((t) => ({
             gradeId: t.section.grade.id,
             gradeName: t.section.grade.displayName,
@@ -454,7 +678,7 @@ export class SupervisionLessonPreviewService {
             sectionName: t.section.name,
             publishedAt: toAdenIsoString(t.publishedAt),
           })),
-          coverAsset: formatMediaRef(lesson.template.coverMediaAsset),
+          coverAsset,
         },
         teacherContact: {
           name: teacherName || null,
@@ -465,72 +689,8 @@ export class SupervisionLessonPreviewService {
             ? `السلام عليكم ${teacherName ? `أستاذ ${teacherName}` : ''}، بخصوص درس: ${lessonTitle}`
             : null,
         },
-        blocks: lesson.template.contentBlocks.map((b) => ({
-          blockUuid: b.uuid,
-          title: b.title,
-          orderIndex: b.orderIndex,
-          items: b.items.map((it) => ({
-            itemUuid: it.uuid,
-            itemType: it.itemType,
-            orderIndex: it.orderIndex,
-            textContent: it.textContent,
-            caption: it.caption,
-            media: formatMediaRef(it.mediaAsset),
-          })),
-        })),
-        questions: lesson.template.questions.map((q) => ({
-          questionUuid: q.uuid,
-          orderIndex: q.orderIndex,
-          type: q.type,
-          score: q.score,
-          instructionText: q.instructionText,
-          questionText: q.questionText,
-          questionImage: formatMediaRef(q.questionImageAsset),
-          questionAudio: formatMediaRef(q.questionAudioAsset),
-          options: q.options.map((o) => ({
-            optionUuid: o.uuid,
-            orderIndex: o.orderIndex,
-            optionText: o.optionText,
-            isCorrect: o.isCorrect,
-            image: formatMediaRef(o.imageAsset),
-            audio: formatMediaRef(o.audioAsset),
-          })),
-          matchingPairs: q.matchingPairs.map((m) => ({
-            pairUuid: m.uuid,
-            pairKey: m.pairKey,
-            leftText: m.leftText,
-            rightText: m.rightText,
-            leftOrderIndex: m.leftOrderIndex,
-            rightOrderIndex: m.rightOrderIndex,
-            leftImage: formatMediaRef(m.leftImageAsset),
-            leftAudio: formatMediaRef(m.leftAudioAsset),
-            rightImage: formatMediaRef(m.rightImageAsset),
-            rightAudio: formatMediaRef(m.rightAudioAsset),
-          })),
-          orderingItems: q.orderingItems.map((oi) => ({
-            itemUuid: oi.uuid,
-            itemText: oi.itemText,
-            orderIndex: oi.orderIndex,
-            correctIndex: oi.correctIndex,
-            image: formatMediaRef(oi.imageAsset),
-            audio: formatMediaRef(oi.audioAsset),
-          })),
-          fillBlanks: q.fillBlanks.map((fb) => ({
-            blankUuid: fb.uuid,
-            blankKey: fb.blankKey,
-            orderIndex: fb.orderIndex,
-            placeholder: fb.placeholder,
-          })),
-          fillAnswers: q.fillAnswers.map((fa) => ({
-            answerUuid: fa.uuid,
-            blankKey: fa.blankKey,
-            answerText: fa.answerText,
-            isPrimary: fa.isPrimary,
-          })),
-          explanationText: q.explanationText,
-          explanationImage: formatMediaRef(q.explanationImageAsset),
-          explanationAudio: formatMediaRef(q.explanationAudioAsset),
-        })),
+        blocks: normalizedBlocks,
+        questions: formattedQuestions,
       },
     };
   }

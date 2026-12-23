@@ -37,6 +37,7 @@ export const SAFE_INLINE_MEDIA_MIME_TYPES = new Set([
   'audio/mpeg',
   'audio/mp4',
   'audio/ogg',
+  'audio/opus',
   'audio/webm',
   'audio/wav',
   'audio/aac',
@@ -101,12 +102,12 @@ export class SupervisionLessonPreviewController {
     );
   }
 
-  /** إصدار رابط Presigned R2 مؤقت لأصل وسائط داخل الدرس (60/min، 600/hour) */
+  /** إصدار رابط Presigned R2 مؤقت لأصل وسائط داخل الدرس (180/min، 1200/hour) */
   @Get(':lessonUuid/media/:assetUuid/download-url')
   @UseGuards(ThrottlerGuard)
   @Throttle({
-    short: { ttl: 60000, limit: 60 },
-    long: { ttl: 3600000, limit: 600 },
+    short: { ttl: 60000, limit: 180 },
+    long: { ttl: 3600000, limit: 1200 },
   })
   getMediaDownloadUrl(
     @Req() req: SupervisionRequest,
