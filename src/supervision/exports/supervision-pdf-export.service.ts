@@ -653,25 +653,36 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
   <meta charset="UTF-8" />
   <title>${escapeHtml(title)}</title>
   <style>
+    :root {
+      --pdf-brand-primary: #15354c;
+      --pdf-brand-secondary: #276b87;
+      --pdf-text: #0f172a;
+      --pdf-text-secondary: #334155;
+      --pdf-text-muted: #475569;
+      --pdf-text-footer: #64748b;
+      --pdf-border: #cbd5e1;
+      --pdf-surface: #f8fafc;
+      --pdf-thead-bg: #e2e8f0;
+    }
     @page { size: A4; margin: 14mm 12mm 16mm 12mm; }
-    body { font-family: 'DejaVu Sans', 'Noto Naskh Arabic', Arial, sans-serif; color: #0f172a; font-size: 11px; direction: rtl; margin: 0; }
-    .header { border-bottom: 2px solid #15354c; padding-bottom: 10px; margin-bottom: 14px; }
+    body { font-family: 'DejaVu Sans', 'Noto Naskh Arabic', Arial, sans-serif; color: var(--pdf-text); font-size: 11px; direction: rtl; margin: 0; }
+    .header { border-bottom: 2px solid var(--pdf-brand-primary); padding-bottom: 10px; margin-bottom: 14px; }
     .brand-row { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
     .brand-logo { width: 42px; height: 42px; object-fit: contain; flex-shrink: 0; }
     .brand-text { display: flex; flex-direction: column; gap: 2px; }
-    .brand-eyebrow { font-size: 9.5px; font-weight: 700; color: #276b87; letter-spacing: 0.1px; }
-    .header h1 { margin: 0; font-size: 16px; color: #15354c; }
-    .meta-grid { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 9.8px; color: #334155; }
+    .brand-eyebrow { font-size: 9.5px; font-weight: 700; color: var(--pdf-brand-secondary); letter-spacing: 0.1px; }
+    .header h1 { margin: 0; font-size: 16px; color: var(--pdf-brand-primary); }
+    .meta-grid { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 9.8px; color: var(--pdf-text-secondary); }
     .kpi-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
-    .kpi-card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; background: #f8fafc; }
-    .kpi-label { font-size: 9.5px; color: #475569; margin-bottom: 3px; }
-    .kpi-val { font-size: 13px; font-weight: 700; color: #0f172a; }
-    h2 { font-size: 13px; color: #0f172a; margin: 12px 0 6px 0; }
+    .kpi-card { border: 1px solid var(--pdf-border); border-radius: 6px; padding: 8px; background: var(--pdf-surface); }
+    .kpi-label { font-size: 9.5px; color: var(--pdf-text-muted); margin-bottom: 3px; }
+    .kpi-val { font-size: 13px; font-weight: 700; color: var(--pdf-text); }
+    h2 { font-size: 13px; color: var(--pdf-text); margin: 12px 0 6px 0; }
     table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 10px; }
-    th, td { border: 1px solid #cbd5e1; padding: 5px 6px; text-align: right; }
-    th { background: #e2e8f0; font-weight: 700; }
-    tr:nth-child(even) td { background: #f8fafc; }
-    .footer { margin-top: 14px; padding-top: 6px; border-top: 1px solid #cbd5e1; font-size: 9px; color: #64748b; display: flex; justify-content: space-between; }
+    th, td { border: 1px solid var(--pdf-border); padding: 5px 6px; text-align: right; }
+    th { background: var(--pdf-thead-bg); font-weight: 700; }
+    tr:nth-child(even) td { background: var(--pdf-surface); }
+    .footer { margin-top: 14px; padding-top: 6px; border-top: 1px solid var(--pdf-border); font-size: 9px; color: var(--pdf-text-footer); display: flex; justify-content: space-between; }
   </style>
 </head>
 <body>
