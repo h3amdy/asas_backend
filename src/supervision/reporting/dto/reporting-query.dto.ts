@@ -126,7 +126,69 @@ export class SchoolsReportQueryDto extends PaginatedReportingQueryDto {
 
 export class SchoolDetailQueryDto extends BaseReportingQueryDto {}
 
+export class FilterOptionsQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  districtId?: number;
+
+  @IsOptional()
+  @IsIn(['GOVERNMENT', 'PRIVATE'])
+  sector?: 'GOVERNMENT' | 'PRIVATE';
+
+  @IsOptional()
+  @IsUUID()
+  schoolUuid?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  gradeDictionaryId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  gradeId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  sectionId?: number;
+
+  @IsOptional()
+  @IsIn(['STUDENTS', 'TEACHERS'])
+  context?: 'STUDENTS' | 'TEACHERS';
+}
+
 export class TeachersReportQueryDto extends PaginatedReportingQueryDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  gradeDictionaryId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  gradeId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  sectionId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  subjectId?: number;
+
   @IsOptional()
   @IsIn(['PUBLISHED', 'NO_LESSONS_IN_PERIOD'])
   publishingStatus?: 'PUBLISHED' | 'NO_LESSONS_IN_PERIOD';
@@ -167,6 +229,12 @@ export class StudentsReportQueryDto extends PaginatedReportingQueryDto {
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  gradeDictionaryId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
   gradeId?: number;
 
   @IsOptional()
@@ -174,6 +242,12 @@ export class StudentsReportQueryDto extends PaginatedReportingQueryDto {
   @IsInt()
   @Min(1)
   sectionId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  subjectId?: number;
 
   @IsOptional()
   @IsIn(['LOGGED_IN', 'NEVER_LOGGED_IN'])

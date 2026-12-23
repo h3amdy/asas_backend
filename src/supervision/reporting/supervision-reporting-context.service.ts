@@ -233,6 +233,21 @@ export class SupervisionReportingContextService {
   }
 
   /**
+   * حسم نطاق الفاعل وفحص المورد الجغرافي عند تمريره (يُستخدم أيضاً في /filter-options).
+   */
+  async resolveActorScope(actor: SupervisionAuthenticatedActor, now: Date = new Date()) {
+    return this.scopeResolver.resolveScope(actor, now);
+  }
+
+  async assertDistrictInScope(scope: ResolvedSupervisionScope, districtId: number) {
+    return this.scopeResolver.assertDistrictInScope(scope, districtId);
+  }
+
+  async assertSchoolInScope(scope: ResolvedSupervisionScope, schoolUuid: string) {
+    return this.scopeResolver.assertSchoolInScope(scope, schoolUuid);
+  }
+
+  /**
    * التحقق من انتماء gradeId / sectionId للمدارس الفعلية في النطاق (404 Anti-Enumeration).
    */
   async assertGradeAndSectionInScope(
@@ -245,6 +260,7 @@ export class SupervisionReportingContextService {
         where: {
           id: gradeId,
           isDeleted: false,
+          isActive: true,
           schoolId: { in: effectiveSchoolIds },
         },
         select: { id: true },
@@ -276,6 +292,33 @@ export class SupervisionReportingContextService {
           message: SUPERVISION_NOT_FOUND_MESSAGE,
         });
       }
+    }
+  }
+
+  /**
+   * التحقق من انتماء subjectId للمدارس الفعلية في النطاق والصف المختار إن وُجد (404 Anti-Enumeration).
+   */
+  async assertSubjectInScope(
+    effectiveSchoolIds: number[],
+    subjectId?: number,
+    gradeId?: number,
+  ): Promise<void> {
+    if (subjectId === undefined) return;
+    const subject = await this.prisma.subject.findFirst({
+      where: {
+        id: subjectId,
+        isDeleted: false,
+        isActive: true,
+        schoolId: { in: effectiveSchoolIds },
+        ...(gradeId !== undefined ? { gradeId } : {}),
+      },
+      select: { id: true },
+    });
+    if (!subject) {
+      throw new NotFoundException({
+        errorCode: 'RESOURCE_NOT_FOUND',
+        message: SUPERVISION_NOT_FOUND_MESSAGE,
+      });
     }
   }
 

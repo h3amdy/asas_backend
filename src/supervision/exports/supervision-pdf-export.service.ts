@@ -454,6 +454,10 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
       case 'TEACHERS_REPORT': {
         const res = await this.reporting.listTeachers(actor, {
           ...baseQuery,
+          gradeDictionaryId: dto.gradeDictionaryId,
+          gradeId: dto.gradeId,
+          sectionId: dto.sectionId,
+          subjectId: dto.subjectId,
           page: 1,
           limit: 100,
         });
@@ -544,8 +548,10 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
       case 'STUDENTS_REPORT': {
         const res = await this.reporting.listStudents(actor, {
           ...baseQuery,
+          gradeDictionaryId: dto.gradeDictionaryId,
           gradeId: dto.gradeId,
           sectionId: dto.sectionId,
+          subjectId: dto.subjectId,
           page: 1,
           limit: 100,
         });
@@ -642,6 +648,14 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
         });
     }
 
+    const filterMetaPairs = await this.resolvePdfFilterLabels(actor, dto);
+    const extraMetaHtml = filterMetaPairs
+      .map(
+        ([label, val]) =>
+          `<div><strong>${escapeHtml(label)}:</strong> ${escapeHtml(val)}</div>`,
+      )
+      .join('');
+
     const logoDataUri = await loadMafhooomLogoDataUri();
     const brandMarkHtml = logoDataUri
       ? `<img src="${logoDataUri}" alt="شعار منصة مفهوم" class="brand-logo" />`
@@ -702,6 +716,7 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
       <div><strong>وقت التوليد:</strong> ${escapeHtml(generatedAt)}</div>
       <div><strong>آخر مزامنة للطلاب:</strong> ${escapeHtml(meta?.lastStudentSyncAt ?? 'لا توجد')}</div>
       <div><strong>تغطية ربط القاموس الموحد:</strong> ${escapeHtml(fmtPct(meta?.dataQuality?.subjectDictionaryCoveragePercent, '—'))}</div>
+      ${extraMetaHtml}
     </div>
   </div>
   ${bodyHtml}
@@ -713,6 +728,75 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
 </html>`;
 
     return { title, fileName, html, rowCount };
+  }
+
+  private async resolvePdfFilterLabels(
+    actor: SupervisionAuthenticatedActor,
+    dto: ExportSupervisionPdfDto,
+  ): Promise<Array<[string, string]>> {
+    const pairs: Array<[string, string]> = [];
+    const hasFilter =
+      dto.districtId !== undefined ||
+      dto.sector !== undefined ||
+      dto.schoolUuid !== undefined ||
+      dto.gradeDictionaryId !== undefined ||
+      dto.gradeId !== undefined ||
+      dto.sectionId !== undefined ||
+      dto.subjectId !== undefined ||
+      dto.subjectDictionaryId !== undefined;
+    if (!hasFilter) return pairs;
+
+    try {
+      const opts = await this.reporting.getFilterOptions(actor, {
+        districtId: dto.districtId,
+        sector: dto.sector,
+        schoolUuid: dto.schoolUuid,
+        gradeDictionaryId: dto.gradeDictionaryId,
+        gradeId: dto.gradeId,
+        sectionId: dto.sectionId,
+      });
+
+      if (dto.districtId !== undefined) {
+        const d = opts.districts.find((x) => x.id === dto.districtId);
+        if (d) pairs.push(['المديرية', d.name]);
+      }
+      if (dto.sector) {
+        pairs.push(['القطاع', dto.sector === 'GOVERNMENT' ? 'حكومي' : 'أهلي']);
+      }
+      if (opts.fixedSchool) {
+        pairs.push(['المدرسة', opts.fixedSchool.name]);
+      } else if (dto.schoolUuid) {
+        const s = opts.schools.find((x) => x.schoolUuid === dto.schoolUuid);
+        if (s) pairs.push(['المدرسة', s.name]);
+      }
+      if (dto.gradeId !== undefined) {
+        const g = opts.grades.find((x) => x.id === dto.gradeId);
+        if (g) pairs.push(['الصف الدراسي', g.name]);
+      } else if (dto.gradeDictionaryId !== undefined) {
+        const gd = opts.gradeDictionaries.find((x) => x.id === dto.gradeDictionaryId);
+        if (gd) pairs.push(['الصف الدراسي', gd.name]);
+      }
+      if (dto.sectionId !== undefined) {
+        const sec = opts.sections.find((x) => x.id === dto.sectionId);
+        if (sec) pairs.push(['الشعبة', sec.name]);
+      }
+      if (dto.subjectId !== undefined) {
+        const sub = opts.subjects.find((x) => x.id === dto.subjectId);
+        if (sub) pairs.push(['المادة', sub.name]);
+      } else if (dto.subjectDictionaryId !== undefined) {
+        const sd = opts.subjectDictionaries.find((x) => x.id === dto.subjectDictionaryId);
+        if (sd) {
+          pairs.push([
+            'المادة',
+            sd.gradeName ? `${sd.defaultName} — ${sd.gradeName}` : sd.defaultName,
+          ]);
+        }
+      }
+    } catch {
+      // لا يُفشل تصدير PDF بسبب تعذر جلب تسمية تكميلية؛ الفلاتر نفسها مطبقة ومفحوصة مسبقاً
+    }
+
+    return pairs;
   }
 
   private renderKpiGrid(pairs: Array<[string, string | number | null | undefined]>) {

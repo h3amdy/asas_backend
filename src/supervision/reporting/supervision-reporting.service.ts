@@ -6,6 +6,7 @@ import { SUPERVISION_NOT_FOUND_MESSAGE } from '../scope/supervision-scope-resolv
 import { SupervisionAuthenticatedActor } from '../scope/supervision-scope.types';
 import {
   DashboardOverviewQueryDto,
+  FilterOptionsQueryDto,
   SchoolDetailQueryDto,
   SchoolsReportQueryDto,
   StudentReportDetailQueryDto,
@@ -48,6 +49,549 @@ export class SupervisionReportingService {
     private readonly prisma: PrismaService,
     private readonly ctxService: SupervisionReportingContextService,
   ) {}
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // خيارات الفلترة الهرمية المترابطة — GET /api/v1/supervision/filter-options
+  // ═══════════════════════════════════════════════════════════════════════════
+  async getFilterOptions(
+    actor: SupervisionAuthenticatedActor,
+    query: FilterOptionsQueryDto,
+  ) {
+    const scope = await this.ctxService.resolveActorScope(actor, new Date());
+    const isSchoolViewer = actor.role === 'SCHOOL_REPORT_VIEWER';
+
+    // 1) التحقق من المديرية إن مُرّرت (404 Anti-Enumeration)
+    let targetDistrictId: number | null = null;
+    if (!isSchoolViewer && query.districtId !== undefined) {
+      await this.ctxService.assertDistrictInScope(scope, query.districtId);
+      targetDistrictId = query.districtId;
+    }
+
+    // 2) التحقق من المدرسة إن مُرّرت (404 Anti-Enumeration)
+    let requestedSchoolId: number | null = null;
+    if (!isSchoolViewer && query.schoolUuid) {
+      const checked = await this.ctxService.assertSchoolInScope(
+        scope,
+        query.schoolUuid,
+      );
+      requestedSchoolId = checked.id;
+    }
+
+    // 3) قائمة المديريات ضمن نطاق المستخدم
+    const districtsRaw =
+      isSchoolViewer || scope.allowedSchoolIds.length === 0
+        ? []
+        : await this.prisma.district.findMany({
+            where: {
+              schools: {
+                some: {
+                  id: { in: scope.allowedSchoolIds },
+                  isDeleted: false,
+                  isActive: true,
+                  isExcludedFromSupervision: false,
+                },
+              },
+            },
+            select: { id: true, name: true },
+            orderBy: [{ sortOrder: 'asc' }, { name: 'asc' }],
+          });
+
+    // 4) قائمة المدارس ضمن (allowedSchoolIds ∩ districtId ∩ sector) دون تقييدها بـ schoolUuid كي تبقى القائمة كاملة للتبديل
+    const schoolsRaw =
+      scope.allowedSchoolIds.length === 0
+        ? []
+        : await this.prisma.school.findMany({
+            where: {
+              id: { in: scope.allowedSchoolIds },
+              isDeleted: false,
+              isActive: true,
+              isExcludedFromSupervision: false,
+              ...(targetDistrictId !== null ? { districtId: targetDistrictId } : {}),
+              ...(!isSchoolViewer && query.sector ? { sector: query.sector } : {}),
+            },
+            select: {
+              id: true,
+              uuid: true,
+              name: true,
+              displayName: true,
+              sector: true,
+              districtId: true,
+              districtRef: { select: { name: true } },
+            },
+          });
+
+    const schools = schoolsRaw
+      .map((s) => ({
+        id: s.id,
+        schoolUuid: s.uuid,
+        name: s.displayName?.trim() || s.name,
+        sector: s.sector,
+        districtId: s.districtId,
+        districtName: s.districtRef?.name ?? null,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+
+    // 5) تحديد الوضع: SCHOOL (عند اختيار مدرسة أو لمدير المدرسة) مقابل MULTI_SCHOOL
+    let selectedSchool: (typeof schools)[number] | null = null;
+    if (isSchoolViewer) {
+      selectedSchool = schools[0] ?? null;
+    } else if (requestedSchoolId !== null) {
+      selectedSchool = schools.find((s) => s.id === requestedSchoolId) ?? null;
+    }
+
+    const mode: 'SCHOOL' | 'MULTI_SCHOOL' = selectedSchool ? 'SCHOOL' : 'MULTI_SCHOOL';
+    const fixedSchool = isSchoolViewer && selectedSchool
+      ? {
+          schoolUuid: selectedSchool.schoolUuid,
+          name: selectedSchool.name,
+          sector: selectedSchool.sector,
+          districtId: selectedSchool.districtId,
+          districtName: selectedSchool.districtName,
+        }
+      : null;
+
+    // 6) خيارات الصفوف والشعب والمواد حسب الوضع والقيود المترابطة للموجه
+    const effectiveSchoolIds = selectedSchool
+      ? [selectedSchool.id]
+      : schools.map((s) => s.id);
+
+    const hasRelevantTeacherRestriction =
+      scope.role === 'SUPERVISOR' &&
+      scope.supervisorAssignments.some(
+        (a) =>
+          a.teacherScopeMode === 'SELECTED_TEACHERS' &&
+          a.resolvedSchoolIds.some((id) => effectiveSchoolIds.includes(id)),
+      );
+    const hasRelevantSubjectRestriction =
+      scope.role === 'SUPERVISOR' &&
+      scope.supervisorAssignments.some(
+        (a) =>
+          a.subjectScopeMode === 'SELECTED_SUBJECTS' &&
+          a.resolvedSchoolIds.some((id) => effectiveSchoolIds.includes(id)),
+      );
+
+    // بناء شرط SQL مترابط لتكليفات الموجه على مستوى (sub.school_id, sub.dictionary_id)
+    const buildCorrelatedSubjectSql = (schoolIds: number[]) =>
+      buildCorrelatedLessonSql(scope, 'sub', 'sub', schoolIds);
+
+    let grades: Array<{
+      id: number;
+      name: string;
+      gradeDictionaryId: number | null;
+      sortOrder: number;
+    }> = [];
+    let sections: Array<{
+      id: number;
+      name: string;
+      gradeId: number;
+      orderIndex: number;
+    }> = [];
+    let subjects: Array<{
+      id: number;
+      name: string;
+      gradeId: number;
+      gradeName: string;
+      subjectDictionaryId: number | null;
+    }> = [];
+    let gradeDictionaries: Array<{
+      id: number;
+      name: string;
+      sortOrder: number;
+    }> = [];
+    let subjectDictionaries: Array<{
+      id: number;
+      defaultName: string;
+      gradeDictionaryId: number;
+      gradeName: string | null;
+    }> = [];
+
+    if (mode === 'SCHOOL' && selectedSchool) {
+      // التحقق من صلاحية gradeId/sectionId إن مُرّرت ضمن هذه المدرسة (404 Anti-Enumeration)
+      if (query.gradeId !== undefined || query.sectionId !== undefined) {
+        await this.ctxService.assertGradeAndSectionInScope(
+          [selectedSchool.id],
+          query.gradeId,
+          query.sectionId,
+        );
+      }
+
+      if (hasRelevantTeacherRestriction) {
+        const correlatedTeacherSql = buildCorrelatedTeacherAssignmentSql(
+          scope,
+          'sub.school_id',
+          'sub.dictionary_id',
+          'sst.teacher_id',
+          [selectedSchool.id],
+        );
+
+        const eligibleRows = await this.prisma.$queryRaw<
+          Array<{
+            grade_id: number;
+            grade_name: string;
+            grade_dict_id: number | null;
+            grade_sort: number;
+            section_id: number;
+            section_name: string;
+            section_order: number;
+            subject_id: number;
+            subject_name: string;
+            subject_dict_id: number | null;
+          }>
+        >(Prisma.sql`
+          SELECT DISTINCT
+            sg.id AS grade_id,
+            sg.display_name AS grade_name,
+            sg.dictionary_id AS grade_dict_id,
+            sg.sort_order AS grade_sort,
+            sec.id AS section_id,
+            sec.name AS section_name,
+            sec.order_index AS section_order,
+            sub.id AS subject_id,
+            sub.display_name AS subject_name,
+            sub.dictionary_id AS subject_dict_id
+          FROM subject_section_teachers sst
+          JOIN subject_sections ss ON ss.id = sst.subject_section_id AND ss.is_deleted = false
+          JOIN subjects sub ON sub.id = ss.subject_id AND sub.is_deleted = false AND sub.is_active = true
+          JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false AND sg.is_active = true
+          JOIN sections sec ON sec.id = ss.section_id AND sec.is_deleted = false AND sec.is_active = true
+          JOIN teachers t ON t.user_id = sst.teacher_id
+          JOIN users u ON u.id = t.user_id AND u.is_deleted = false AND u.is_active = true
+          WHERE sst.is_active = true
+            AND sst.is_deleted = false
+            AND ${correlatedTeacherSql}
+        `);
+
+        const gradeMap = new Map<number, (typeof grades)[number]>();
+        const sectionMap = new Map<number, (typeof sections)[number]>();
+        const subjectMap = new Map<number, (typeof subjects)[number]>();
+
+        for (const r of eligibleRows) {
+          if (!gradeMap.has(r.grade_id)) {
+            gradeMap.set(r.grade_id, {
+              id: r.grade_id,
+              name: r.grade_name,
+              gradeDictionaryId: r.grade_dict_id,
+              sortOrder: r.grade_sort,
+            });
+          }
+          if (query.gradeId !== undefined && r.grade_id === query.gradeId) {
+            if (!sectionMap.has(r.section_id)) {
+              sectionMap.set(r.section_id, {
+                id: r.section_id,
+                name: r.section_name,
+                gradeId: r.grade_id,
+                orderIndex: r.section_order,
+              });
+            }
+          }
+          const matchesGrade =
+            query.gradeId === undefined || r.grade_id === query.gradeId;
+          const matchesSection =
+            query.sectionId === undefined || r.section_id === query.sectionId;
+          if (matchesGrade && matchesSection && !subjectMap.has(r.subject_id)) {
+            subjectMap.set(r.subject_id, {
+              id: r.subject_id,
+              name: r.subject_name,
+              gradeId: r.grade_id,
+              gradeName: r.grade_name,
+              subjectDictionaryId: r.subject_dict_id,
+            });
+          }
+        }
+
+        grades = Array.from(gradeMap.values()).sort(
+          (a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, 'ar'),
+        );
+        sections = Array.from(sectionMap.values()).sort(
+          (a, b) => a.orderIndex - b.orderIndex || a.name.localeCompare(b.name, 'ar'),
+        );
+        subjects = Array.from(subjectMap.values()).sort((a, b) => {
+          const ga = gradeMap.get(a.gradeId)?.sortOrder ?? 0;
+          const gb = gradeMap.get(b.gradeId)?.sortOrder ?? 0;
+          return ga - gb || a.name.localeCompare(b.name, 'ar');
+        });
+      } else {
+        const subjectScopeSql = hasRelevantSubjectRestriction
+          ? buildCorrelatedSubjectSql([selectedSchool.id])
+          : Prisma.sql`TRUE`;
+
+        if (hasRelevantSubjectRestriction) {
+          const gradeRows = await this.prisma.$queryRaw<
+            Array<{
+              id: number;
+              name: string;
+              grade_dict_id: number | null;
+              sort_order: number;
+            }>
+          >(Prisma.sql`
+            SELECT DISTINCT
+              sg.id,
+              sg.display_name AS name,
+              sg.dictionary_id AS grade_dict_id,
+              sg.sort_order
+            FROM subjects sub
+            JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false AND sg.is_active = true
+            WHERE sub.school_id = ${selectedSchool.id}
+              AND sub.is_deleted = false
+              AND sub.is_active = true
+              AND ${subjectScopeSql}
+            ORDER BY sg.sort_order ASC, sg.display_name ASC
+          `);
+          grades = gradeRows.map((g) => ({
+            id: g.id,
+            name: g.name,
+            gradeDictionaryId: g.grade_dict_id,
+            sortOrder: g.sort_order,
+          }));
+        } else {
+          const gradeRows = await this.prisma.schoolGrade.findMany({
+            where: {
+              schoolId: selectedSchool.id,
+              isDeleted: false,
+              isActive: true,
+            },
+            select: {
+              id: true,
+              displayName: true,
+              dictionaryId: true,
+              sortOrder: true,
+            },
+            orderBy: [{ sortOrder: 'asc' }, { displayName: 'asc' }],
+          });
+          grades = gradeRows.map((g) => ({
+            id: g.id,
+            name: g.displayName,
+            gradeDictionaryId: g.dictionaryId,
+            sortOrder: g.sortOrder,
+          }));
+        }
+
+        if (query.gradeId !== undefined) {
+          const secRows = await this.prisma.section.findMany({
+            where: {
+              gradeId: query.gradeId,
+              isDeleted: false,
+              isActive: true,
+            },
+            select: { id: true, name: true, gradeId: true, orderIndex: true },
+            orderBy: [{ orderIndex: 'asc' }, { name: 'asc' }],
+          });
+          sections = secRows;
+        }
+
+        const gradeCond =
+          query.gradeId !== undefined
+            ? Prisma.sql`AND sub.grade_id = ${query.gradeId}`
+            : Prisma.empty;
+        const sectionJoin =
+          query.sectionId !== undefined
+            ? Prisma.sql`JOIN subject_sections ss ON ss.subject_id = sub.id AND ss.section_id = ${query.sectionId} AND ss.is_deleted = false`
+            : Prisma.empty;
+
+        const subjRows = await this.prisma.$queryRaw<
+          Array<{
+            id: number;
+            name: string;
+            grade_id: number;
+            grade_name: string;
+            subject_dict_id: number | null;
+          }>
+        >(Prisma.sql`
+          SELECT DISTINCT
+            sub.id,
+            sub.display_name AS name,
+            sub.grade_id,
+            sg.display_name AS grade_name,
+            sub.dictionary_id AS subject_dict_id,
+            sg.sort_order AS grade_sort
+          FROM subjects sub
+          JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false AND sg.is_active = true
+          ${sectionJoin}
+          WHERE sub.school_id = ${selectedSchool.id}
+            AND sub.is_deleted = false
+            AND sub.is_active = true
+            ${gradeCond}
+            AND ${subjectScopeSql}
+          ORDER BY sg.sort_order ASC, sub.display_name ASC
+        `);
+
+        subjects = subjRows.map((s) => ({
+          id: s.id,
+          name: s.name,
+          gradeId: s.grade_id,
+          gradeName: s.grade_name,
+          subjectDictionaryId: s.subject_dict_id,
+        }));
+      }
+    } else if (effectiveSchoolIds.length > 0) {
+      // وضع MULTI_SCHOOL: صفوف القاموس الموحد + مواد القاموس الموحد المتاحة فعلاً في المدارس المختارة
+      const gradeDictFilter =
+        query.gradeDictionaryId !== undefined
+          ? Prisma.sql`AND sd.grade_dictionary_id = ${query.gradeDictionaryId}`
+          : Prisma.empty;
+
+      if (hasRelevantTeacherRestriction) {
+        const correlatedTeacherSql = buildCorrelatedTeacherAssignmentSql(
+          scope,
+          'sub.school_id',
+          'sub.dictionary_id',
+          'sst.teacher_id',
+          effectiveSchoolIds,
+        );
+
+        const gdRows = await this.prisma.$queryRaw<
+          Array<{ id: number; name: string; sort_order: number }>
+        >(Prisma.sql`
+          SELECT DISTINCT gd.id, gd."defaultName" AS name, gd."sortOrder" AS sort_order
+          FROM (
+            SELECT COALESCE(sg.dictionary_id, sd.grade_dictionary_id) AS gd_id
+            FROM subject_section_teachers sst
+            JOIN subject_sections ss ON ss.id = sst.subject_section_id AND ss.is_deleted = false
+            JOIN subjects sub ON sub.id = ss.subject_id AND sub.is_deleted = false AND sub.is_active = true
+            JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false AND sg.is_active = true
+            LEFT JOIN subject_dictionary sd ON sd.id = sub.dictionary_id AND sd.is_deleted = false AND sd.is_active = true
+            JOIN teachers t ON t.user_id = sst.teacher_id
+            JOIN users u ON u.id = t.user_id AND u.is_deleted = false AND u.is_active = true
+            WHERE sst.is_active = true
+              AND sst.is_deleted = false
+              AND ${correlatedTeacherSql}
+              AND COALESCE(sg.dictionary_id, sd.grade_dictionary_id) IS NOT NULL
+          ) resolved_gd
+          JOIN "GradeDictionary" gd ON gd.id = resolved_gd.gd_id AND gd."isDeleted" = false AND gd."isActive" = true
+          ORDER BY gd."sortOrder" ASC, gd."defaultName" ASC
+        `);
+        gradeDictionaries = gdRows.map((g) => ({
+          id: g.id,
+          name: g.name,
+          sortOrder: g.sort_order,
+        }));
+
+        const sdRows = await this.prisma.$queryRaw<
+          Array<{
+            id: number;
+            default_name: string;
+            grade_dict_id: number;
+            grade_name: string | null;
+            grade_sort: number;
+            sort_order: number;
+          }>
+        >(Prisma.sql`
+          SELECT DISTINCT
+            sd.id,
+            sd.default_name,
+            sd.grade_dictionary_id AS grade_dict_id,
+            gd."defaultName" AS grade_name,
+            gd."sortOrder" AS grade_sort,
+            sd.sort_order
+          FROM subject_section_teachers sst
+          JOIN subject_sections ss ON ss.id = sst.subject_section_id AND ss.is_deleted = false
+          JOIN subjects sub ON sub.id = ss.subject_id AND sub.is_deleted = false AND sub.is_active = true
+          JOIN subject_dictionary sd ON sd.id = sub.dictionary_id AND sd.is_deleted = false AND sd.is_active = true
+          JOIN "GradeDictionary" gd ON gd.id = sd.grade_dictionary_id AND gd."isDeleted" = false AND gd."isActive" = true
+          JOIN teachers t ON t.user_id = sst.teacher_id
+          JOIN users u ON u.id = t.user_id AND u.is_deleted = false AND u.is_active = true
+          WHERE sst.is_active = true
+            AND sst.is_deleted = false
+            AND ${correlatedTeacherSql}
+            ${gradeDictFilter}
+          ORDER BY gd."sortOrder" ASC, sd.sort_order ASC, sd.default_name ASC
+        `);
+        subjectDictionaries = sdRows.map((s) => ({
+          id: s.id,
+          defaultName: s.default_name,
+          gradeDictionaryId: s.grade_dict_id,
+          gradeName: s.grade_name,
+        }));
+      } else {
+        const subjectScopeSql = hasRelevantSubjectRestriction
+          ? buildCorrelatedSubjectSql(effectiveSchoolIds)
+          : Prisma.sql`TRUE`;
+
+        const gdRows = await this.prisma.$queryRaw<
+          Array<{ id: number; name: string; sort_order: number }>
+        >(Prisma.sql`
+          SELECT DISTINCT gd.id, gd."defaultName" AS name, gd."sortOrder" AS sort_order
+          FROM (
+            SELECT sg.dictionary_id AS gd_id
+            FROM school_grades sg
+            ${
+              hasRelevantSubjectRestriction
+                ? Prisma.sql`JOIN subjects sub ON sub.grade_id = sg.id AND sub.is_deleted = false AND sub.is_active = true AND ${subjectScopeSql}`
+                : Prisma.empty
+            }
+            WHERE sg.school_id = ANY(${effectiveSchoolIds}::int[])
+              AND sg.is_deleted = false
+              AND sg.is_active = true
+              AND sg.dictionary_id IS NOT NULL
+            UNION
+            SELECT sd.grade_dictionary_id AS gd_id
+            FROM subjects sub
+            JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false AND sg.is_active = true
+            JOIN subject_dictionary sd ON sd.id = sub.dictionary_id AND sd.is_deleted = false AND sd.is_active = true
+            WHERE sub.school_id = ANY(${effectiveSchoolIds}::int[])
+              AND sub.is_deleted = false
+              AND sub.is_active = true
+              AND ${subjectScopeSql}
+          ) resolved_gd
+          JOIN "GradeDictionary" gd ON gd.id = resolved_gd.gd_id AND gd."isDeleted" = false AND gd."isActive" = true
+          ORDER BY gd."sortOrder" ASC, gd."defaultName" ASC
+        `);
+        gradeDictionaries = gdRows.map((g) => ({
+          id: g.id,
+          name: g.name,
+          sortOrder: g.sort_order,
+        }));
+
+        const sdRows = await this.prisma.$queryRaw<
+          Array<{
+            id: number;
+            default_name: string;
+            grade_dict_id: number;
+            grade_name: string | null;
+            grade_sort: number;
+            sort_order: number;
+          }>
+        >(Prisma.sql`
+          SELECT DISTINCT
+            sd.id,
+            sd.default_name,
+            sd.grade_dictionary_id AS grade_dict_id,
+            gd."defaultName" AS grade_name,
+            gd."sortOrder" AS grade_sort,
+            sd.sort_order
+          FROM subjects sub
+          JOIN subject_dictionary sd ON sd.id = sub.dictionary_id AND sd.is_deleted = false AND sd.is_active = true
+          JOIN "GradeDictionary" gd ON gd.id = sd.grade_dictionary_id AND gd."isDeleted" = false AND gd."isActive" = true
+          WHERE sub.school_id = ANY(${effectiveSchoolIds}::int[])
+            AND sub.is_deleted = false
+            AND sub.is_active = true
+            AND ${subjectScopeSql}
+            ${gradeDictFilter}
+          ORDER BY gd."sortOrder" ASC, sd.sort_order ASC, sd.default_name ASC
+        `);
+        subjectDictionaries = sdRows.map((s) => ({
+          id: s.id,
+          defaultName: s.default_name,
+          gradeDictionaryId: s.grade_dict_id,
+          gradeName: s.grade_name,
+        }));
+      }
+    }
+
+    return {
+      mode,
+      fixedSchool,
+      districts: districtsRaw,
+      schools: isSchoolViewer
+        ? []
+        : schools.map(({ id: _id, ...rest }) => rest),
+      gradeDictionaries,
+      subjectDictionaries,
+      grades,
+      sections,
+      subjects,
+    };
+  }
 
   // ═══════════════════════════════════════════════════════════════════════════
   // الشاشة 1: اللوحة الرئيسية — GET /api/v1/supervision/dashboard/overview
@@ -404,9 +948,25 @@ export class SupervisionReportingService {
     if (ctx.effectiveSchoolIds.length === 0) {
       const meta = await this.ctxService.buildMeta(ctx, {
         dataFreshnessMode: 'LIVE',
+        gradeId: query.gradeId,
         pagination: { page, limit, total: 0 },
       });
       return { data: { items: [] }, meta };
+    }
+
+    if (query.gradeId !== undefined || query.sectionId !== undefined) {
+      await this.ctxService.assertGradeAndSectionInScope(
+        ctx.effectiveSchoolIds,
+        query.gradeId,
+        query.sectionId,
+      );
+    }
+    if (query.subjectId !== undefined) {
+      await this.ctxService.assertSubjectInScope(
+        ctx.effectiveSchoolIds,
+        query.subjectId,
+        query.gradeId,
+      );
     }
 
     const correlatedTeacherSql = buildCorrelatedTeacherAssignmentSql(
@@ -425,6 +985,26 @@ export class SupervisionReportingService {
     const dictFilterSub = ctx.subjectDictionaryId
       ? Prisma.sql`AND sub.dictionary_id = ${ctx.subjectDictionaryId}`
       : Prisma.empty;
+    const subjectIdCond =
+      query.subjectId !== undefined
+        ? Prisma.sql`AND sub.id = ${query.subjectId}`
+        : Prisma.empty;
+    const gradeDictCond =
+      query.gradeDictionaryId !== undefined
+        ? Prisma.sql`AND (sg.dictionary_id = ${query.gradeDictionaryId} OR EXISTS (SELECT 1 FROM subject_dictionary sd_gd WHERE sd_gd.id = sub.dictionary_id AND sd_gd.is_deleted = false AND sd_gd.grade_dictionary_id = ${query.gradeDictionaryId}))`
+        : Prisma.empty;
+    const gradeIdCond =
+      query.gradeId !== undefined
+        ? Prisma.sql`AND sub.grade_id = ${query.gradeId}`
+        : Prisma.empty;
+    const sectionAssignCond =
+      query.sectionId !== undefined
+        ? Prisma.sql`AND ss.section_id = ${query.sectionId}`
+        : Prisma.empty;
+    const sectionLessonCond =
+      query.sectionId !== undefined
+        ? Prisma.sql`AND lt.section_id = ${query.sectionId}`
+        : Prisma.empty;
     const searchFilter =
       query.search && query.search.trim().length > 0
         ? Prisma.sql`AND u.name ILIKE ${`%${query.search.trim()}%`}`
@@ -470,12 +1050,17 @@ export class SupervisionReportingService {
         AND sst.is_deleted = false
         AND ${correlatedTeacherSql}
         ${dictFilterSub}
+        ${subjectIdCond}
+        ${gradeDictCond}
+        ${gradeIdCond}
+        ${sectionAssignCond}
         ${searchFilter}
     `);
 
     if (assignmentRows.length === 0) {
       const meta = await this.ctxService.buildMeta(ctx, {
         dataFreshnessMode: 'LIVE',
+        gradeId: query.gradeId,
         pagination: { page, limit, total: 0 },
       });
       return { data: { items: [] }, meta };
@@ -575,6 +1160,7 @@ export class SupervisionReportingService {
           JOIN lessons l ON l.id = lt.lesson_id
           JOIN lesson_templates tpl ON tpl.id = l.template_id
           JOIN subjects sub ON sub.id = l.subject_id
+          JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false
           WHERE l.teacher_id = ANY(${teacherIds}::int[])
             AND l.term_id = ANY(${ctx.termIds}::int[])
             AND l.is_deleted = false
@@ -584,6 +1170,10 @@ export class SupervisionReportingService {
             AND lt.published_at < ${ctx.period.cutoffAt}
             AND ${correlatedLessonSql}
             ${dictFilterSub}
+            ${subjectIdCond}
+            ${gradeDictCond}
+            ${gradeIdCond}
+            ${sectionLessonCond}
         ),
         pub_stats AS (
           SELECT
@@ -770,6 +1360,7 @@ export class SupervisionReportingService {
     const paged = items.slice((page - 1) * limit, page * limit);
     const meta = await this.ctxService.buildMeta(ctx, {
       dataFreshnessMode: 'LIVE',
+      gradeId: query.gradeId,
       pagination: { page, limit, total },
     });
 
@@ -1277,11 +1868,20 @@ export class SupervisionReportingService {
         query.sectionId,
       );
     }
+    if (query.subjectId !== undefined) {
+      await this.ctxService.assertSubjectInScope(
+        ctx.effectiveSchoolIds,
+        query.subjectId,
+        query.gradeId,
+      );
+    }
 
     const { rows: metricRows, freshnessMode, oldestAggregatedAt } =
       await this.loadStudentMetrics(ctx, {
+        gradeDictionaryId: query.gradeDictionaryId,
         gradeId: query.gradeId,
         sectionId: query.sectionId,
+        subjectId: query.subjectId,
       });
 
     if (metricRows.length === 0) {
@@ -1777,7 +2377,12 @@ export class SupervisionReportingService {
   // ═══════════════════════════════════════════════════════════════════════════
   private async loadStudentMetrics(
     ctx: ReportingRequestContext,
-    filters?: { gradeId?: number; sectionId?: number },
+    filters?: {
+      gradeDictionaryId?: number;
+      gradeId?: number;
+      sectionId?: number;
+      subjectId?: number;
+    },
   ): Promise<{
     rows: StudentMetricRow[];
     freshnessMode: 'SNAPSHOT' | 'LIVE';
@@ -1944,8 +2549,21 @@ export class SupervisionReportingService {
 
   private async queryStudentMetricsFromSnapshots(
     ctx: ReportingRequestContext,
-    filters?: { gradeId?: number; sectionId?: number },
+    filters?: {
+      gradeDictionaryId?: number;
+      gradeId?: number;
+      sectionId?: number;
+      subjectId?: number;
+    },
   ): Promise<StudentMetricRow[]> {
+    const gradeDictJoin =
+      filters?.gradeDictionaryId !== undefined
+        ? Prisma.sql`JOIN school_grades sg ON sg.id = base.grade_id AND sg.is_deleted = false`
+        : Prisma.empty;
+    const gradeDictCond =
+      filters?.gradeDictionaryId !== undefined
+        ? Prisma.sql`AND (sg.dictionary_id = ${filters.gradeDictionaryId} OR EXISTS (SELECT 1 FROM subjects sub_gd JOIN subject_dictionary sd_gd ON sd_gd.id = sub_gd.dictionary_id AND sd_gd.is_deleted = false WHERE sub_gd.grade_id = base.grade_id AND sub_gd.is_deleted = false AND sub_gd.is_active = true AND sd_gd.grade_dictionary_id = ${filters.gradeDictionaryId}))`
+        : Prisma.empty;
     const gradeCond =
       filters?.gradeId !== undefined
         ? Prisma.sql`AND base.grade_id = ${filters.gradeId}`
@@ -1954,9 +2572,14 @@ export class SupervisionReportingService {
       filters?.sectionId !== undefined
         ? Prisma.sql`AND base.section_id = ${filters.sectionId}`
         : Prisma.empty;
+    const subjectIdCond =
+      filters?.subjectId !== undefined
+        ? Prisma.sql`AND ssnap.subject_id = ${filters.subjectId}`
+        : Prisma.empty;
 
     const needsSubjectLevel =
       ctx.subjectDictionaryId !== null ||
+      filters?.subjectId !== undefined ||
       (ctx.scope.role === 'SUPERVISOR' &&
         ctx.scope.supervisorAssignments.some(
           (a) => a.subjectScopeMode === 'SELECTED_SUBJECTS',
@@ -1989,8 +2612,10 @@ export class SupervisionReportingService {
           base.evaluated_lessons_count,
           base.understanding_percent::text AS understanding_percent
         FROM rpt_student_term_snapshots base
+        ${gradeDictJoin}
         WHERE base.school_id = ANY(${ctx.effectiveSchoolIds}::int[])
           AND base.term_id = ANY(${ctx.termIds}::int[])
+          ${gradeDictCond}
           ${gradeCond}
           ${sectionCond}
       `);
@@ -2054,6 +2679,7 @@ export class SupervisionReportingService {
           AND ssnap.term_id = ANY(${ctx.termIds}::int[])
           AND ${correlatedSnapSql}
           ${dictCond}
+          ${subjectIdCond}
         GROUP BY ssnap.school_id, ssnap.year_id, ssnap.term_id, ssnap.student_id
       )
       SELECT
@@ -2074,6 +2700,7 @@ export class SupervisionReportingService {
           ELSE ROUND((sa.earned_points_sum::numeric / sa.total_points_sum::numeric) * 100.0, 3)::text
         END AS understanding_percent
       FROM rpt_student_term_snapshots base
+      ${gradeDictJoin}
       LEFT JOIN subj_agg sa
         ON sa.school_id = base.school_id
        AND sa.year_id = base.year_id
@@ -2081,6 +2708,7 @@ export class SupervisionReportingService {
        AND sa.student_id = base.student_id
       WHERE base.school_id = ANY(${ctx.effectiveSchoolIds}::int[])
         AND base.term_id = ANY(${ctx.termIds}::int[])
+        ${gradeDictCond}
         ${gradeCond}
         ${sectionCond}
     `);
@@ -2105,7 +2733,12 @@ export class SupervisionReportingService {
 
   private async queryStudentMetricsLive(
     ctx: ReportingRequestContext,
-    filters?: { gradeId?: number; sectionId?: number },
+    filters?: {
+      gradeDictionaryId?: number;
+      gradeId?: number;
+      sectionId?: number;
+      subjectId?: number;
+    },
   ): Promise<StudentMetricRow[]> {
     const correlatedLessonSql = buildCorrelatedLessonSql(
       ctx.scope,
@@ -2116,6 +2749,18 @@ export class SupervisionReportingService {
     const dictFilterSub = ctx.subjectDictionaryId
       ? Prisma.sql`AND sub.dictionary_id = ${ctx.subjectDictionaryId}`
       : Prisma.empty;
+    const subjectIdCond =
+      filters?.subjectId !== undefined
+        ? Prisma.sql`AND sub.id = ${filters.subjectId}`
+        : Prisma.empty;
+    const gradeDictJoin =
+      filters?.gradeDictionaryId !== undefined
+        ? Prisma.sql`JOIN school_grades sg ON sg.id = e.grade_id AND sg.is_deleted = false`
+        : Prisma.empty;
+    const gradeDictCond =
+      filters?.gradeDictionaryId !== undefined
+        ? Prisma.sql`AND (sg.dictionary_id = ${filters.gradeDictionaryId} OR EXISTS (SELECT 1 FROM subjects sub_gd JOIN subject_dictionary sd_gd ON sd_gd.id = sub_gd.dictionary_id AND sd_gd.is_deleted = false WHERE sub_gd.grade_id = e.grade_id AND sub_gd.is_deleted = false AND sub_gd.is_active = true AND sd_gd.grade_dictionary_id = ${filters.gradeDictionaryId}))`
+        : Prisma.empty;
     const gradeCond =
       filters?.gradeId !== undefined
         ? Prisma.sql`AND e.grade_id = ${filters.gradeId}`
@@ -2152,6 +2797,7 @@ export class SupervisionReportingService {
           (u.last_login_at IS NOT NULL) AS has_logged_in
         FROM student_enrollments e
         JOIN users u ON u.id = e.student_id
+        ${gradeDictJoin}
         WHERE u.school_id = ANY(${ctx.effectiveSchoolIds}::int[])
           AND u.user_type = 'STUDENT'
           AND u.is_active = true
@@ -2159,6 +2805,7 @@ export class SupervisionReportingService {
           AND e.year_id = ANY(${ctx.yearIds}::int[])
           AND e.status = 'ACTIVE'
           AND e.is_deleted = false
+          ${gradeDictCond}
           ${gradeCond}
           ${sectionCond}
       ),
@@ -2182,6 +2829,7 @@ export class SupervisionReportingService {
           AND tpl.is_deleted = false
           AND ${correlatedLessonSql}
           ${dictFilterSub}
+          ${subjectIdCond}
       ),
       comp_per_student AS (
         SELECT

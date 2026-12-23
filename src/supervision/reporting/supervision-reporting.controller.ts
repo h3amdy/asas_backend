@@ -12,6 +12,7 @@ import { SupervisionJwtAuthGuard } from '../auth/guards/supervision-jwt-auth.gua
 import { SupervisionAuthenticatedActor } from '../scope/supervision-scope.types';
 import {
   DashboardOverviewQueryDto,
+  FilterOptionsQueryDto,
   SchoolDetailQueryDto,
   SchoolsReportQueryDto,
   StudentReportDetailQueryDto,
@@ -29,6 +30,15 @@ interface SupervisionRequest {
 @UseGuards(SupervisionJwtAuthGuard)
 export class SupervisionReportingController {
   constructor(private readonly reportingService: SupervisionReportingService) {}
+
+  /** خيارات الفلترة الهرمية المترابطة لتقارير الطلاب والمعلمين */
+  @Get('filter-options')
+  getFilterOptions(
+    @Req() req: SupervisionRequest,
+    @Query() query: FilterOptionsQueryDto,
+  ) {
+    return this.reportingService.getFilterOptions(req.supervisionActor, query);
+  }
 
   /** الشاشة 1: اللوحة الرئيسية */
   @Get('dashboard/overview')

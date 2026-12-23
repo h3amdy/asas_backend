@@ -94,6 +94,12 @@ export class ExportSupervisionPdfDto {
   @Type(() => Number)
   @IsInt()
   @Min(1)
+  gradeDictionaryId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
   gradeId?: number;
 
   @IsOptional()
@@ -101,4 +107,10 @@ export class ExportSupervisionPdfDto {
   @IsInt()
   @Min(1)
   sectionId?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  subjectId?: number;
 }
