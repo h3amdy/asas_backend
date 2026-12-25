@@ -16,7 +16,7 @@ import {
     Logger,
 } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
-import { markDirtySchoolTermByLessonBestEffort } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
+import { markDirtySchoolTermByLessonAfterCommit } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import { DeliveryPolicy } from '@prisma/client';
 import { computeEarliestSlotScheduledAtUtc } from '../../common/helpers/lesson-schedule-time.helper';
 import { isTimetableSlotValidForLesson } from '../../common/helpers/lesson-slot-validity.helper';
@@ -244,7 +244,7 @@ export class LessonDeliveryService {
      * ثم recalculateLessonStatus → PUBLISHED
      */
     private async deliverOpen(lessonId: number, actorUserId: number) {
-        return this.prisma.$transaction(async (tx) => {
+        const result = await this.prisma.$transaction(async (tx) => {
             const { lockedLesson, alreadyDeliveredResponse } =
                 await this.lockLessonAndCheckCrossTeacher(tx, lessonId);
             if (alreadyDeliveredResponse) {
@@ -253,6 +253,17 @@ export class LessonDeliveryService {
 
             return this.executeOpenDeliveryTx(tx, lockedLesson, actorUserId);
         });
+        if (
+            !(result as any)?.alreadyDelivered &&
+            (result?.summary?.publishedNow ?? 0) > 0
+        ) {
+            await markDirtySchoolTermByLessonAfterCommit(
+                this.prisma,
+                lessonId,
+                'LESSON_PUBLISH',
+            );
+        }
+        return result;
     }
 
     private async executeOpenDeliveryTx(
@@ -369,7 +380,7 @@ export class LessonDeliveryService {
      *   → إذا التاريخ مستقبلي: scheduled_at = computed
      */
     private async deliverScheduled(lessonId: number, actorUserId: number) {
-        return this.prisma.$transaction(async (tx) => {
+        const result = await this.prisma.$transaction(async (tx) => {
             const { lockedLesson, alreadyDeliveredResponse } =
                 await this.lockLessonAndCheckCrossTeacher(tx, lessonId);
             if (alreadyDeliveredResponse) {
@@ -560,6 +571,17 @@ export class LessonDeliveryService {
                 targets: targetResults,
             };
         });
+        if (
+            !(result as any)?.alreadyDelivered &&
+            (result?.summary?.publishedNow ?? 0) > 0
+        ) {
+            await markDirtySchoolTermByLessonAfterCommit(
+                this.prisma,
+                lessonId,
+                'LESSON_PUBLISH',
+            );
+        }
+        return result;
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -626,6 +648,11 @@ export class LessonDeliveryService {
                     await this.recalculateLessonStatus(tx, target.lessonId);
                 });
 
+                await markDirtySchoolTermByLessonAfterCommit(
+                    this.prisma,
+                    target.lessonId,
+                    'LESSON_SCHEDULED_PUBLISH',
+                );
                 published++;
                 this.logger.log(
                     `Published target ${target.id} for lesson ${target.lesson.uuid}`,
@@ -868,10 +895,6 @@ export class LessonDeliveryService {
 
         // DEC-020 §12: التحقق من الثوابت بعد كل عملية
         this.assertLessonInvariants(newStatus, targets);
-
-        if (targets.some((t: any) => t.publishedAt !== null)) {
-            await markDirtySchoolTermByLessonBestEffort(tx, lessonId, 'LESSON_PUBLISH');
-        }
 
         return newStatus;
     }

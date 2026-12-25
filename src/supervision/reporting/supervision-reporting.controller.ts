@@ -8,7 +8,9 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { SupervisionJwtAuthGuard } from '../auth/guards/supervision-jwt-auth.guard';
+import { SupervisionUserThrottlerGuard } from '../auth/guards/supervision-user-throttler.guard';
 import { SupervisionAuthenticatedActor } from '../scope/supervision-scope.types';
 import {
   DashboardOverviewQueryDto,
@@ -27,12 +29,20 @@ interface SupervisionRequest {
 }
 
 @Controller('supervision')
-@UseGuards(SupervisionJwtAuthGuard)
+@UseGuards(SupervisionJwtAuthGuard, SupervisionUserThrottlerGuard)
+@Throttle({
+  short: { ttl: 60000, limit: 60 },
+  long: { ttl: 3600000, limit: 1800 },
+})
 export class SupervisionReportingController {
   constructor(private readonly reportingService: SupervisionReportingService) {}
 
   /** خيارات الفلترة الهرمية المترابطة لتقارير الطلاب والمعلمين */
   @Get('filter-options')
+  @Throttle({
+    short: { ttl: 60000, limit: 90 },
+    long: { ttl: 3600000, limit: 2400 },
+  })
   getFilterOptions(
     @Req() req: SupervisionRequest,
     @Query() query: FilterOptionsQueryDto,
@@ -42,6 +52,10 @@ export class SupervisionReportingController {
 
   /** الشاشة 1: اللوحة الرئيسية */
   @Get('dashboard/overview')
+  @Throttle({
+    short: { ttl: 60000, limit: 30 },
+    long: { ttl: 3600000, limit: 900 },
+  })
   getDashboardOverview(
     @Req() req: SupervisionRequest,
     @Query() query: DashboardOverviewQueryDto,
@@ -51,6 +65,10 @@ export class SupervisionReportingController {
 
   /** الشاشة 2: قائمة ومقارنة المدارس */
   @Get('schools')
+  @Throttle({
+    short: { ttl: 60000, limit: 30 },
+    long: { ttl: 3600000, limit: 900 },
+  })
   listSchools(
     @Req() req: SupervisionRequest,
     @Query() query: SchoolsReportQueryDto,
@@ -74,6 +92,10 @@ export class SupervisionReportingController {
 
   /** الشاشة 4أ و4ج: قائمة ومقارنة المعلمين */
   @Get('teachers')
+  @Throttle({
+    short: { ttl: 60000, limit: 30 },
+    long: { ttl: 3600000, limit: 900 },
+  })
   listTeachers(
     @Req() req: SupervisionRequest,
     @Query() query: TeachersReportQueryDto,
@@ -97,6 +119,10 @@ export class SupervisionReportingController {
 
   /** الشاشة 6أ: جدول تقارير الطلاب */
   @Get('students')
+  @Throttle({
+    short: { ttl: 60000, limit: 30 },
+    long: { ttl: 3600000, limit: 900 },
+  })
   listStudents(
     @Req() req: SupervisionRequest,
     @Query() query: StudentsReportQueryDto,

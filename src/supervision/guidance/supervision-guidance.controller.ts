@@ -11,7 +11,9 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { SupervisionJwtAuthGuard } from '../auth/guards/supervision-jwt-auth.guard';
+import { SupervisionUserThrottlerGuard } from '../auth/guards/supervision-user-throttler.guard';
 import {
   SupervisionRoles,
   SupervisionRolesGuard,
@@ -31,7 +33,15 @@ interface SupervisionRequest {
 }
 
 @Controller('supervision/guidance')
-@UseGuards(SupervisionJwtAuthGuard, SupervisionRolesGuard)
+@UseGuards(
+  SupervisionJwtAuthGuard,
+  SupervisionRolesGuard,
+  SupervisionUserThrottlerGuard,
+)
+@Throttle({
+  short: { ttl: 60000, limit: 40 },
+  long: { ttl: 3600000, limit: 800 },
+})
 @SupervisionRoles('PROVINCE_GUIDANCE_DIRECTOR')
 export class SupervisionGuidanceController {
   constructor(private readonly guidanceService: SupervisionGuidanceService) {}
@@ -69,6 +79,10 @@ export class SupervisionGuidanceController {
   }
 
   @Post('supervisors/:supervisorUuid/assignments')
+  @Throttle({
+    short: { ttl: 60000, limit: 20 },
+    long: { ttl: 3600000, limit: 200 },
+  })
   createAssignment(
     @Req() req: SupervisionRequest,
     @Param('supervisorUuid', new ParseUUIDPipe()) supervisorUuid: string,
@@ -82,6 +96,10 @@ export class SupervisionGuidanceController {
   }
 
   @Patch('assignments/:assignmentUuid')
+  @Throttle({
+    short: { ttl: 60000, limit: 20 },
+    long: { ttl: 3600000, limit: 200 },
+  })
   updateAssignment(
     @Req() req: SupervisionRequest,
     @Param('assignmentUuid', new ParseUUIDPipe()) assignmentUuid: string,
@@ -95,6 +113,10 @@ export class SupervisionGuidanceController {
   }
 
   @Post('assignments/:assignmentUuid/end')
+  @Throttle({
+    short: { ttl: 60000, limit: 20 },
+    long: { ttl: 3600000, limit: 200 },
+  })
   endAssignment(
     @Req() req: SupervisionRequest,
     @Param('assignmentUuid', new ParseUUIDPipe()) assignmentUuid: string,
@@ -106,6 +128,10 @@ export class SupervisionGuidanceController {
   }
 
   @Post('assignments/:assignmentUuid/revoke')
+  @Throttle({
+    short: { ttl: 60000, limit: 20 },
+    long: { ttl: 3600000, limit: 200 },
+  })
   revokeAssignment(
     @Req() req: SupervisionRequest,
     @Param('assignmentUuid', new ParseUUIDPipe()) assignmentUuid: string,

@@ -12,7 +12,9 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { SupervisionJwtAuthGuard } from '../auth/guards/supervision-jwt-auth.guard';
+import { SupervisionUserThrottlerGuard } from '../auth/guards/supervision-user-throttler.guard';
 import {
   SupervisionRoles,
   SupervisionRolesGuard,
@@ -29,7 +31,15 @@ interface SupervisionRequest {
 }
 
 @Controller('supervision/admin/officials')
-@UseGuards(SupervisionJwtAuthGuard, SupervisionRolesGuard)
+@UseGuards(
+  SupervisionJwtAuthGuard,
+  SupervisionRolesGuard,
+  SupervisionUserThrottlerGuard,
+)
+@Throttle({
+  short: { ttl: 60000, limit: 30 },
+  long: { ttl: 3600000, limit: 600 },
+})
 @SupervisionRoles('PROVINCE_EDUCATION_DIRECTOR')
 export class SupervisionAdminController {
   constructor(private readonly adminService: SupervisionAdminService) {}
@@ -57,6 +67,10 @@ export class SupervisionAdminController {
 
   @Post(':officialUuid/reset-password')
   @Header('Cache-Control', 'no-store')
+  @Throttle({
+    short: { ttl: 60000, limit: 10 },
+    long: { ttl: 3600000, limit: 60 },
+  })
   resetOfficialPassword(
     @Req() req: SupervisionRequest,
     @Param('officialUuid', new ParseUUIDPipe()) officialUuid: string,

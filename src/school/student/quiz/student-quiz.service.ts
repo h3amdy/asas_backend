@@ -8,7 +8,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
-import { markDirtySchoolTermByLessonBestEffort } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
+import { markDirtySchoolTermByLessonAfterCommit } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import {
     QUESTION_EVALUATION_INCLUDE,
     evaluateQuestionAnswer,
@@ -352,7 +352,7 @@ export class StudentQuizService {
         let resolvedLessonId: number | undefined;
 
         try {
-            return await this.prisma.$transaction(async (tx) => {
+            const response = await this.prisma.$transaction(async (tx) => {
                 const { studentId, lesson } = await this.getStudentAndLesson(
                     schoolId,
                     userUuid,
@@ -618,8 +618,6 @@ export class StudentQuizService {
                     },
                 });
 
-                await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'QUIZ_SUBMIT');
-
                 return {
                     resultUuid: result.uuid,
                     totalQuestions,
@@ -632,6 +630,14 @@ export class StudentQuizService {
                     remainingAttempts: Math.max(0, MAX_ATTEMPTS - (attemptCount + 1)),
                 };
             });
+            if (resolvedLessonId !== undefined) {
+                await markDirtySchoolTermByLessonAfterCommit(
+                    this.prisma,
+                    resolvedLessonId,
+                    'QUIZ_SUBMIT',
+                );
+            }
+            return response;
         } catch (error: any) {
             const isUniqueViolation =
                 error?.code === 'P2002' ||
@@ -932,13 +938,15 @@ export class StudentQuizService {
         lessonUuid: string,
         dto?: MarkLessonReadDto,
     ) {
-        return this.prisma.$transaction(async (tx) => {
+        let resolvedLessonIdForDirty: number | undefined;
+        const txOutcome = await this.prisma.$transaction(async (tx) => {
             const { studentId, lesson } = await this.getStudentAndLesson(
                 schoolId,
                 userUuid,
                 lessonUuid,
                 tx,
             );
+            resolvedLessonIdForDirty = lesson.id;
 
             // قفل استشاري لمنع إنشاء عدة نتائج 100% بالتوازي (SEC-R3-02)
             await tx.$executeRaw(
@@ -1024,7 +1032,10 @@ export class StudentQuizService {
                         isLegacyBackfill: false,
                     },
                 });
-                return { message: 'تم إنجاز الدرس مسبقاً', alreadyCompleted: true };
+                return {
+                    shouldMarkDirty: !wasReadCompleted,
+                    payload: { message: 'تم إنجاز الدرس مسبقاً', alreadyCompleted: true },
+                };
             }
 
             const versionAgg = await tx.studentLessonResult.aggregate({
@@ -1055,8 +1066,6 @@ export class StudentQuizService {
                     isLegacyBackfill: false,
                 },
             });
-
-            await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'MARK_READ');
 
             // تحديث progress بالمفتاح المركّب لتفادي خطأ id: 0 (SEC-R3-01)
             await tx.studentLessonProgress.upsert({
@@ -1099,11 +1108,22 @@ export class StudentQuizService {
             });
 
             return {
-                message: 'تم إنجاز الدرس بنجاح',
-                resultUuid: result.uuid,
-                alreadyCompleted: false,
+                shouldMarkDirty: true,
+                payload: {
+                    message: 'تم إنجاز الدرس بنجاح',
+                    resultUuid: result.uuid,
+                    alreadyCompleted: false,
+                },
             };
         });
+        if (txOutcome.shouldMarkDirty && resolvedLessonIdForDirty !== undefined) {
+            await markDirtySchoolTermByLessonAfterCommit(
+                this.prisma,
+                resolvedLessonIdForDirty,
+                'MARK_READ',
+            );
+        }
+        return txOutcome.payload;
     }
 
     private shuffleArray<T>(array: T[]): T[] {

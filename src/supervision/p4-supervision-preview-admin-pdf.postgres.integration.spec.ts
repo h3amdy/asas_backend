@@ -23,13 +23,13 @@ import { SupervisionAuthenticatedActor } from './scope/supervision-scope.types';
 
 /**
  * اختبار تكامل حقيقي على PostgreSQL Staging (asas_dev) للمرحلة P4:
- *  1) حماية القِدم الصامت للّقطات (Silent-Staleness Guard + Auto Dirty Enqueue).
+ *  1) كشف الانحراف الصامت عبر المصلح الدوري (Reconciler + Dirty Queue).
  *  2) معاينة الدرس قراءة فقط + التحقق الثلاثي للوسائط + عزل نطاق الموجه المترابط (منع Cross-Product ومنع أصول درس آخر في نفس المدرسة).
  *  3) إدارة مدير التوجيه (تعديل اسم، إنشاء/تعديل/إنهاء/سحب تكليف + إبطال جلسات الموجه عند صفر تكليفات نشطة + سجل التدقيق).
  *  4) إدارة مدير عام التربية (A-02: تعديل بيانات، إعادة تعيين كلمة المرور مع إبطال الجلسات وZero-Secret ومنع النفس ومدير المدرسة).
  *  5) تصدير PDF عربي RTL حقيقي (التحقق من بايتات %PDF- والمحتوى الإلزامي وعزل المالك).
  */
-describe('P4 Lesson Preview, Media Isolation, Guidance/Admin Management, PDF Export & Snapshot Staleness Guard (PostgreSQL)', () => {
+describe('P4 Lesson Preview, Media Isolation, Guidance/Admin Management, PDF Export & Snapshot Reconciler (PostgreSQL)', () => {
   const runSuffix = `p4_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
 
   let prisma: PrismaService;
@@ -607,7 +607,7 @@ describe('P4 Lesson Preview, Media Isolation, Guidance/Admin Management, PDF Exp
     }
   });
 
-  it('Silent-Staleness Guard: detects newer student result even if rpt_dirty_school_terms was NOT marked, switches to LIVE, and self-enqueues dirty', async () => {
+  it('Snapshot reconciler: detects a silent student result write and routes only that school through LIVE', async () => {
     await snapshotsService.refreshSchoolTermSnapshot(schoolAId, yearAId, termA1Id);
     const snapBefore = await reportingService.getDashboardOverview(director1Actor, {
       periodPreset: 'TERM',
@@ -638,13 +638,31 @@ describe('P4 Lesson Preview, Media Isolation, Guidance/Admin Management, PDF Exp
       },
     });
 
-    // يجب ألا تُقدَّم اللقطة القديمة بصمت! ينكشف القِدم تلقائياً ويتحول لـ LIVE وتُدرج المدرسة في dirty queue
+    // GET لا يفحص progress/results لكل طلب؛ يظل على اللقطة إلى أن يدرجها المصلح في dirty queue.
     const afterSilentWrite = await reportingService.getDashboardOverview(
       director1Actor,
       { periodPreset: 'TERM', schoolUuid: schoolAUuid },
     );
-    expect(afterSilentWrite.meta.dataFreshnessMode).toBe('LIVE');
-    expect(afterSilentWrite.data.kpis.avgUnderstandingPercent).toBe(100.0);
+    expect(afterSilentWrite.meta.dataFreshnessMode).toBe('SNAPSHOT');
+    expect(afterSilentWrite.data.kpis.avgUnderstandingPercent).toBe(60.0);
+
+    const reconcile = await snapshotsService.reconcileStaleActiveSchoolTerms();
+    expect(
+      reconcile.enqueuedPairs.some(
+        (pair) =>
+          pair.schoolId === schoolAId &&
+          pair.yearId === yearAId &&
+          pair.termId === termA1Id &&
+          pair.reason === 'RECONCILE_DRIFT',
+      ),
+    ).toBe(true);
+
+    const afterReconcile = await reportingService.getDashboardOverview(
+      director1Actor,
+      { periodPreset: 'TERM', schoolUuid: schoolAUuid },
+    );
+    expect(afterReconcile.meta.dataFreshnessMode).toBe('LIVE');
+    expect(afterReconcile.data.kpis.avgUnderstandingPercent).toBe(100.0);
 
     const dirtyRow = await prisma.rptDirtySchoolTerm.findUnique({
       where: {
@@ -652,7 +670,7 @@ describe('P4 Lesson Preview, Media Isolation, Guidance/Admin Management, PDF Exp
       },
     });
     expect(dirtyRow).not.toBeNull();
-    expect(dirtyRow!.reason).toBe('AUTO_STALE_DETECTED');
+    expect(dirtyRow!.reason).toBe('RECONCILE_DRIFT');
   });
 
   it('Screen 5 Lesson Preview & Triple-Checked Media: enforces correlated supervisor scope, read-only guarantee, and rejects same-school foreign lesson asset (404)', async () => {

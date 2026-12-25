@@ -10,7 +10,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
-import { markDirtySchoolTermByLessonBestEffort } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
+import { markDirtySchoolTermByLessonAfterCommit } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import { buildSanitizedVariantsMap } from '../../../shared/media/video-delivery.helper';
 import { SyncPullDto } from './dto/sync-pull.dto';
 import { SyncPushDto, ClientChange } from './dto/sync-push.dto';
@@ -968,6 +968,8 @@ export class StudentSyncService {
                 }
 
                 // SEC-R3-03: التحقق من Idempotency وتسجيله وتنفيذ التغيير داخل معاملة ذرية واحدة
+                // تُجمع أحداث dirty داخل المعاملة وتُرسَل بعد COMMIT فقط لمنع 25P02.
+                const dirtyEvents: Array<{ lessonId: number; reason: string }> = [];
                 const status = await this.prisma.$transaction(async (tx) => {
                     const existing = await tx.processedClientChange.findUnique({
                         where: { clientChangeUuid: change.clientChangeUuid },
@@ -999,7 +1001,14 @@ export class StudentSyncService {
                             change,
                         );
                     } else if (change.entityType === 'lesson_progress') {
-                        await this.processProgressChangeTx(tx, ctx, schoolId, subWindow, change);
+                        await this.processProgressChangeTx(
+                            tx,
+                            ctx,
+                            schoolId,
+                            subWindow,
+                            change,
+                            dirtyEvents,
+                        );
                     } else if (change.entityType === 'student_answer') {
                         return this.processAnswerChangeTx(
                             tx,
@@ -1008,11 +1017,26 @@ export class StudentSyncService {
                             subWindow,
                             change,
                             lessonAttemptDisabled,
+                            dirtyEvents,
                         );
                     }
 
                     return 'OK';
                 });
+
+                if (dirtyEvents.length > 0) {
+                    const uniqueByLesson = new Map<number, string>();
+                    for (const ev of dirtyEvents) {
+                        uniqueByLesson.set(ev.lessonId, ev.reason);
+                    }
+                    for (const [lessonId, reason] of uniqueByLesson.entries()) {
+                        await markDirtySchoolTermByLessonAfterCommit(
+                            this.prisma,
+                            lessonId,
+                            reason,
+                        );
+                    }
+                }
 
                 indexedResults[originalIndex] = {
                     clientChangeUuid: change.clientChangeUuid,
@@ -1267,6 +1291,7 @@ export class StudentSyncService {
         schoolId: number,
         subWindow: StudentSubscriptionWindow,
         change: ClientChange,
+        dirtyEvents?: Array<{ lessonId: number; reason: string }>,
     ) {
         const {
             lessonUuid,
@@ -1537,7 +1562,7 @@ export class StudentSyncService {
                     "updated_at" = NOW()
             `);
             if (status === 'COMPLETED') {
-                await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'SYNC_PROGRESS');
+                dirtyEvents?.push({ lessonId: lesson.id, reason: 'SYNC_PROGRESS' });
             }
         } else {
             const existingProgress = await tx.studentLessonProgress?.findUnique?.({
@@ -1623,7 +1648,14 @@ export class StudentSyncService {
         }
 
         if (status === 'COMPLETED') {
-            await this.maybeDeriveLessonResultTx(tx, ctx.studentId, lesson, completedClock);
+            dirtyEvents?.push({ lessonId: lesson.id, reason: 'SYNC_PROGRESS' });
+            await this.maybeDeriveLessonResultTx(
+                tx,
+                ctx.studentId,
+                lesson,
+                completedClock,
+                dirtyEvents,
+            );
         }
     }
 
@@ -1634,6 +1666,7 @@ export class StudentSyncService {
         subWindow: StudentSubscriptionWindow,
         change: ClientChange,
         lessonAttemptDisabled = false,
+        dirtyEvents?: Array<{ lessonId: number; reason: string }>,
     ): Promise<'OK' | 'ALREADY_PROCESSED'> {
         const { questionUuid, answerValue, lessonUuid, attemptUuid: rawAttemptUuid } =
             change.payload ?? {};
@@ -1735,6 +1768,7 @@ export class StudentSyncService {
                     lesson,
                     envelope,
                     publishedAt,
+                    dirtyEvents,
                 );
             }
 
@@ -1778,7 +1812,13 @@ export class StudentSyncService {
             select: { status: true, isDeleted: true },
         });
         if (progress && !progress.isDeleted && progress.status === 'COMPLETED') {
-            await this.maybeDeriveLessonResultTx(tx, ctx.studentId, lesson);
+            await this.maybeDeriveLessonResultTx(
+                tx,
+                ctx.studentId,
+                lesson,
+                undefined,
+                dirtyEvents,
+            );
         }
         return 'OK';
     }
@@ -1804,6 +1844,7 @@ export class StudentSyncService {
             receivedAt: Date;
         },
         publishedAt: Date | null,
+        dirtyEvents?: Array<{ lessonId: number; reason: string }>,
     ) {
         const attemptCount = await tx.studentLessonResult.count({
             where: { studentId, lessonId: lesson.id, isDeleted: false },
@@ -1967,7 +2008,7 @@ export class StudentSyncService {
             });
         }
 
-        await markDirtySchoolTermByLessonBestEffort(tx, lesson.id, 'SYNC_ATTEMPT_DERIVED');
+        dirtyEvents?.push({ lessonId: lesson.id, reason: 'SYNC_ATTEMPT_DERIVED' });
     }
 
     private async maybeDeriveLessonResultTx(
@@ -1984,6 +2025,7 @@ export class StudentSyncService {
             effectiveEventAt: Date;
             clockTrustStatus: any;
         } | null,
+        dirtyEvents?: Array<{ lessonId: number; reason: string }>,
     ) {
         const latestResult = await tx.studentLessonResult.findFirst({
             where: { studentId, lessonId: lesson.id, isDeleted: false },
@@ -2031,6 +2073,7 @@ export class StudentSyncService {
                     isLegacyBackfill: false,
                 },
             });
+            dirtyEvents?.push({ lessonId: lesson.id, reason: 'SYNC_RESULT_DERIVED' });
             return;
         }
 
@@ -2147,5 +2190,6 @@ export class StudentSyncService {
                 resultId: result.id,
             },
         });
+        dirtyEvents?.push({ lessonId: lesson.id, reason: 'SYNC_RESULT_DERIVED' });
     }
 }

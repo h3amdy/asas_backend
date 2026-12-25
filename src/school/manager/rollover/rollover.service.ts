@@ -3,6 +3,7 @@ import { BadRequestException, ConflictException, Injectable } from '@nestjs/comm
 import { PrismaService } from '../../../prisma/prisma.service';
 import { EnrollmentStatus } from '@prisma/client';
 import type { RolloverRequestDto } from './dto/rollover.dto';
+import { markDirtySchoolTermBySchoolYearAfterCommit } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 
 // ─── Types ───
 
@@ -334,7 +335,7 @@ export class RolloverService {
         }
 
         // ───── Transaction ─────
-        return this.prisma.$transaction(async (tx) => {
+        const result = await this.prisma.$transaction(async (tx) => {
             // ══════ Step 0: قفل صف المدرسة لمنع تداخل الترحيل مع إضافة طلاب/فصول ══════
             await tx.$queryRawUnsafe(
                 `SELECT id FROM "School" WHERE id = $1 FOR UPDATE`,
@@ -575,6 +576,20 @@ export class RolloverService {
         }, {
             timeout: 60000, // 60 seconds — عملية كبيرة
         });
+
+        await markDirtySchoolTermBySchoolYearAfterCommit(
+            this.prisma,
+            schoolId,
+            eligibility.currentYear!.id,
+            'YEAR_ROLLOVER',
+        );
+        await markDirtySchoolTermBySchoolYearAfterCommit(
+            this.prisma,
+            schoolId,
+            result.newYearId,
+            'YEAR_ROLLOVER',
+        );
+        return result;
     }
 
     // ==================== Helpers ====================

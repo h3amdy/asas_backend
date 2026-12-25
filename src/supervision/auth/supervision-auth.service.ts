@@ -2,9 +2,11 @@
 import {
   BadRequestException,
   Injectable,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import { Prisma, SupervisionRole } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
@@ -14,12 +16,22 @@ import {
 import { LoginLockoutService } from '../../school/auth/login-lockout.service';
 import { SupervisionLoginDto } from './dto/supervision-login.dto';
 import { SupervisionChangePasswordDto } from './dto/supervision-change-password.dto';
-import { SUPERVISION_AUTH_ERRORS, SUPERVISION_AUTH_JWT } from './constants';
+import {
+  getAbsoluteSessionTtlMs,
+  getRefreshReuseGraceWindowMs,
+  resolveSessionAbsoluteExpiresAt,
+  SUPERVISION_AUTH_ERRORS,
+  SUPERVISION_AUTH_JWT,
+} from './constants';
 import {
   EffectiveSupervisionRole,
   SupervisionAuthenticatedActor,
 } from '../scope/supervision-scope.types';
 import { SupervisionScopeResolverService } from '../scope/supervision-scope-resolver.service';
+import {
+  sanitizeAuditPayload,
+  SupervisionAuditService,
+} from '../audit/supervision-audit.service';
 
 const SUPERVISION_TIMING_DUMMY_HASH = bcrypt.hashSync(
   'asas-supervision-timing-equalizer',
@@ -33,6 +45,7 @@ export class SupervisionAuthService {
     private readonly jwtService: JwtService,
     private readonly lockout: LoginLockoutService,
     private readonly scopeResolver: SupervisionScopeResolverService,
+    @Optional() private readonly audit?: SupervisionAuditService,
   ) {}
 
   async login(dto: SupervisionLoginDto, context: { clientIp?: string } = {}) {
@@ -87,9 +100,13 @@ export class SupervisionAuthService {
     const refreshPlain = randomToken(48);
     const csrfToken = randomToken(32);
     const now = new Date();
+    const absoluteExpiresAt = new Date(now.getTime() + getAbsoluteSessionTtlMs());
     const expiresAt = new Date(
-      now.getTime() +
-        SUPERVISION_AUTH_JWT.refreshTokenTtlDays * 24 * 60 * 60 * 1000,
+      Math.min(
+        now.getTime() +
+          SUPERVISION_AUTH_JWT.refreshTokenTtlDays * 24 * 60 * 60 * 1000,
+        absoluteExpiresAt.getTime(),
+      ),
     );
 
     const session = await this.prisma.$transaction(async (tx) => {
@@ -104,6 +121,7 @@ export class SupervisionAuthService {
           refreshTokenHash: sha256(refreshPlain),
           lastSeenAt: now,
           expiresAt,
+          absoluteExpiresAt,
         },
       });
     });
@@ -207,9 +225,13 @@ export class SupervisionAuthService {
     const refreshPlain = randomToken(48);
     const csrfToken = randomToken(32);
     const now = new Date();
+    const absoluteExpiresAt = new Date(now.getTime() + getAbsoluteSessionTtlMs());
     const expiresAt = new Date(
-      now.getTime() +
-        SUPERVISION_AUTH_JWT.refreshTokenTtlDays * 24 * 60 * 60 * 1000,
+      Math.min(
+        now.getTime() +
+          SUPERVISION_AUTH_JWT.refreshTokenTtlDays * 24 * 60 * 60 * 1000,
+        absoluteExpiresAt.getTime(),
+      ),
     );
 
     // التحقق المعاملاتي الصارم من ربط مدير المدرسة بمدرسته قبل إنشاء الجلسة (محمي أيضاً بـ FK مركّب)
@@ -257,6 +279,7 @@ export class SupervisionAuthService {
           refreshTokenHash: sha256(refreshPlain),
           lastSeenAt: now,
           expiresAt,
+          absoluteExpiresAt,
         },
       });
     });
@@ -317,127 +340,316 @@ export class SupervisionAuthService {
         SUPERVISION_AUTH_JWT.refreshTokenTtlDays * 24 * 60 * 60 * 1000,
     );
 
-    const rotated = await this.prisma.$transaction(async (tx) => {
-      const session = await tx.supervisionAuthSession.findUnique({
-        where: { refreshTokenHash: tokenHash },
-        include: {
-          supervisionUser: true,
-          schoolUser: true,
-          school: true,
-        },
+    type RefreshTxResult =
+      | {
+          outcome: 'ROTATED';
+          sessionUuid: string;
+          accountKind: 'OFFICIAL' | 'SCHOOL_PRINCIPAL';
+          sub: string;
+          role: EffectiveSupervisionRole;
+          authVer: number;
+          mustChangePassword: boolean;
+          expiresAt: Date;
+        }
+      | { outcome: 'REUSE_WITHIN_GRACE' }
+      | { outcome: 'REUSE_REVOKED' }
+      | { outcome: 'SESSION_REVOKED'; message: string }
+      | { outcome: 'SESSION_EXPIRED'; message: string }
+      | { outcome: 'ACCOUNT_DISABLED'; message: string }
+      | { outcome: 'SCHOOL_EXCLUDED_OR_INACTIVE'; message: string };
+
+    // مهم: نعيد نتيجة تمييزية بدلاً من رمي الاستثناء داخل $transaction حتى لا تتراجع قاعدة البيانات
+    // عن إبطال الجلسة المخترقة أو عن كتابة حدث التدقيق عند كشف إعادة استخدام refreshToken.
+    const txResult = await this.prisma.$transaction<RefreshTxResult>(
+      async (tx) => {
+        const session = await tx.supervisionAuthSession.findUnique({
+          where: { refreshTokenHash: tokenHash },
+          include: {
+            supervisionUser: true,
+            schoolUser: true,
+            school: true,
+          },
+        });
+
+        if (!session) {
+          const prevSession = await tx.supervisionAuthSession.findFirst({
+            where: { previousRefreshTokenHash: tokenHash },
+            include: {
+              supervisionUser: true,
+              schoolUser: true,
+              school: {
+                include: {
+                  districtRef: { select: { id: true, provinceId: true } },
+                },
+              },
+            },
+          });
+
+          if (!prevSession || prevSession.revokedAt !== null) {
+            return {
+              outcome: 'SESSION_REVOKED',
+              message: 'الجلسة مبطلة أو غير صالحة',
+            };
+          }
+
+          const graceMs = getRefreshReuseGraceWindowMs();
+          const elapsedMs = prevSession.rotatedAt
+            ? now.getTime() - prevSession.rotatedAt.getTime()
+            : Number.POSITIVE_INFINITY;
+
+          if (
+            prevSession.rotatedAt &&
+            elapsedMs >= 0 &&
+            elapsedMs <= graceMs
+          ) {
+            return { outcome: 'REUSE_WITHIN_GRACE' };
+          }
+
+          await tx.supervisionAuthSession.updateMany({
+            where: { id: prevSession.id, revokedAt: null },
+            data: {
+              revokedAt: now,
+              revokeReason: 'TOKEN_REUSE_DETECTED',
+            },
+          });
+
+          await this.recordRefreshReuseAuditTx(
+            tx,
+            prevSession,
+            elapsedMs,
+            graceMs,
+          );
+          return { outcome: 'REUSE_REVOKED' };
+        }
+
+        if (session.revokedAt !== null) {
+          return {
+            outcome: 'SESSION_REVOKED',
+            message: 'الجلسة مبطلة أو غير صالحة',
+          };
+        }
+        if (session.expiresAt <= now) {
+          return {
+            outcome: 'SESSION_EXPIRED',
+            message: 'انتهت صلاحية الجلسة',
+          };
+        }
+
+        const effectiveAbsoluteExpiresAt =
+          resolveSessionAbsoluteExpiresAt(session);
+        if (effectiveAbsoluteExpiresAt <= now) {
+          return {
+            outcome: 'SESSION_EXPIRED',
+            message: 'انتهت المدة القصوى للجلسة، يرجى تسجيل الدخول مجدداً',
+          };
+        }
+
+        let sub: string;
+        let role: EffectiveSupervisionRole;
+        let authVer: number;
+        let mustChangePassword: boolean;
+
+        if (session.accountKind === 'OFFICIAL') {
+          const user = session.supervisionUser;
+          if (!user || user.isDeleted || !user.isActive) {
+            return {
+              outcome: 'ACCOUNT_DISABLED',
+              message: 'الحساب غير نشط',
+            };
+          }
+          sub = user.uuid;
+          role = user.role;
+          authVer = user.authorizationVersion;
+          mustChangePassword = user.mustChangePassword;
+        } else {
+          const user = session.schoolUser;
+          const school = session.school;
+          if (
+            !user ||
+            !school ||
+            user.isDeleted ||
+            !user.isActive ||
+            user.userType !== 'ADMIN' ||
+            user.schoolId !== session.schoolId
+          ) {
+            return {
+              outcome: 'ACCOUNT_DISABLED',
+              message: 'حساب مدير المدرسة غير نشط',
+            };
+          }
+          if (
+            school.isDeleted ||
+            !school.isActive ||
+            school.isExcludedFromSupervision
+          ) {
+            return {
+              outcome: 'SCHOOL_EXCLUDED_OR_INACTIVE',
+              message: 'المدرسة غير نشطة أو مستبعدة',
+            };
+          }
+          sub = user.uuid;
+          role = 'SCHOOL_REPORT_VIEWER';
+          authVer = 1;
+          mustChangePassword = user.mustChangePassword;
+        }
+
+        const clampedExpiresAt = new Date(
+          Math.min(newExpiresAt.getTime(), effectiveAbsoluteExpiresAt.getTime()),
+        );
+
+        // تدوير ذري يمنع إعادة استخدام نفس refreshToken بالتوازي مع حفظ السابق لكشف السرقة بعد نافذة السماح
+        const updated = await tx.supervisionAuthSession.updateMany({
+          where: {
+            id: session.id,
+            refreshTokenHash: tokenHash,
+            revokedAt: null,
+          },
+          data: {
+            previousRefreshTokenHash: tokenHash,
+            rotatedAt: now,
+            refreshTokenHash: newRefreshHash,
+            lastSeenAt: now,
+            expiresAt: clampedExpiresAt,
+            ...(session.absoluteExpiresAt === null
+              ? { absoluteExpiresAt: effectiveAbsoluteExpiresAt }
+              : {}),
+          },
+        });
+        if (updated.count !== 1) {
+          return { outcome: 'REUSE_WITHIN_GRACE' };
+        }
+
+        return {
+          outcome: 'ROTATED',
+          sessionUuid: session.uuid,
+          accountKind: session.accountKind,
+          sub,
+          role,
+          authVer,
+          mustChangePassword,
+          expiresAt: clampedExpiresAt,
+        };
+      },
+    );
+
+    if (txResult.outcome === 'REUSE_REVOKED') {
+      throw new UnauthorizedException({
+        errorCode: SUPERVISION_AUTH_ERRORS.REFRESH_TOKEN_REUSE_DETECTED,
+        message:
+          'تم رصد محاولة إعادة استخدام رمز جلسة قديم وتم إبطال الجلسة فوراً لأسباب أمنية',
       });
-
-      if (!session || session.revokedAt !== null) {
-        throw new UnauthorizedException({
-          errorCode: SUPERVISION_AUTH_ERRORS.SESSION_REVOKED,
-          message: 'الجلسة مبطلة أو غير صالحة',
-        });
-      }
-      if (session.expiresAt <= now) {
-        throw new UnauthorizedException({
-          errorCode: SUPERVISION_AUTH_ERRORS.SESSION_EXPIRED,
-          message: 'انتهت صلاحية الجلسة',
-        });
-      }
-
-      let sub: string;
-      let role: EffectiveSupervisionRole;
-      let authVer: number;
-      let mustChangePassword: boolean;
-
-      if (session.accountKind === 'OFFICIAL') {
-        const user = session.supervisionUser;
-        if (!user || user.isDeleted || !user.isActive) {
-          throw new UnauthorizedException({
-            errorCode: SUPERVISION_AUTH_ERRORS.ACCOUNT_DISABLED,
-            message: 'الحساب غير نشط',
-          });
-        }
-        sub = user.uuid;
-        role = user.role;
-        authVer = user.authorizationVersion;
-        mustChangePassword = user.mustChangePassword;
-      } else {
-        const user = session.schoolUser;
-        const school = session.school;
-        if (
-          !user ||
-          !school ||
-          user.isDeleted ||
-          !user.isActive ||
-          user.userType !== 'ADMIN' ||
-          user.schoolId !== session.schoolId
-        ) {
-          throw new UnauthorizedException({
-            errorCode: SUPERVISION_AUTH_ERRORS.ACCOUNT_DISABLED,
-            message: 'حساب مدير المدرسة غير نشط',
-          });
-        }
-        if (
-          school.isDeleted ||
-          !school.isActive ||
-          school.isExcludedFromSupervision
-        ) {
-          throw new UnauthorizedException({
-            errorCode: SUPERVISION_AUTH_ERRORS.SCHOOL_EXCLUDED_OR_INACTIVE,
-            message: 'المدرسة غير نشطة أو مستبعدة',
-          });
-        }
-        sub = user.uuid;
-        role = 'SCHOOL_REPORT_VIEWER';
-        authVer = 1;
-        mustChangePassword = user.mustChangePassword;
-      }
-
-      // تدوير ذري يمنع إعادة استخدام نفس refreshToken بالتوازي
-      const updated = await tx.supervisionAuthSession.updateMany({
-        where: {
-          id: session.id,
-          refreshTokenHash: tokenHash,
-          revokedAt: null,
-        },
-        data: {
-          refreshTokenHash: newRefreshHash,
-          lastSeenAt: now,
-          expiresAt: newExpiresAt,
-        },
+    }
+    if (txResult.outcome === 'REUSE_WITHIN_GRACE') {
+      throw new UnauthorizedException({
+        errorCode: SUPERVISION_AUTH_ERRORS.SESSION_REVOKED,
+        message: 'تم تدوير الجلسة مسبقاً',
       });
-      if (updated.count !== 1) {
-        throw new UnauthorizedException({
-          errorCode: SUPERVISION_AUTH_ERRORS.SESSION_REVOKED,
-          message: 'تم تدوير الجلسة مسبقاً',
-        });
-      }
-
-      return {
-        sessionUuid: session.uuid,
-        accountKind: session.accountKind,
-        sub,
-        role,
-        authVer,
-        mustChangePassword,
-      };
-    });
+    }
+    if (txResult.outcome !== 'ROTATED') {
+      throw new UnauthorizedException({
+        errorCode: SUPERVISION_AUTH_ERRORS[txResult.outcome],
+        message: txResult.message,
+      });
+    }
 
     const accessToken = this.buildAccessToken({
-      sub: rotated.sub,
-      sid: rotated.sessionUuid,
-      kind: rotated.accountKind,
-      role: rotated.role,
-      authVer: rotated.authVer,
+      sub: txResult.sub,
+      sid: txResult.sessionUuid,
+      kind: txResult.accountKind,
+      role: txResult.role,
+      authVer: txResult.authVer,
     });
 
     return {
       accessToken,
       expiresInSeconds: SUPERVISION_AUTH_JWT.accessTokenTtlSec,
-      sessionUuid: rotated.sessionUuid,
-      mustChangePassword: rotated.mustChangePassword,
+      sessionUuid: txResult.sessionUuid,
+      mustChangePassword: txResult.mustChangePassword,
       _cookies: {
         refreshToken: newRefreshPlain,
         csrfToken: newCsrfToken,
-        expiresAt: newExpiresAt,
+        expiresAt: txResult.expiresAt,
       },
     };
+  }
+
+  private async recordRefreshReuseAuditTx(
+    tx: Prisma.TransactionClient,
+    session: {
+      uuid: string;
+      accountKind: 'OFFICIAL' | 'SCHOOL_PRINCIPAL';
+      supervisionUserId: number | null;
+      schoolUserId: number | null;
+      schoolId: number | null;
+      supervisionUser: {
+        role: SupervisionRole;
+        provinceId: number;
+        districtId: number | null;
+      } | null;
+      school: {
+        districtRef: { id: number; provinceId: number } | null;
+      } | null;
+    },
+    elapsedMs: number,
+    graceMs: number,
+  ) {
+    const actorType =
+      session.accountKind === 'OFFICIAL'
+        ? ('SUPERVISION_USER' as const)
+        : ('SCHOOL_PRINCIPAL' as const);
+    const actorId = session.supervisionUserId ?? session.schoolUserId ?? 0;
+    const provinceId =
+      session.accountKind === 'OFFICIAL'
+        ? (session.supervisionUser?.provinceId ?? null)
+        : (session.school?.districtRef?.provinceId ?? null);
+    const districtId =
+      session.accountKind === 'OFFICIAL'
+        ? (session.supervisionUser?.districtId ?? null)
+        : (session.school?.districtRef?.id ?? null);
+    const payload = {
+      actorType,
+      actorId,
+      actorRoleAtEvent: session.supervisionUser?.role ?? null,
+      action: 'REFRESH_TOKEN_REUSE_DETECTED',
+      targetType: 'SUPERVISION_AUTH_SESSION',
+      targetId: session.uuid,
+      provinceId,
+      districtId,
+      schoolId: session.schoolId ?? null,
+      result: 'DENIED' as const,
+      reasonCode: 'REFRESH_TOKEN_REUSE_DETECTED',
+      afterSafe: {
+        accountKind: session.accountKind,
+        elapsedSinceRotationMs: Number.isFinite(elapsedMs)
+          ? Math.round(elapsedMs)
+          : null,
+        graceWindowMs: graceMs,
+        sessionRevoked: true,
+      },
+    };
+
+    if (this.audit) {
+      await this.audit.recordTx(tx, payload);
+      return;
+    }
+
+    await tx.supervisionAuditEvent.create({
+      data: {
+        actorType: payload.actorType,
+        actorId: payload.actorId,
+        actorRoleAtEvent: payload.actorRoleAtEvent,
+        action: payload.action,
+        targetType: payload.targetType,
+        targetId: payload.targetId,
+        provinceId: payload.provinceId,
+        districtId: payload.districtId,
+        schoolId: payload.schoolId,
+        result: payload.result,
+        reasonCode: payload.reasonCode,
+        beforeSafe: Prisma.JsonNull,
+        afterSafe: sanitizeAuditPayload(payload.afterSafe) ?? Prisma.JsonNull,
+      },
+    });
   }
 
   async logout(actor: SupervisionAuthenticatedActor) {
@@ -464,7 +676,13 @@ export class SupervisionAuthService {
     actor: SupervisionAuthenticatedActor,
     dto: SupervisionChangePasswordDto,
   ) {
-    const newPassword = dto.newPassword.trim();
+    if (dto.newPassword !== dto.newPassword.trim()) {
+      throw new BadRequestException({
+        errorCode: SUPERVISION_AUTH_ERRORS.PASSWORD_TOO_WEAK,
+        message: 'لا يُسمح بمسافات في بداية أو نهاية كلمة المرور الجديدة',
+      });
+    }
+    const newPassword = dto.newPassword;
     if (newPassword.length < 8) {
       throw new BadRequestException({
         errorCode: SUPERVISION_AUTH_ERRORS.PASSWORD_TOO_WEAK,

@@ -33,6 +33,7 @@ const PDF_QUEUE_ADVISORY_LOCK_KEY = 78421091;
 const RENDER_TIMEOUT_MS = 25_000;
 const JOB_TTL_MS = 15 * 60 * 1000; // 15 دقيقة وفق API Contracts v1.5 §8.1
 const DEFAULT_SYNC_ROW_LIMIT = 500;
+const DEFAULT_SUMMARY_PDF_ROWS = 100;
 const HARD_MAX_PDF_ROWS = 2000;
 const SAFE_STORAGE_KEY_REGEX = /^[a-f0-9-]{36}\.pdf$/i;
 
@@ -65,6 +66,8 @@ interface BuiltReportHtml {
   fileName: string;
   html: string;
   rowCount: number;
+  totalCount?: number;
+  truncated?: boolean;
 }
 
 function escapeHtml(value: unknown): string {
@@ -294,9 +297,11 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
     };
 
     const generatedAt = toAdenIsoString(new Date())!;
+    const rowLimit = this.resolvePdfRowLimit(dto.mode);
     let title = 'تقرير إشرافي — منصة مفهوم';
     let fileName = `mafhooom-report-${dto.reportType.toLowerCase()}.pdf`;
     let rowCount = 0;
+    let totalCount = 0;
     let meta: any = null;
     let bodyHtml = '';
 
@@ -356,12 +361,14 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
         const res = await this.reporting.listSchools(actor, {
           ...baseQuery,
           page: 1,
-          limit: 100,
+          limit: rowLimit,
         });
         meta = res.meta;
         title = 'تقرير مقارنة المدارس';
         rowCount = res.data.items.length;
+        totalCount = res.meta?.pagination?.total ?? rowCount;
         bodyHtml = `
+          ${this.renderTruncationNotice(rowCount, totalCount, rowLimit, dto.mode)}
           <table>
             <thead>
               <tr>
@@ -459,12 +466,14 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
           sectionId: dto.sectionId,
           subjectId: dto.subjectId,
           page: 1,
-          limit: 100,
+          limit: rowLimit,
         });
         meta = res.meta;
         title = 'تقرير ومقارنة المعلمين';
         rowCount = res.data.items.length;
+        totalCount = res.meta?.pagination?.total ?? rowCount;
         bodyHtml = `
+          ${this.renderTruncationNotice(rowCount, totalCount, rowLimit, dto.mode)}
           <table>
             <thead>
               <tr>
@@ -507,12 +516,13 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
             subjectId: dto.subjectId,
             sectionId: dto.sectionId,
             page: 1,
-            limit: 100,
+            limit: rowLimit,
           },
         );
         meta = res.meta;
         title = `تقرير دروس المعلم: ${res.data.teacherSummary.name}`;
         rowCount = res.data.items.length;
+        totalCount = res.meta?.pagination?.total ?? rowCount;
         bodyHtml = `
           ${this.renderKpiGrid([
             ['المدرسة', res.data.teacherSummary.school.name],
@@ -521,6 +531,7 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
             ['متوسط الإنجاز', fmtPct(res.data.teacherSummary.avgCompletionPercent, 'لا توجد دروس مستحقة')],
             ['متوسط الفهم', fmtPct(res.data.teacherSummary.avgUnderstandingPercent, 'لا توجد نتائج')],
           ])}
+          ${this.renderTruncationNotice(rowCount, totalCount, rowLimit, dto.mode)}
           <table>
             <thead>
               <tr>
@@ -559,12 +570,14 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
           sectionId: dto.sectionId,
           subjectId: dto.subjectId,
           page: 1,
-          limit: 100,
+          limit: rowLimit,
         });
         meta = res.meta;
         title = 'تقرير متابعة الطلاب';
-        rowCount = Math.min(res.meta.pagination?.total ?? res.data.items.length, HARD_MAX_PDF_ROWS);
+        rowCount = res.data.items.length;
+        totalCount = res.meta?.pagination?.total ?? rowCount;
         bodyHtml = `
+          ${this.renderTruncationNotice(rowCount, totalCount, rowLimit, dto.mode)}
           <table>
             <thead>
               <tr>
@@ -683,6 +696,9 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
       --pdf-border: #cbd5e1;
       --pdf-surface: #f8fafc;
       --pdf-thead-bg: #e2e8f0;
+      --pdf-warn-bg: #fffbeb;
+      --pdf-warn-border: #f59e0b;
+      --pdf-warn-text: #92400e;
     }
     @page { size: A4; margin: 14mm 12mm 16mm 12mm; }
     body { font-family: 'DejaVu Sans', 'Noto Naskh Arabic', Arial, sans-serif; color: var(--pdf-text); font-size: 11px; direction: rtl; margin: 0; }
@@ -702,6 +718,7 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
     th, td { border: 1px solid var(--pdf-border); padding: 5px 6px; text-align: right; }
     th { background: var(--pdf-thead-bg); font-weight: 700; }
     tr:nth-child(even) td { background: var(--pdf-surface); }
+    .truncation-notice { background: var(--pdf-warn-bg); border: 1px solid var(--pdf-warn-border); color: var(--pdf-warn-text); border-radius: 6px; padding: 7px 10px; margin: 8px 0; font-size: 10px; }
     .footer { margin-top: 14px; padding-top: 6px; border-top: 1px solid var(--pdf-border); font-size: 9px; color: var(--pdf-text-footer); display: flex; justify-content: space-between; }
   </style>
 </head>
@@ -733,7 +750,36 @@ export class SupervisionPdfExportService implements OnModuleInit, OnModuleDestro
 </body>
 </html>`;
 
-    return { title, fileName, html, rowCount };
+    const resolvedTotal = totalCount > 0 ? totalCount : rowCount;
+    return {
+      title,
+      fileName,
+      html,
+      rowCount,
+      totalCount: resolvedTotal,
+      truncated: resolvedTotal > rowCount,
+    };
+  }
+
+  private resolvePdfRowLimit(mode?: 'SUMMARY' | 'DETAILED'): number {
+    const isDetailed = mode === 'DETAILED';
+    const raw = isDetailed
+      ? process.env.SUPERVISION_PDF_HARD_MAX_ROWS
+      : process.env.SUPERVISION_PDF_SUMMARY_MAX_ROWS;
+    const fallback = isDetailed ? HARD_MAX_PDF_ROWS : DEFAULT_SUMMARY_PDF_ROWS;
+    const parsed = raw !== undefined && raw.trim() !== '' ? Number(raw) : NaN;
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(HARD_MAX_PDF_ROWS, Math.max(1, Math.trunc(parsed)));
+  }
+
+  private renderTruncationNotice(
+    displayed: number,
+    total: number,
+    rowLimit: number,
+    mode?: 'SUMMARY' | 'DETAILED',
+  ): string {
+    if (displayed >= total) return '';
+    return `<div class="truncation-notice"><strong>تنبيه اقتطاع التقرير:</strong> عُرض أول ${displayed} سجل من أصل ${total} — الحد الأقصى للتصدير (${rowLimit} سجل${mode === 'DETAILED' ? '' : ' في الوضع المختصر'}). يمكنك استخدام الفلاتر لتضييق نطاق التقرير.</div>`;
   }
 
   private async resolvePdfFilterLabels(

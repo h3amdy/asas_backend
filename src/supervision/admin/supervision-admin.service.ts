@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
-import { randomBytes } from 'crypto';
+import { randomInt } from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SupervisionAuditService } from '../audit/supervision-audit.service';
 import { SUPERVISION_NOT_FOUND_MESSAGE } from '../scope/supervision-scope-resolver.service';
@@ -23,19 +23,18 @@ function generateStrongTemporaryPassword(length = 14): string {
   const digits = '23456789';
   const symbols = '@#$%&*!';
   const all = upper + lower + digits + symbols;
-  const bytes = randomBytes(length + 4);
   const chars = [
-    upper[bytes[0] % upper.length],
-    lower[bytes[1] % lower.length],
-    digits[bytes[2] % digits.length],
-    symbols[bytes[3] % symbols.length],
+    upper[randomInt(0, upper.length)],
+    lower[randomInt(0, lower.length)],
+    digits[randomInt(0, digits.length)],
+    symbols[randomInt(0, symbols.length)],
   ];
   for (let i = 4; i < length; i++) {
-    chars.push(all[bytes[i] % all.length]);
+    chars.push(all[randomInt(0, all.length)]);
   }
-  // خلط حتمي باستخدام البايتات العشوائية المتبقية
+  // خلط Fisher-Yates غير منحاز باستخدام randomInt
   for (let i = chars.length - 1; i > 0; i--) {
-    const j = bytes[i % bytes.length] % (i + 1);
+    const j = randomInt(0, i + 1);
     [chars[i], chars[j]] = [chars[j], chars[i]];
   }
   return chars.join('');
@@ -162,6 +161,7 @@ export class SupervisionAdminService {
         select: {
           id: true,
           uuid: true,
+          role: true,
           name: true,
           phone: true,
           email: true,
@@ -173,6 +173,16 @@ export class SupervisionAdminService {
         throw new NotFoundException({
           errorCode: 'RESOURCE_NOT_FOUND',
           message: SUPERVISION_NOT_FOUND_MESSAGE,
+        });
+      }
+      if (
+        target.role === 'PROVINCE_EDUCATION_DIRECTOR' &&
+        target.id !== actor.userId
+      ) {
+        throw new ForbiddenException({
+          errorCode: 'PEER_ROLE_MANAGEMENT_FORBIDDEN',
+          message:
+            'لا يمكنك تعديل بيانات مدير تربية آخر؛ يتم ذلك من لوحة مالك المنصة فقط',
         });
       }
 
@@ -249,6 +259,7 @@ export class SupervisionAdminService {
         select: {
           id: true,
           uuid: true,
+          role: true,
           username: true,
           name: true,
           districtId: true,
@@ -266,6 +277,14 @@ export class SupervisionAdminService {
         throw new ForbiddenException({
           errorCode: 'SELF_PASSWORD_RESET_FORBIDDEN',
           message: 'لا يمكنك إعادة تعيين كلمة مرورك من هنا؛ استخدم شاشة تغيير كلمة المرور',
+        });
+      }
+
+      if (target.role === 'PROVINCE_EDUCATION_DIRECTOR') {
+        throw new ForbiddenException({
+          errorCode: 'PEER_ROLE_PASSWORD_RESET_FORBIDDEN',
+          message:
+            'لا يمكنك إعادة تعيين كلمة مرور مدير تربية آخر؛ يتم ذلك من لوحة مالك المنصة فقط',
         });
       }
 

@@ -1789,6 +1789,7 @@ enum RevokeReason {
   LOGOUT
   PASSWORD_CHANGED
   ADMIN_REVOKE
+  TOKEN_REUSE_DETECTED
 }
 
 enum DeliveryPolicy {
@@ -2309,6 +2310,7 @@ enum SupervisorTeacherScopeMode {
 enum SupervisionAuditActorType {
   SUPERVISION_USER
   PLATFORM_ADMIN
+  SCHOOL_PRINCIPAL
 }
 
 model SupervisionUser {
@@ -2347,18 +2349,21 @@ model SupervisionUser {
 }
 
 model SupervisionAuthSession {
-  id                Int                           @id @default(autoincrement())
-  uuid              String                        @unique @default(uuid())
-  accountKind       SupervisionSessionAccountKind @map("account_kind")
-  supervisionUserId Int?                          @map("supervision_user_id")
-  schoolUserId      Int?                          @map("school_user_id")
-  schoolId          Int?                          @map("school_id")
-  refreshTokenHash  String                        @unique @map("refresh_token_hash")
-  createdAt         DateTime                      @default(now()) @map("created_at") @db.Timestamptz(3)
-  lastSeenAt        DateTime?                     @map("last_seen_at") @db.Timestamptz(3)
-  expiresAt         DateTime                      @map("expires_at") @db.Timestamptz(3)
-  revokedAt         DateTime?                     @map("revoked_at") @db.Timestamptz(3)
-  revokeReason      RevokeReason?                 @map("revoke_reason")
+  id                       Int                           @id @default(autoincrement())
+  uuid                     String                        @unique @default(uuid())
+  accountKind              SupervisionSessionAccountKind @map("account_kind")
+  supervisionUserId        Int?                          @map("supervision_user_id")
+  schoolUserId             Int?                          @map("school_user_id")
+  schoolId                 Int?                          @map("school_id")
+  refreshTokenHash         String                        @unique @map("refresh_token_hash")
+  previousRefreshTokenHash String?                       @map("previous_refresh_token_hash")
+  rotatedAt                DateTime?                     @map("rotated_at") @db.Timestamptz(3)
+  createdAt                DateTime                      @default(now()) @map("created_at") @db.Timestamptz(3)
+  lastSeenAt               DateTime?                     @map("last_seen_at") @db.Timestamptz(3)
+  expiresAt                DateTime                      @map("expires_at") @db.Timestamptz(3)
+  absoluteExpiresAt        DateTime?                     @map("absolute_expires_at") @db.Timestamptz(3)
+  revokedAt                DateTime?                     @map("revoked_at") @db.Timestamptz(3)
+  revokeReason             RevokeReason?                 @map("revoke_reason")
 
   supervisionUser SupervisionUser? @relation("SupervisionSessionOfficial", fields: [supervisionUserId], references: [id], onDelete: Restrict)
   /// FK مركّبة: تضمن على مستوى قاعدة البيانات أن school_user_id ينتمي فعلياً إلى school_id نفسه
@@ -2368,6 +2373,7 @@ model SupervisionAuthSession {
   @@index([supervisionUserId, revokedAt], map: "supervision_sessions_official_revoked_idx")
   @@index([schoolUserId, schoolId, revokedAt], map: "supervision_sessions_school_user_revoked_idx")
   @@index([expiresAt], map: "supervision_sessions_expires_idx")
+  @@index([previousRefreshTokenHash], map: "supervision_sessions_prev_refresh_hash_idx")
   @@map("supervision_auth_sessions")
 }
 

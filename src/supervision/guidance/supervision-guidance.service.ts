@@ -395,75 +395,81 @@ export class SupervisionGuidanceService {
   ) {
     const provinceId = this.requireProvinceId(actor);
 
-    const existing = await this.prisma.supervisorAssignment.findFirst({
-      where: { uuid: assignmentUuid, provinceId },
-      include: {
-        districts: { select: { districtId: true } },
-        schools: { include: { school: { select: { uuid: true } } } },
-        subjectDictionaries: { select: { subjectDictionaryId: true } },
-        teachers: {
-          include: { teacher: { select: { user: { select: { uuid: true } } } } },
-        },
-      },
-    });
-    if (!existing) {
-      throw new NotFoundException({
-        errorCode: 'RESOURCE_NOT_FOUND',
-        message: SUPERVISION_NOT_FOUND_MESSAGE,
-      });
-    }
-    if (existing.status !== 'ACTIVE') {
-      throw new BadRequestException({
-        errorCode: 'ASSIGNMENT_NOT_ACTIVE',
-        message: 'لا يمكن تعديل تكليف منتهٍ أو مسحوب',
-      });
-    }
-
-    const mergedGeoMode = dto.geoScopeMode ?? existing.geoScopeMode;
-    const mergedSubjMode = dto.subjectScopeMode ?? existing.subjectScopeMode;
-    const mergedTeacherMode = dto.teacherScopeMode ?? existing.teacherScopeMode;
-
-    const resolved = await this.validateAndResolveAssignmentPayload(provinceId, {
-      geoScopeMode: mergedGeoMode,
-      districtIds:
-        dto.districtIds !== undefined
-          ? dto.districtIds
-          : mergedGeoMode === 'SELECTED_DISTRICTS'
-            ? existing.districts.map((d) => d.districtId)
-            : [],
-      schoolUuids:
-        dto.schoolUuids !== undefined
-          ? dto.schoolUuids
-          : mergedGeoMode === 'SELECTED_SCHOOLS'
-            ? existing.schools.map((s) => s.school.uuid)
-            : [],
-      subjectScopeMode: mergedSubjMode,
-      subjectDictionaryIds:
-        dto.subjectDictionaryIds !== undefined
-          ? dto.subjectDictionaryIds
-          : mergedSubjMode === 'SELECTED_SUBJECTS'
-            ? existing.subjectDictionaries.map((s) => s.subjectDictionaryId)
-            : [],
-      teacherScopeMode: mergedTeacherMode,
-      teacherUuids:
-        dto.teacherUuids !== undefined
-          ? dto.teacherUuids
-          : mergedTeacherMode === 'SELECTED_TEACHERS'
-            ? existing.teachers.map((t) => t.teacher.user.uuid)
-            : [],
-      effectiveFrom: dto.effectiveFrom
-        ? new Date(dto.effectiveFrom)
-        : existing.effectiveFrom,
-      effectiveTo:
-        dto.effectiveTo !== undefined
-          ? dto.effectiveTo
-            ? new Date(dto.effectiveTo)
-            : null
-          : existing.effectiveTo,
-      notes: dto.notes !== undefined ? dto.notes : existing.notes,
-    });
-
     const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM supervisor_assignments WHERE uuid = ${assignmentUuid} AND province_id = ${provinceId} FOR UPDATE`;
+
+      const existing = await tx.supervisorAssignment.findFirst({
+        where: { uuid: assignmentUuid, provinceId },
+        include: {
+          districts: { select: { districtId: true } },
+          schools: { include: { school: { select: { uuid: true } } } },
+          subjectDictionaries: { select: { subjectDictionaryId: true } },
+          teachers: {
+            include: { teacher: { select: { user: { select: { uuid: true } } } } },
+          },
+        },
+      });
+      if (!existing) {
+        throw new NotFoundException({
+          errorCode: 'RESOURCE_NOT_FOUND',
+          message: SUPERVISION_NOT_FOUND_MESSAGE,
+        });
+      }
+      if (existing.status !== 'ACTIVE') {
+        throw new BadRequestException({
+          errorCode: 'ASSIGNMENT_NOT_ACTIVE',
+          message: 'لا يمكن تعديل تكليف منتهٍ أو مسحوب',
+        });
+      }
+
+      const mergedGeoMode = dto.geoScopeMode ?? existing.geoScopeMode;
+      const mergedSubjMode = dto.subjectScopeMode ?? existing.subjectScopeMode;
+      const mergedTeacherMode = dto.teacherScopeMode ?? existing.teacherScopeMode;
+
+      const resolved = await this.validateAndResolveAssignmentPayload(
+        provinceId,
+        {
+          geoScopeMode: mergedGeoMode,
+          districtIds:
+            dto.districtIds !== undefined
+              ? dto.districtIds
+              : mergedGeoMode === 'SELECTED_DISTRICTS'
+                ? existing.districts.map((d) => d.districtId)
+                : [],
+          schoolUuids:
+            dto.schoolUuids !== undefined
+              ? dto.schoolUuids
+              : mergedGeoMode === 'SELECTED_SCHOOLS'
+                ? existing.schools.map((s) => s.school.uuid)
+                : [],
+          subjectScopeMode: mergedSubjMode,
+          subjectDictionaryIds:
+            dto.subjectDictionaryIds !== undefined
+              ? dto.subjectDictionaryIds
+              : mergedSubjMode === 'SELECTED_SUBJECTS'
+                ? existing.subjectDictionaries.map((s) => s.subjectDictionaryId)
+                : [],
+          teacherScopeMode: mergedTeacherMode,
+          teacherUuids:
+            dto.teacherUuids !== undefined
+              ? dto.teacherUuids
+              : mergedTeacherMode === 'SELECTED_TEACHERS'
+                ? existing.teachers.map((t) => t.teacher.user.uuid)
+                : [],
+          effectiveFrom: dto.effectiveFrom
+            ? new Date(dto.effectiveFrom)
+            : existing.effectiveFrom,
+          effectiveTo:
+            dto.effectiveTo !== undefined
+              ? dto.effectiveTo
+                ? new Date(dto.effectiveTo)
+                : null
+              : existing.effectiveTo,
+          notes: dto.notes !== undefined ? dto.notes : existing.notes,
+        },
+        tx,
+      );
+
       await tx.supervisorAssignmentDistrict.deleteMany({
         where: { assignmentId: existing.id },
       });
@@ -776,6 +782,7 @@ export class SupervisionGuidanceService {
       effectiveTo: Date | null;
       notes: string | null;
     },
+    db: Prisma.TransactionClient | PrismaService = this.prisma,
   ) {
     if (Number.isNaN(input.effectiveFrom.getTime())) {
       throw new BadRequestException('effectiveFrom غير صالح');
@@ -804,7 +811,7 @@ export class SupervisionGuidanceService {
             'عند SELECTED_DISTRICTS يجب تمرير districtIds غير فارغة وترك schoolUuids فارغة',
         });
       }
-      const districts = await this.prisma.district.findMany({
+      const districts = await db.district.findMany({
         where: { id: { in: input.districtIds }, provinceId },
         select: { id: true },
       });
@@ -815,7 +822,7 @@ export class SupervisionGuidanceService {
         });
       }
       districtIds = districts.map((d) => d.id);
-      const schoolsInDistricts = await this.prisma.school.findMany({
+      const schoolsInDistricts = await db.school.findMany({
         where: {
           districtId: { in: districtIds },
           isDeleted: false,
@@ -833,7 +840,7 @@ export class SupervisionGuidanceService {
             'عند SELECTED_SCHOOLS يجب تمرير schoolUuids غير فارغة وترك districtIds فارغة',
         });
       }
-      const schools = await this.prisma.school.findMany({
+      const schools = await db.school.findMany({
         where: {
           uuid: { in: input.schoolUuids },
           isDeleted: false,
@@ -861,7 +868,7 @@ export class SupervisionGuidanceService {
           message: 'عند SELECTED_SUBJECTS يجب تمرير مادة واحدة على الأقل',
         });
       }
-      const dicts = await this.prisma.subjectDictionary.findMany({
+      const dicts = await db.subjectDictionary.findMany({
         where: { id: { in: input.subjectDictionaryIds }, isDeleted: false },
         select: { id: true },
       });
@@ -887,7 +894,7 @@ export class SupervisionGuidanceService {
           message: 'عند SELECTED_TEACHERS يجب تمرير معلم واحد على الأقل',
         });
       }
-      const teachers = await this.prisma.user.findMany({
+      const teachers = await db.user.findMany({
         where: {
           uuid: { in: input.teacherUuids },
           isDeleted: false,

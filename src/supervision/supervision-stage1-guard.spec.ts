@@ -1,6 +1,6 @@
 // src/supervision/supervision-stage1-guard.spec.ts
 import { SupervisionPdfExportService } from './exports/supervision-pdf-export.service';
-import { markDirtySchoolTermByLessonBestEffort } from './reporting/helpers/dirty-snapshot.helper';
+import { markDirtySchoolTermByLessonAfterCommit } from './reporting/helpers/dirty-snapshot.helper';
 import {
   isSupervisionPortalEnabled,
   SupervisionPortalEnabledMiddleware,
@@ -27,8 +27,8 @@ describe('Supervision Stage-1 Guard (SUPERVISION_PORTAL_ENABLED=false)', () => {
   it('skips M4 dirty-snapshot SQL completely when disabled so Stage-1 tx never aborts', async () => {
     process.env.SUPERVISION_PORTAL_ENABLED = 'false';
     const executeRaw = jest.fn();
-    const res = await markDirtySchoolTermByLessonBestEffort(
-      { $executeRaw: executeRaw },
+    const res = await markDirtySchoolTermByLessonAfterCommit(
+      { $executeRaw: executeRaw, $transaction: jest.fn() },
       123,
       'QUIZ_SUBMIT',
     );

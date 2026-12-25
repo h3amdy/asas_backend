@@ -10,6 +10,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { MediaAccessPolicyService } from '../../shared/media/media-access-policy.service';
 import { MediaLifecycleService } from '../../shared/media/media-lifecycle.service';
+import { markDirtySchoolTermByTemplateAfterCommit } from '../../supervision/reporting/helpers/dirty-snapshot.helper';
 import { CreateLessonDto } from './dto/create-lesson.dto';
 import { UpdateLessonDto } from './dto/update-lesson.dto';
 import { UpdateStatusDto } from './dto/update-status.dto';
@@ -544,6 +545,12 @@ export class PlatformLessonsService {
                 );
             }
         });
+
+        await markDirtySchoolTermByTemplateAfterCommit(
+            this.prisma,
+            lesson.id,
+            'PLATFORM_LESSON_DELETE',
+        );
 
         return { message: 'تم حذف الدرس بنجاح' };
     }

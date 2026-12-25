@@ -12,11 +12,12 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { sendLocalFile } from '../../shared/media/local-file-response.helper';
 import { StorageService } from '../../shared/media/storage.service';
 import { SupervisionJwtAuthGuard } from '../auth/guards/supervision-jwt-auth.guard';
+import { SupervisionUserThrottlerGuard } from '../auth/guards/supervision-user-throttler.guard';
 import { SupervisionAuthenticatedActor } from '../scope/supervision-scope.types';
 import { SupervisionLessonPreviewService } from './supervision-lesson-preview.service';
 
@@ -104,7 +105,7 @@ export class SupervisionLessonPreviewController {
 
   /** إصدار رابط Presigned R2 مؤقت لأصل وسائط داخل الدرس (180/min، 1200/hour) */
   @Get(':lessonUuid/media/:assetUuid/download-url')
-  @UseGuards(ThrottlerGuard)
+  @UseGuards(SupervisionUserThrottlerGuard)
   @Throttle({
     short: { ttl: 60000, limit: 180 },
     long: { ttl: 3600000, limit: 1200 },

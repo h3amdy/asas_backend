@@ -18,6 +18,49 @@ import {
   round1,
   toAdenIsoString,
 } from './helpers/reporting-period.helper';
+import { runBoundedReadQuery } from './helpers/reporting-query-timeout.helper';
+
+interface TimedCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const META_CACHE_MAX_ENTRIES = 200;
+
+function getMetaCacheTtlMs(): number {
+  const raw = process.env.SUPERVISION_META_CACHE_TTL_MS;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.min(300_000, Math.max(0, Math.round(parsed)));
+    }
+  }
+  if (process.env.NODE_ENV === 'test') {
+    return 0;
+  }
+  return 30_000;
+}
+
+function setBoundedCacheEntry<T>(
+  map: Map<string, TimedCacheEntry<T>>,
+  key: string,
+  value: T,
+  ttlMs: number,
+): void {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  while (map.size >= META_CACHE_MAX_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+function sortedNumericKey(ids: number[]): string {
+  return [...ids].sort((a, b) => a - b).join(',');
+}
 
 export interface ResolvedSchoolTermRow {
   schoolId: number;
@@ -38,6 +81,8 @@ export interface ReportingRequestContext {
   effectiveSchoolIds: number[];
   /** الفصل المحسوم لكل مدرسة ضمن effectiveSchoolIds (قد تغيب مدرسة لا تملك فصلاً مطابقاً وفق R-03) */
   schoolTerms: Map<number, ResolvedSchoolTermRow>;
+  /** السنة المحسومة لكل مدرسة، بما فيها المدارس التي لا تملك فصلاً مطابقاً */
+  schoolYearIds: Map<number, number>;
   termIds: number[];
   yearIds: number[];
   provinceName: string | null;
@@ -50,7 +95,7 @@ export interface ReportingMeta {
   requestId: string;
   asOf: string;
   lastStudentSyncAt: string | null;
-  dataFreshnessMode: 'SNAPSHOT' | 'LIVE';
+  dataFreshnessMode: 'SNAPSHOT' | 'LIVE' | 'MIXED';
   academicContext: {
     yearId: number | null;
     yearName: string | null;
@@ -84,10 +129,28 @@ export interface ReportingMeta {
 
 @Injectable()
 export class SupervisionReportingContextService {
+  private readonly dataQualityCache = new Map<
+    string,
+    TimedCacheEntry<ReportingMeta['dataQuality']>
+  >();
+  private readonly dataQualityInFlight = new Map<
+    string,
+    Promise<ReportingMeta['dataQuality']>
+  >();
+  private readonly lastSyncCache = new Map<string, TimedCacheEntry<Date | null>>();
+  private readonly lastSyncInFlight = new Map<string, Promise<Date | null>>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly scopeResolver: SupervisionScopeResolverService,
   ) {}
+
+  clearMetaCaches(): void {
+    this.dataQualityCache.clear();
+    this.dataQualityInFlight.clear();
+    this.lastSyncCache.clear();
+    this.lastSyncInFlight.clear();
+  }
 
   async resolveContext(
     actor: SupervisionAuthenticatedActor,
@@ -145,6 +208,7 @@ export class SupervisionReportingContextService {
 
     // 3) حسم السنة لكل مدرسة ثم الفصل المختار (يدعم order_index=1|2، الافتراضي is_current، ويحافظ على عدّاد الطلاب حتى لو غاب الفصل وفق R-03)
     const schoolTerms = new Map<number, ResolvedSchoolTermRow>();
+    const schoolYearIds = new Map<number, number>();
     let yearIds: number[] = [];
     if (effectiveSchoolIds.length > 0) {
       const yearCond = query.yearId
@@ -165,6 +229,9 @@ export class SupervisionReportingContextService {
         ORDER BY y.school_id, y.is_current DESC, y.id DESC
       `);
       yearIds = Array.from(new Set(yearRows.map((r) => r.year_id)));
+      for (const row of yearRows) {
+        schoolYearIds.set(row.school_id, row.year_id);
+      }
 
       const termRows = await this.prisma.$queryRaw<
         Array<{
@@ -223,6 +290,7 @@ export class SupervisionReportingContextService {
       period,
       effectiveSchoolIds,
       schoolTerms,
+      schoolYearIds,
       termIds,
       yearIds,
       provinceName,
@@ -342,67 +410,216 @@ export class SupervisionReportingContextService {
     const gradeClause =
       gradeId !== undefined ? Prisma.sql`AND sub.grade_id = ${gradeId}` : Prisma.empty;
 
-    const rows = await this.prisma.$queryRaw<
-      Array<{ total_count: number; mapped_count: number }>
-    >(Prisma.sql`
-      SELECT
-        COUNT(*)::int AS total_count,
-        COUNT(*) FILTER (WHERE sub.dictionary_id IS NOT NULL)::int AS mapped_count
-      FROM subjects sub
-      JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false
-      WHERE sub.school_id = ANY(${effectiveSchoolIds}::int[])
-        AND sub.is_active = true
-        AND sub.is_deleted = false
-        ${gradeClause}
-    `);
+    const loadQuality = async (): Promise<ReportingMeta['dataQuality']> => {
+      const rows = await this.prisma.$queryRaw<
+        Array<{ total_count: number; mapped_count: number }>
+      >(Prisma.sql`
+        SELECT
+          COUNT(*)::int AS total_count,
+          COUNT(*) FILTER (WHERE sub.dictionary_id IS NOT NULL)::int AS mapped_count
+        FROM subjects sub
+        JOIN school_grades sg ON sg.id = sub.grade_id AND sg.is_deleted = false
+        WHERE sub.school_id = ANY(${effectiveSchoolIds}::int[])
+          AND sub.is_active = true
+          AND sub.is_deleted = false
+          ${gradeClause}
+      `);
 
-    const total = rows[0]?.total_count ?? 0;
-    const mapped = rows[0]?.mapped_count ?? 0;
-    const unmapped = total - mapped;
-    return {
-      subjectDictionaryCoveragePercent:
-        total === 0 ? null : round1((mapped / total) * 100),
-      totalActiveSubjectsCount: total,
-      unmappedSubjectsCount: unmapped,
+      const total = rows[0]?.total_count ?? 0;
+      const mapped = rows[0]?.mapped_count ?? 0;
+      const unmapped = total - mapped;
+      return {
+        subjectDictionaryCoveragePercent:
+          total === 0 ? null : round1((mapped / total) * 100),
+        totalActiveSubjectsCount: total,
+        unmappedSubjectsCount: unmapped,
+      };
     };
+
+    const ttlMs = getMetaCacheTtlMs();
+    if (ttlMs <= 0) {
+      return loadQuality();
+    }
+
+    const cacheKey = `dq:${gradeId ?? 'all'}:${sortedNumericKey(effectiveSchoolIds)}`;
+    const cached = this.dataQualityCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+
+    const pending = this.dataQualityInFlight.get(cacheKey);
+    if (pending) return pending;
+
+    const promise = loadQuality()
+      .then((result) => {
+        setBoundedCacheEntry(this.dataQualityCache, cacheKey, result, ttlMs);
+        return result;
+      })
+      .finally(() => {
+        this.dataQualityInFlight.delete(cacheKey);
+      });
+    this.dataQualityInFlight.set(cacheKey, promise);
+    return promise;
   }
 
   /** حساب أحدث وقت مزامنة طالب داخل المدارس والفصول المختارة */
-  async computeLastStudentSyncAt(ctx: ReportingRequestContext): Promise<Date | null> {
+  async computeLastStudentSyncAt(
+    ctx: ReportingRequestContext,
+    dataFreshnessMode: 'SNAPSHOT' | 'LIVE' | 'MIXED' = 'LIVE',
+    sourceSchools?: { snapshotSchoolIds: number[]; liveSchoolIds: number[] },
+  ): Promise<Date | null> {
     if (ctx.effectiveSchoolIds.length === 0 || ctx.termIds.length === 0) {
       return null;
     }
 
-    const rows = await this.prisma.$queryRaw<Array<{ max_received_at: Date | null }>>(
-      Prisma.sql`
-        SELECT MAX(rec_at) AS max_received_at
-        FROM (
-          SELECT MAX(p.received_at) AS rec_at
-          FROM student_lesson_progress p
-          JOIN lessons l ON l.id = p.lesson_id
-          WHERE l.school_id = ANY(${ctx.effectiveSchoolIds}::int[])
-            AND l.term_id = ANY(${ctx.termIds}::int[])
-            AND p.is_deleted = false
-            AND p.received_at IS NOT NULL
-          UNION ALL
-          SELECT MAX(r.received_at) AS rec_at
-          FROM student_lesson_results r
-          JOIN lessons l ON l.id = r.lesson_id
-          WHERE l.school_id = ANY(${ctx.effectiveSchoolIds}::int[])
-            AND l.term_id = ANY(${ctx.termIds}::int[])
-            AND r.is_deleted = false
-            AND r.received_at IS NOT NULL
-        ) combined
-      `,
-    );
-    return rows[0]?.max_received_at ?? null;
+    const loadLastSync = async (): Promise<Date | null> => {
+      // المسار السريع: في وضع SNAPSHOT نقرأ MAX(last_student_received_at) من اللقطات المفهرسة
+      // بدلاً من مسح جدولي التقدم والنتائج الكاملين في كل طلب تقرير.
+      if (dataFreshnessMode === 'SNAPSHOT') {
+        const snapshotSchoolIds =
+          sourceSchools?.snapshotSchoolIds ?? ctx.effectiveSchoolIds;
+        const snapshotSet = new Set(snapshotSchoolIds);
+        const snapshotTermIds = ctx.schoolTerms
+          ? Array.from(
+              new Set(
+                Array.from(ctx.schoolTerms.values())
+                  .filter((term) => snapshotSet.has(term.schoolId))
+                  .map((term) => term.termId),
+              ),
+            )
+          : ctx.termIds;
+        const snapRows = await this.prisma.$queryRaw<
+          Array<{ max_received_at: Date | null }>
+        >(Prisma.sql`
+          SELECT MAX(s.last_student_received_at) AS max_received_at
+          FROM rpt_student_term_snapshots s
+          WHERE s.school_id = ANY(${snapshotSchoolIds}::int[])
+            AND s.term_id = ANY(${snapshotTermIds}::int[])
+            AND s.last_student_received_at IS NOT NULL
+        `);
+        return snapRows[0]?.max_received_at ?? null;
+      }
+
+      if (dataFreshnessMode === 'MIXED' && sourceSchools) {
+        const snapshotSchoolIds = sourceSchools.snapshotSchoolIds;
+        const liveSchoolIds = sourceSchools.liveSchoolIds;
+        const snapshotSet = new Set(snapshotSchoolIds);
+        const liveSet = new Set(liveSchoolIds);
+        const snapshotTermIds = ctx.schoolTerms
+          ? Array.from(
+              new Set(
+                Array.from(ctx.schoolTerms.values())
+                  .filter((term) => snapshotSet.has(term.schoolId))
+                  .map((term) => term.termId),
+              ),
+            )
+          : ctx.termIds;
+        const liveTermIds = ctx.schoolTerms
+          ? Array.from(
+              new Set(
+                Array.from(ctx.schoolTerms.values())
+                  .filter((term) => liveSet.has(term.schoolId))
+                  .map((term) => term.termId),
+              ),
+            )
+          : ctx.termIds;
+        const rows = await runBoundedReadQuery(this.prisma, (tx) =>
+          tx.$queryRaw<Array<{ max_received_at: Date | null }>>(
+            Prisma.sql`
+              SELECT MAX(rec_at) AS max_received_at
+              FROM (
+                SELECT MAX(s.last_student_received_at) AS rec_at
+                FROM rpt_student_term_snapshots s
+                WHERE s.school_id = ANY(${snapshotSchoolIds}::int[])
+                  AND s.term_id = ANY(${snapshotTermIds}::int[])
+                  AND s.last_student_received_at IS NOT NULL
+                UNION ALL
+                SELECT MAX(p.received_at) AS rec_at
+                FROM student_lesson_progress p
+                JOIN lessons l ON l.id = p.lesson_id
+                WHERE l.school_id = ANY(${liveSchoolIds}::int[])
+                  AND l.term_id = ANY(${liveTermIds}::int[])
+                  AND p.is_deleted = false
+                  AND p.received_at IS NOT NULL
+                UNION ALL
+                SELECT MAX(r.received_at) AS rec_at
+                FROM student_lesson_results r
+                JOIN lessons l ON l.id = r.lesson_id
+                WHERE l.school_id = ANY(${liveSchoolIds}::int[])
+                  AND l.term_id = ANY(${liveTermIds}::int[])
+                  AND r.is_deleted = false
+                  AND r.received_at IS NOT NULL
+              ) combined
+            `,
+          ),
+        );
+        return rows[0]?.max_received_at ?? null;
+      }
+
+      const rows = await runBoundedReadQuery(this.prisma, (tx) =>
+        tx.$queryRaw<Array<{ max_received_at: Date | null }>>(
+          Prisma.sql`
+            SELECT MAX(rec_at) AS max_received_at
+            FROM (
+              SELECT MAX(p.received_at) AS rec_at
+              FROM student_lesson_progress p
+              JOIN lessons l ON l.id = p.lesson_id
+              WHERE l.school_id = ANY(${ctx.effectiveSchoolIds}::int[])
+                AND l.term_id = ANY(${ctx.termIds}::int[])
+                AND p.is_deleted = false
+                AND p.received_at IS NOT NULL
+              UNION ALL
+              SELECT MAX(r.received_at) AS rec_at
+              FROM student_lesson_results r
+              JOIN lessons l ON l.id = r.lesson_id
+              WHERE l.school_id = ANY(${ctx.effectiveSchoolIds}::int[])
+                AND l.term_id = ANY(${ctx.termIds}::int[])
+                AND r.is_deleted = false
+                AND r.received_at IS NOT NULL
+            ) combined
+          `,
+        ),
+      );
+      return rows[0]?.max_received_at ?? null;
+    };
+
+    const ttlMs = getMetaCacheTtlMs();
+    if (ttlMs <= 0) {
+      return loadLastSync();
+    }
+
+    const sourceKey =
+      dataFreshnessMode === 'MIXED' && sourceSchools
+        ? `${sortedNumericKey(sourceSchools.snapshotSchoolIds)}:${sortedNumericKey(sourceSchools.liveSchoolIds)}`
+        : sortedNumericKey(ctx.effectiveSchoolIds);
+    const cacheKey = `sync:${dataFreshnessMode}:${sourceKey}:${sortedNumericKey(ctx.termIds)}`;
+    const cached = this.lastSyncCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
+
+    const pending = this.lastSyncInFlight.get(cacheKey);
+    if (pending) return pending;
+
+    const promise = loadLastSync()
+      .then((result) => {
+        setBoundedCacheEntry(this.lastSyncCache, cacheKey, result, ttlMs);
+        return result;
+      })
+      .finally(() => {
+        this.lastSyncInFlight.delete(cacheKey);
+      });
+    this.lastSyncInFlight.set(cacheKey, promise);
+    return promise;
   }
 
   /** بناء غلاف meta القياسي لكل استجابات التقارير */
   async buildMeta(
     ctx: ReportingRequestContext,
     params: {
-      dataFreshnessMode: 'SNAPSHOT' | 'LIVE';
+      dataFreshnessMode: 'SNAPSHOT' | 'LIVE' | 'MIXED';
+      snapshotSchoolIds?: number[];
+      liveSchoolIds?: number[];
       asOfDate?: Date | null;
       gradeId?: number;
       schoolUuid?: string | null;
@@ -411,7 +628,10 @@ export class SupervisionReportingContextService {
   ): Promise<ReportingMeta> {
     const [dataQuality, lastSync] = await Promise.all([
       this.computeDataQuality(ctx.effectiveSchoolIds, params.gradeId),
-      this.computeLastStudentSyncAt(ctx),
+      this.computeLastStudentSyncAt(ctx, params.dataFreshnessMode, {
+        snapshotSchoolIds: params.snapshotSchoolIds ?? ctx.effectiveSchoolIds,
+        liveSchoolIds: params.liveSchoolIds ?? ctx.effectiveSchoolIds,
+      }),
     ]);
 
     const sampleTerm = Array.from(ctx.schoolTerms.values())[0] ?? null;

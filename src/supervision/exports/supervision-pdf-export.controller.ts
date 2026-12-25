@@ -12,9 +12,10 @@ import {
   Res,
   UseGuards,
 } from '@nestjs/common';
-import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { SupervisionJwtAuthGuard } from '../auth/guards/supervision-jwt-auth.guard';
+import { SupervisionUserThrottlerGuard } from '../auth/guards/supervision-user-throttler.guard';
 import { SupervisionAuthenticatedActor } from '../scope/supervision-scope.types';
 import { ExportSupervisionPdfDto } from './dto/export-pdf.dto';
 import { SupervisionPdfExportService } from './supervision-pdf-export.service';
@@ -29,8 +30,11 @@ export class SupervisionPdfExportController {
   constructor(private readonly pdfService: SupervisionPdfExportService) {}
 
   @Post()
-  @UseGuards(ThrottlerGuard)
-  @Throttle({ short: { ttl: 60000, limit: 10 } })
+  @UseGuards(SupervisionUserThrottlerGuard)
+  @Throttle({
+    short: { ttl: 60000, limit: 10 },
+    long: { ttl: 3600000, limit: 120 },
+  })
   async exportPdf(
     @Req() req: SupervisionRequest,
     @Body() dto: ExportSupervisionPdfDto,

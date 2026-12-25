@@ -10,6 +10,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { MediaAccessPolicyService } from '../../../shared/media/media-access-policy.service';
 import { MediaLifecycleService } from '../../../shared/media/media-lifecycle.service';
+import { markDirtySchoolTermByTemplateAfterCommit } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import { VideoMediaConfig } from '../../../shared/media/video-media.config';
 import { CreateLessonDto } from './dto/create-lesson.dto';
 import { UpdateLessonDto } from './dto/update-lesson.dto';
@@ -931,6 +932,12 @@ export class TeacherLessonsService {
                 releasedMediaAssetUuids = reconcile?.softDeletedAssetUuids ?? [];
             }
         });
+
+        await markDirtySchoolTermByTemplateAfterCommit(
+            this.prisma,
+            lesson.id,
+            'LESSON_DELETE',
+        );
 
         return {
             message: 'تم حذف الدرس بنجاح',

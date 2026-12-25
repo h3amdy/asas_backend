@@ -10,7 +10,11 @@ import {
 import { Reflector } from '@nestjs/core';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from '../../../prisma/prisma.service';
-import { SUPERVISION_AUTH_ERRORS, SUPERVISION_AUTH_JWT } from '../constants';
+import {
+  resolveSessionAbsoluteExpiresAt,
+  SUPERVISION_AUTH_ERRORS,
+  SUPERVISION_AUTH_JWT,
+} from '../constants';
 import { SupervisionAuthenticatedActor } from '../../scope/supervision-scope.types';
 
 export const ALLOW_WHEN_PASSWORD_CHANGE_REQUIRED_KEY =
@@ -90,6 +94,12 @@ export class SupervisionJwtAuthGuard implements CanActivate {
       throw new UnauthorizedException({
         errorCode: SUPERVISION_AUTH_ERRORS.SESSION_EXPIRED,
         message: 'انتهت صلاحية الجلسة',
+      });
+    }
+    if (resolveSessionAbsoluteExpiresAt(session) <= now) {
+      throw new UnauthorizedException({
+        errorCode: SUPERVISION_AUTH_ERRORS.SESSION_EXPIRED,
+        message: 'انتهت المدة القصوى للجلسة، يرجى تسجيل الدخول مجدداً',
       });
     }
     if (session.accountKind !== payload.kind) {

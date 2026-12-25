@@ -15,6 +15,7 @@ import {
   normalizeArabicDigits,
   normalizePasswordInput,
 } from '../../common/security/password-policy.util';
+import { markDirtySchoolTermByStudentAfterCommit } from '../../supervision/reporting/helpers/dirty-snapshot.helper';
 
 /**
  * hash ثابت يُقارن به عند عدم وجود المستخدم، حتى يستغرق الرد نفس زمن bcrypt تقريباً
@@ -94,6 +95,7 @@ export class SchoolAuthService {
           passwordHash: true,
           mustChangePassword: true,
           isActive: true,
+          lastLoginAt: true,
           school: { select: SCHOOL_PAYLOAD_SELECT },
         },
       });
@@ -137,6 +139,14 @@ export class SchoolAuthService {
       where: { id: user.id, isDeleted: false },
       data: { lastLoginAt: new Date() },
     });
+    if (user.userType === 'STUDENT' && user.lastLoginAt === null) {
+      await markDirtySchoolTermByStudentAfterCommit(
+        this.prisma,
+        school.id,
+        user.id,
+        'STUDENT_FIRST_LOGIN',
+      );
+    }
 
     const accessToken = this.buildAccessToken({
       sub: user.uuid,

@@ -2,6 +2,7 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../../prisma/prisma.service';
 import { MediaAccessPolicyService } from '../../../shared/media/media-access-policy.service';
+import { markDirtySchoolTermBySubjectAfterCommit } from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 import { CreateSubjectDto, UpdateSubjectDto, AssignSubjectSectionsDto, AssignTeacherToSectionDto } from './dto/subjects.dto';
 import { ImportSubjectsDto } from './dto/import-subjects.dto';
 
@@ -222,6 +223,11 @@ export class SubjectsService {
                 data: { isDeleted: true, deletedAt: now, updatedAt: now },
             }),
         ]);
+        await markDirtySchoolTermBySubjectAfterCommit(
+            this.prisma,
+            subjectId,
+            'SUBJECT_DELETE',
+        );
         return { success: true };
     }
 

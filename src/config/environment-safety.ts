@@ -10,6 +10,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 import { Logger } from '@nestjs/common';
+import { isSupervisionPortalEnabled } from '../supervision/supervision-feature-flag';
 
 const logger = new Logger('EnvironmentSafety');
 
@@ -323,6 +324,53 @@ export function runEnvironmentValidation(): EnvironmentValidationResult {
       } else {
         warnings.push(msg);
       }
+    }
+  }
+
+  // ── 10. سر JWT مستقل لبوابة الإشراف والتقارير (H5 — SUPERVISION_JWT_SECRET) ──
+  if (isSupervisionPortalEnabled()) {
+    const supJwtSecret = (process.env.SUPERVISION_JWT_SECRET || '').trim();
+    const weakSecrets = new Set([
+      'SUPER_SECRET_ASAS',
+      'change-me-in-production',
+      'staging-jwt-secret-not-for-production',
+    ]);
+
+    if (appEnv === 'production') {
+      if (!supJwtSecret) {
+        errors.push(
+          'APP_ENV=production مع تفعيل بوابة الإشراف لكن SUPERVISION_JWT_SECRET غير محدد. ' +
+            'يجب تعيين سر مستقل وقوي (openssl rand -base64 48) ومختلف عن JWT_SECRET.',
+        );
+      } else {
+        const byteLen = Buffer.byteLength(supJwtSecret, 'utf8');
+        const distinctChars = new Set(supJwtSecret).size;
+        if (weakSecrets.has(supJwtSecret) || byteLen < 32 || distinctChars < 8) {
+          errors.push(
+            'SUPERVISION_JWT_SECRET ضعيف أو قيمة افتراضية/اختبارية في Production. ' +
+              'يجب تعيين مفتاح قوي (32 بايت على الأقل، مثال: openssl rand -base64 48).',
+          );
+        }
+        if (jwtSecret.trim() && supJwtSecret === jwtSecret.trim()) {
+          errors.push(
+            'SUPERVISION_JWT_SECRET يجب أن يكون مستقلاً ومختلفاً عن JWT_SECRET في Production لعزل توكنات بوابة الإشراف.',
+          );
+        }
+      }
+    } else if (appEnv === 'staging') {
+      if (!supJwtSecret) {
+        warnings.push(
+          'SUPERVISION_JWT_SECRET غير محدد في staging — سيتم الاحتياط بـ JWT_SECRET في غير الإنتاج فقط.',
+        );
+      } else if (weakSecrets.has(supJwtSecret)) {
+        errors.push(
+          'SUPERVISION_JWT_SECRET يحتوي قيمة افتراضية/اختبارية ضعيفة في staging.',
+        );
+      }
+    } else if (appEnv === 'local' && !supJwtSecret) {
+      warnings.push(
+        'SUPERVISION_JWT_SECRET غير محدد في بيئة التطوير المحلية — يُنصح بتعيينه لعزل جلسات بوابة الإشراف.',
+      );
     }
   }
 

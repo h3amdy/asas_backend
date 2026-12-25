@@ -13,6 +13,13 @@ export interface SnapshotWorkerConfig {
   batchSize: number;
   /** تفعيل/تعطيل جدولة اللقطات (يخضع دائماً لبوابة SUPERVISION_PORTAL_ENABLED أيضاً) */
   enabled: boolean;
+  /**
+   * الفاصل الزمني لمُصلح الأمان الدوري (افتراضي: 15 دقيقة = 900000ms، القيمة 0 تعطّله).
+   * يمثّل هذا فاصل الاكتشاف والإدراج في الطابور فقط عند ضياع إشارة dirty بعد تعطل بين COMMIT والتسجيل،
+   * وليس ضماناً لاكتمال إعادة البناء خلال 15 دقيقة عندما يتجاوز التراكم حد المُصلح (`limit` = 50)
+   * أو حجم دفعة العامل (`batchSize` = 15 في كل دورة `pollIntervalMs`).
+   */
+  reconcileIntervalMs: number;
 }
 
 export interface SnapshotWorkerCycleSummary {
@@ -26,6 +33,7 @@ export interface SnapshotWorkerCycleSummary {
   skippedLockedCount: number;
   dirtyClearedCount: number;
   dirtyRetainedCount: number;
+  reconcileEnqueuedCount: number;
   durationMs: number;
   results: SnapshotRefreshResult[];
 }
@@ -48,7 +56,16 @@ export function resolveSnapshotWorkerConfig(
     .toLowerCase();
   const enabled = workerFlag !== 'false' && workerFlag !== '0';
 
-  return { pollIntervalMs, batchSize, enabled };
+  const rawReconcile = env.SUPERVISION_SNAPSHOT_RECONCILE_MS;
+  let reconcileIntervalMs = 900_000;
+  if (rawReconcile !== undefined && rawReconcile.trim() !== '') {
+    const parsed = Number(rawReconcile);
+    if (Number.isFinite(parsed)) {
+      reconcileIntervalMs = parsed <= 0 ? 0 : Math.max(60_000, Math.trunc(parsed));
+    }
+  }
+
+  return { pollIntervalMs, batchSize, enabled, reconcileIntervalMs };
 }
 
 /**
@@ -65,6 +82,7 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
   private inFlight: Promise<SnapshotWorkerCycleSummary> | null = null;
   private started = false;
   private stopping = false;
+  private lastReconcileAtMs = 0;
   private overrideConfig: Partial<SnapshotWorkerConfig> | null = null;
 
   constructor(private readonly snapshots: SupervisionSnapshotsService) {}
@@ -76,6 +94,8 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
         this.overrideConfig?.pollIntervalMs ?? base.pollIntervalMs,
       batchSize: this.overrideConfig?.batchSize ?? base.batchSize,
       enabled: this.overrideConfig?.enabled ?? base.enabled,
+      reconcileIntervalMs:
+        this.overrideConfig?.reconcileIntervalMs ?? base.reconcileIntervalMs,
     };
   }
 
@@ -116,11 +136,25 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
     }
 
     this.started = true;
+    this.lastReconcileAtMs = Date.now();
     this.logger.log(
-      `🔄 [SupervisionSnapshotsWorker] بدء الجدولة الدورية للقطات الإشراف (pollMs=${cfg.pollIntervalMs}, batchSize=${cfg.batchSize}).`,
+      `🔄 [SupervisionSnapshotsWorker] بدء الجدولة الدورية للقطات الإشراف (pollMs=${cfg.pollIntervalMs}, batchSize=${cfg.batchSize}, reconcileMs=${cfg.reconcileIntervalMs}).`,
     );
     this.scheduleNext(cfg.pollIntervalMs);
     return true;
+  }
+
+  /** تشغيل مُصلح الأمان الدوري مباشرةً (مع احترام بوابة الإشراف وتعطيل العامل). */
+  async runReconcileNow(limit = 50): Promise<{ enqueuedCount: number; scannedTerms: number }> {
+    if (!isSupervisionPortalEnabled() || !this.getConfig().enabled) {
+      return { enqueuedCount: 0, scannedTerms: 0 };
+    }
+    const summary = await this.snapshots.reconcileStaleActiveSchoolTerms(limit);
+    this.lastReconcileAtMs = Date.now();
+    return {
+      enqueuedCount: summary.enqueuedCount,
+      scannedTerms: summary.scannedTerms,
+    };
   }
 
   private scheduleNext(delayMs: number): void {
@@ -151,6 +185,7 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
         skippedLockedCount: 0,
         dirtyClearedCount: 0,
         dirtyRetainedCount: 0,
+        reconcileEnqueuedCount: 0,
         durationMs: 0,
         results: [],
       };
@@ -164,6 +199,7 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
         skippedLockedCount: 0,
         dirtyClearedCount: 0,
         dirtyRetainedCount: 0,
+        reconcileEnqueuedCount: 0,
         durationMs: 0,
         results: [],
       };
@@ -178,6 +214,7 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
         skippedLockedCount: 0,
         dirtyClearedCount: 0,
         dirtyRetainedCount: 0,
+        reconcileEnqueuedCount: 0,
         durationMs: 0,
         results: [],
       };
@@ -194,6 +231,7 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
         skippedLockedCount: 0,
         dirtyClearedCount: 0,
         dirtyRetainedCount: 0,
+        reconcileEnqueuedCount: 0,
         durationMs: 0,
         results: [],
       };
@@ -201,6 +239,22 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
 
     const runPromise = (async (): Promise<SnapshotWorkerCycleSummary> => {
       try {
+        let reconcileEnqueuedCount = 0;
+        if (
+          cfg.reconcileIntervalMs > 0 &&
+          Date.now() - this.lastReconcileAtMs >= cfg.reconcileIntervalMs
+        ) {
+          try {
+            const rec = await this.snapshots.reconcileStaleActiveSchoolTerms();
+            reconcileEnqueuedCount = rec.enqueuedCount;
+            this.lastReconcileAtMs = Date.now();
+          } catch (error: any) {
+            this.logger.error(
+              `❌ [SupervisionSnapshotsWorker] فشل مُصلح الأمان الدوري (ستستمر معالجة الطابور): ${error?.message ?? error}`,
+            );
+          }
+        }
+
         const results = await this.snapshots.processDirtyQueue(cfg.batchSize, {
           shouldContinue: () => !this.stopping && isSupervisionPortalEnabled(),
         });
@@ -214,9 +268,9 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
         ).length;
         const durationMs = Date.now() - startedAt;
 
-        if (results.length > 0) {
+        if (results.length > 0 || reconcileEnqueuedCount > 0) {
           this.logger.log(
-            `✅ [SupervisionSnapshotsWorker] دورة مكتملة: processed=${processedCount}, cleared=${dirtyClearedCount}, retained=${dirtyRetainedCount}, skippedLocked=${skippedLockedCount}, durationMs=${durationMs}`,
+            `✅ [SupervisionSnapshotsWorker] دورة مكتملة: processed=${processedCount}, cleared=${dirtyClearedCount}, retained=${dirtyRetainedCount}, skippedLocked=${skippedLockedCount}, reconciled=${reconcileEnqueuedCount}, durationMs=${durationMs}`,
           );
         }
 
@@ -226,6 +280,7 @@ export class SupervisionSnapshotsWorkerService implements OnModuleDestroy {
           skippedLockedCount,
           dirtyClearedCount,
           dirtyRetainedCount,
+          reconcileEnqueuedCount,
           durationMs,
           results,
         };

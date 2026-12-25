@@ -25,6 +25,7 @@ import { PhoneRateLimiterService } from './phone-rate-limiter.service';
 import { SubscriptionTrialService } from '../../school/common/subscription/subscription-trial.service';
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
 import { normalizePasswordInput } from '../../common/security/password-policy.util';
+import { markDirtySchoolTermBySchoolYearAfterCommit } from '../../supervision/reporting/helpers/dirty-snapshot.helper';
 
 // ─── Internal shared types ────────────────────────────────────
 
@@ -60,6 +61,7 @@ interface TransactionResult {
   code: number;
   displayName: string;
   schoolId: number;
+  yearId: number;
   schoolUuid: string;
   schoolDisplayName: string;
   schoolCode: number;
@@ -249,7 +251,7 @@ export class StudentRegistrationService {
   ): Promise<TransactionResult> {
     const { province, district, mafhoomSchool, routing } = preconditions;
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       // 1. Advisory Lock on (mafhoomSchoolId, normalizedPhone)
       await tx.$executeRawUnsafe(
         `SELECT pg_advisory_xact_lock(hashtext($1))`,
@@ -412,12 +414,20 @@ export class StudentRegistrationService {
         code,
         displayName: user.displayName ?? user.name,
         schoolId: mafhoomSchool.id,
+        yearId: currentYear.id,
         schoolUuid: mafhoomSchool.uuid,
         schoolDisplayName: (mafhoomSchool as any).displayName ?? mafhoomSchool.name,
         schoolCode: mafhoomSchool.schoolCode,
         schoolPayload: mafhoomSchool as SchoolPayloadRow,
       };
     });
+    await markDirtySchoolTermBySchoolYearAfterCommit(
+      this.prisma,
+      result.schoolId,
+      result.yearId,
+      'STUDENT_SELF_REGISTER',
+    );
+    return result;
   }
 
   // ─── Shared: Session & JWT ────────────────────────────────

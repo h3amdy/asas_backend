@@ -2,6 +2,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { isSupervisionPortalEnabled } from '../supervision-feature-flag';
 
 export interface SnapshotRefreshResult {
   schoolId: number;
@@ -17,6 +18,17 @@ export interface SnapshotRefreshResult {
 export interface SnapshotRefreshHooks {
   /** خطاف اختياري للاختبارات التزامنية فقط (يُستدعى داخل المعاملة قبل الحذف المشروط من rpt_dirty_school_terms) */
   onBeforeDirtyDelete?: () => Promise<void>;
+}
+
+export interface SnapshotReconcileSummary {
+  scannedTerms: number;
+  enqueuedCount: number;
+  enqueuedPairs: Array<{
+    schoolId: number;
+    yearId: number;
+    termId: number;
+    reason: 'RECONCILE_MISSING' | 'RECONCILE_DRIFT';
+  }>;
 }
 
 const SNAPSHOT_LOCK_NAMESPACE = 'asas:supervision_snapshot_refresh';
@@ -592,5 +604,355 @@ export class SupervisionSnapshotsService {
       );
     }
     return results;
+  }
+
+  /**
+   * مُصلح الأمان الدوري (Safety Reconciler) لالتقاط أي تغيير لم يُسجَّل في rpt_dirty_school_terms
+   * (مثل تعطل الخادم لحظة ما بين COMMIT وتسجيل الإشارة بعد الاعتماد):
+   * - يفحص المدارس النشطة غير المستبعدة في السنة الحالية بالإضافة إلى أي سنة/فصل تاريخي
+   *   له لقطات قائمة في `rpt_student_term_snapshots` أو `rpt_student_subject_term_snapshots`
+   *   وليس بالفعل في الطابور.
+   * - يكتشف غياب اللقطات، وتغيّرات القيود (إنشاء/نقل شعبة أو صف/حذف/استعادة/إيقاف)، وأول دخول طالب،
+   *   وتغيّرات بنية الدروس/القوالب/المواد بما يشمل `Subject.dictionaryId`، وإكمال الدروس (COMPLETED فقط)،
+   *   ونتائج الاختبارات (total_points > 0).
+   * - يطبّق التصفية و`LIMIT` مباشرةً داخل SQL. ملاحظة: `SUPERVISION_SNAPSHOT_RECONCILE_MS` يمثل
+   *   فاصل الاكتشاف والإدراج في الطابور فقط، وليس ضماناً لاكتمال إعادة البناء عندما يتجاوز الطابور `limit` أو `batchSize`.
+   */
+  async reconcileStaleActiveSchoolTerms(
+    limit = 50,
+  ): Promise<SnapshotReconcileSummary> {
+    if (!isSupervisionPortalEnabled()) {
+      return { scannedTerms: 0, enqueuedCount: 0, enqueuedPairs: [] };
+    }
+
+    const safeLimit = Math.min(200, Math.max(1, Math.trunc(limit)));
+    const rows = await this.prisma.$queryRaw<
+      Array<{
+        scanned_terms: number;
+        school_id: number | null;
+        year_id: number | null;
+        term_id: number | null;
+        is_missing: boolean | null;
+        has_drift: boolean | null;
+      }>
+    >(Prisma.sql`
+      WITH candidate_terms AS MATERIALIZED (
+        SELECT
+          s.id AS school_id,
+          y.id AS year_id,
+          t.id AS term_id,
+          y.is_current AS is_current_year
+        FROM "School" s
+        JOIN years y
+          ON y.school_id = s.id
+         AND y.is_deleted = false
+        JOIN terms t
+          ON t.year_id = y.id
+         AND t.is_deleted = false
+        WHERE s."isDeleted" = false
+          AND s."isActive" = true
+          AND s.is_excluded_from_supervision = false
+          AND (
+            (y.is_current = true AND (t.is_current = true OR t.order_index IN (1, 2)))
+            OR EXISTS (
+              SELECT 1
+              FROM rpt_student_term_snapshots sn_h
+              WHERE sn_h.school_id = s.id
+                AND sn_h.year_id = y.id
+                AND sn_h.term_id = t.id
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM rpt_student_subject_term_snapshots ssn_h
+              WHERE ssn_h.school_id = s.id
+                AND ssn_h.year_id = y.id
+                AND ssn_h.term_id = t.id
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM rpt_dirty_school_terms d
+            WHERE d.school_id = s.id
+              AND d.year_id = y.id
+              AND d.term_id = t.id
+          )
+      ),
+      active_sections AS MATERIALIZED (
+        SELECT DISTINCT ct.school_id, ct.year_id, e.section_id
+        FROM (SELECT DISTINCT school_id, year_id FROM candidate_terms) ct
+        JOIN users u
+          ON u.school_id = ct.school_id
+         AND u.user_type = 'STUDENT'
+         AND u.is_active = true
+         AND u.is_deleted = false
+        JOIN student_enrollments e
+          ON e.student_id = u.id
+         AND e.year_id = ct.year_id
+         AND e.status = 'ACTIVE'
+         AND e.is_deleted = false
+      ),
+      snap_stats AS MATERIALIZED (
+        SELECT
+          ct.school_id,
+          ct.year_id,
+          ct.term_id,
+          COUNT(sn.student_id)::int AS snap_count,
+          MIN(sn.aggregated_at) AS min_agg
+        FROM candidate_terms ct
+        LEFT JOIN rpt_student_term_snapshots sn
+          ON sn.school_id = ct.school_id
+         AND sn.year_id = ct.year_id
+         AND sn.term_id = ct.term_id
+        GROUP BY ct.school_id, ct.year_id, ct.term_id
+      ),
+      live_counts AS MATERIALIZED (
+        SELECT
+          ct.school_id,
+          ct.year_id,
+          ct.term_id,
+          COUNT(e.student_id)::int AS live_count
+        FROM candidate_terms ct
+        LEFT JOIN users u
+          ON u.school_id = ct.school_id
+         AND u.user_type = 'STUDENT'
+         AND u.is_active = true
+         AND u.is_deleted = false
+        LEFT JOIN student_enrollments e
+          ON e.student_id = u.id
+         AND e.year_id = ct.year_id
+         AND e.status = 'ACTIVE'
+         AND e.is_deleted = false
+        GROUP BY ct.school_id, ct.year_id, ct.term_id
+      ),
+      term_stats AS MATERIALIZED (
+        SELECT
+          ct.school_id,
+          ct.year_id,
+          ct.term_id,
+          ct.is_current_year,
+          ss.snap_count,
+          ss.min_agg,
+          lc.live_count
+        FROM candidate_terms ct
+        JOIN snap_stats ss
+          ON ss.school_id = ct.school_id
+         AND ss.year_id = ct.year_id
+         AND ss.term_id = ct.term_id
+        JOIN live_counts lc
+          ON lc.school_id = ct.school_id
+         AND lc.year_id = ct.year_id
+         AND lc.term_id = ct.term_id
+        ORDER BY ct.is_current_year DESC, ct.school_id ASC, ct.year_id ASC, ct.term_id ASC
+      ),
+      drifted_limited AS (
+        (
+          SELECT
+            ts.school_id,
+            ts.year_id,
+            ts.term_id,
+            true AS is_missing,
+            false AS has_drift
+          FROM term_stats ts
+          WHERE ts.is_current_year = true
+            AND ts.live_count > 0
+            AND ts.snap_count = 0
+        )
+        UNION ALL
+        (
+          SELECT
+            ts.school_id,
+            ts.year_id,
+            ts.term_id,
+            false AS is_missing,
+            true AS has_drift
+          FROM term_stats ts
+          WHERE NOT (ts.is_current_year = true AND ts.live_count > 0 AND ts.snap_count = 0)
+            AND (
+              ts.snap_count <> ts.live_count
+              OR (
+                ts.snap_count = 0
+                AND EXISTS (
+                  SELECT 1
+                  FROM rpt_student_subject_term_snapshots ssn0
+                  WHERE ssn0.school_id = ts.school_id
+                    AND ssn0.year_id = ts.year_id
+                    AND ssn0.term_id = ts.term_id
+                )
+              )
+              OR (
+                ts.min_agg IS NOT NULL
+                AND (
+                  EXISTS (
+                    SELECT 1
+                    FROM student_enrollments e
+                    JOIN users u ON u.id = e.student_id
+                    LEFT JOIN rpt_student_term_snapshots sn
+                      ON sn.school_id = ts.school_id
+                     AND sn.year_id = ts.year_id
+                     AND sn.term_id = ts.term_id
+                     AND sn.student_id = e.student_id
+                    WHERE u.school_id = ts.school_id
+                      AND u.user_type = 'STUDENT'
+                      AND u.is_active = true
+                      AND u.is_deleted = false
+                      AND e.year_id = ts.year_id
+                      AND e.status = 'ACTIVE'
+                      AND e.is_deleted = false
+                      AND (
+                        sn.student_id IS NULL
+                        OR sn.grade_id <> e.grade_id
+                        OR sn.section_id <> e.section_id
+                        OR sn.has_logged_in <> (u.last_login_at IS NOT NULL)
+                      )
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM (
+                      SELECT
+                        lt.section_id,
+                        l.subject_id,
+                        sub.dictionary_id AS subject_dictionary_id,
+                        COUNT(*)::int AS due_lessons_count
+                      FROM lessons l
+                      JOIN lesson_templates tpl ON tpl.id = l.template_id
+                      JOIN subjects sub ON sub.id = l.subject_id
+                      JOIN lesson_targets lt ON lt.lesson_id = l.id
+                      JOIN active_sections asec
+                        ON asec.school_id = l.school_id
+                       AND asec.year_id = l.year_id
+                       AND asec.section_id = lt.section_id
+                      WHERE l.school_id = ts.school_id
+                        AND l.year_id = ts.year_id
+                        AND l.term_id = ts.term_id
+                        AND l.is_deleted = false
+                        AND l.is_active = true
+                        AND tpl.is_deleted = false
+                        AND lt.published_at IS NOT NULL
+                      GROUP BY lt.section_id, l.subject_id, sub.dictionary_id
+                    ) live_due
+                    FULL OUTER JOIN (
+                      SELECT DISTINCT
+                        ssn.section_id,
+                        ssn.subject_id,
+                        ssn.subject_dictionary_id,
+                        ssn.due_lessons_count
+                      FROM rpt_student_subject_term_snapshots ssn
+                      WHERE ssn.school_id = ts.school_id
+                        AND ssn.year_id = ts.year_id
+                        AND ssn.term_id = ts.term_id
+                    ) snap_due
+                      ON snap_due.section_id = live_due.section_id
+                     AND snap_due.subject_id = live_due.subject_id
+                    WHERE live_due.section_id IS NULL
+                       OR snap_due.section_id IS NULL
+                       OR live_due.due_lessons_count <> snap_due.due_lessons_count
+                       OR live_due.subject_dictionary_id IS DISTINCT FROM snap_due.subject_dictionary_id
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM lesson_targets lt
+                    JOIN lessons l ON l.id = lt.lesson_id
+                    WHERE l.school_id = ts.school_id
+                      AND l.year_id = ts.year_id
+                      AND l.term_id = ts.term_id
+                      AND l.is_deleted = false
+                      AND l.is_active = true
+                      AND lt.published_at IS NOT NULL
+                      AND (lt.published_at AT TIME ZONE 'UTC') > ts.min_agg
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM lessons l
+                    JOIN lesson_templates tpl ON tpl.id = l.template_id
+                    JOIN subjects sub ON sub.id = l.subject_id
+                    WHERE l.school_id = ts.school_id
+                      AND l.year_id = ts.year_id
+                      AND l.term_id = ts.term_id
+                      AND (
+                        (l.deleted_at IS NOT NULL AND (l.deleted_at AT TIME ZONE 'UTC') > ts.min_agg)
+                        OR (tpl.deleted_at IS NOT NULL AND (tpl.deleted_at AT TIME ZONE 'UTC') > ts.min_agg)
+                        OR (sub.deleted_at IS NOT NULL AND (sub.deleted_at AT TIME ZONE 'UTC') > ts.min_agg)
+                      )
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM student_lesson_progress p
+                    JOIN lessons l ON l.id = p.lesson_id
+                    WHERE l.school_id = ts.school_id
+                      AND l.year_id = ts.year_id
+                      AND l.term_id = ts.term_id
+                      AND p.status = 'COMPLETED'
+                      AND (
+                        (p.is_deleted = false AND COALESCE(p.accepted_at, p.effective_completed_at) > ts.min_agg)
+                        OR (p.is_deleted = true AND p.deleted_at IS NOT NULL AND (p.deleted_at AT TIME ZONE 'UTC') > ts.min_agg)
+                      )
+                  )
+                  OR EXISTS (
+                    SELECT 1
+                    FROM student_lesson_results r
+                    JOIN lessons l ON l.id = r.lesson_id
+                    WHERE l.school_id = ts.school_id
+                      AND l.year_id = ts.year_id
+                      AND l.term_id = ts.term_id
+                      AND r.total_points > 0
+                      AND (
+                        (r.is_deleted = false AND GREATEST(r.accepted_at, r.effective_event_at) > ts.min_agg)
+                        OR (r.is_deleted = true AND r.deleted_at IS NOT NULL AND (r.deleted_at AT TIME ZONE 'UTC') > ts.min_agg)
+                      )
+                  )
+                )
+              )
+            )
+        )
+        LIMIT ${safeLimit}
+      )
+      SELECT
+        cnt.scanned_terms,
+        dl.school_id,
+        dl.year_id,
+        dl.term_id,
+        dl.is_missing,
+        dl.has_drift
+      FROM (SELECT COUNT(*)::int AS scanned_terms FROM candidate_terms) cnt
+      LEFT JOIN drifted_limited dl ON true
+    `);
+
+    const scannedTerms = rows[0]?.scanned_terms ?? 0;
+    const drifted = rows.filter(
+      (r): r is {
+        scanned_terms: number;
+        school_id: number;
+        year_id: number;
+        term_id: number;
+        is_missing: boolean;
+        has_drift: boolean;
+      } => r.school_id !== null && r.year_id !== null && r.term_id !== null,
+    );
+
+    const enqueuedPairs: SnapshotReconcileSummary['enqueuedPairs'] = [];
+    for (const row of drifted) {
+      const reason: 'RECONCILE_MISSING' | 'RECONCILE_DRIFT' = row.is_missing
+        ? 'RECONCILE_MISSING'
+        : 'RECONCILE_DRIFT';
+      await this.markDirtySchoolTerm(row.school_id, row.year_id, row.term_id, reason);
+      enqueuedPairs.push({
+        schoolId: row.school_id,
+        yearId: row.year_id,
+        termId: row.term_id,
+        reason,
+      });
+    }
+
+    if (enqueuedPairs.length > 0) {
+      this.logger.warn(
+        `🔍 [SupervisionSnapshotsReconciler] اكتُشف وأُدرج ${enqueuedPairs.length} زوج مدرسة/فصل متأخر أو مفقود (من أصل ${scannedTerms} مفحوصاً، الحد=${safeLimit}).`,
+      );
+    }
+
+    return {
+      scannedTerms,
+      enqueuedCount: enqueuedPairs.length,
+      enqueuedPairs,
+    };
   }
 }

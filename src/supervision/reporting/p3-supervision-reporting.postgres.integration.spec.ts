@@ -1098,6 +1098,31 @@ describe('P3 Supervision Reporting, M4 Snapshots & Correlated Scope Isolation (P
       periodPreset: 'TERM',
     });
     expect(dirLive.meta.dataFreshnessMode).toBe('LIVE');
+    const schoolsLive = await reportingService.listSchools(directorActor, {
+      periodPreset: 'TERM',
+    });
+    const studentsLive = await reportingService.listStudents(directorActor, {
+      periodPreset: 'TERM',
+      page: 1,
+      limit: 25,
+    });
+    const sampleStudent = studentsLive.data.items[0];
+    const nameNeedle = sampleStudent.name.split(/\s+/)[0];
+    const codeNeedle = String(sampleStudent.studentCode);
+    const listCases = [
+      { periodPreset: 'TERM' as const, search: nameNeedle, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, search: codeNeedle, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, loginStatus: 'LOGGED_IN' as const, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, loginStatus: 'NEVER_LOGGED_IN' as const, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, sortBy: 'completionPercent' as const, sortDir: 'desc' as const, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, sortBy: 'studentCode' as const, sortDir: 'asc' as const, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, sortBy: 'loginStatus' as const, sortDir: 'asc' as const, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, sortBy: 'loginStatus' as const, sortDir: 'desc' as const, page: 1, limit: 25 },
+      { periodPreset: 'TERM' as const, sortBy: 'name' as const, sortDir: 'asc' as const, page: 1, limit: 25 },
+    ];
+    const liveListResults = await Promise.all(
+      listCases.map((q) => reportingService.listStudents(directorActor, q)),
+    );
 
     const supSubjLive = await reportingService.getDashboardOverview(
       subjectOnlySupervisorActor,
@@ -1127,7 +1152,7 @@ describe('P3 Supervision Reporting, M4 Snapshots & Correlated Scope Isolation (P
     expect(supSubjSnap.meta.dataFreshnessMode).toBe('SNAPSHOT');
     expect(supSubjSnap.data.kpis).toEqual(supSubjLive.data.kpis);
 
-    // 4) عند تسجيل مدرسة كـ dirty -> يتحول تلقائياً إلى LIVE حتى يعالجها processDirtyQueue
+    // 4) عند تسجيل مدرسة كـ dirty تعمل هذه المدرسة LIVE وتبقى المدارس النظيفة SNAPSHOT
     await snapshotsService.markDirtySchoolTerm(
       schoolAId,
       yearAId,
@@ -1137,7 +1162,43 @@ describe('P3 Supervision Reporting, M4 Snapshots & Correlated Scope Isolation (P
     const dirWhileDirty = await reportingService.getDashboardOverview(directorActor, {
       periodPreset: 'TERM',
     });
-    expect(dirWhileDirty.meta.dataFreshnessMode).toBe('LIVE');
+    expect(dirWhileDirty.meta.dataFreshnessMode).toBe('MIXED');
+    expect(dirWhileDirty.data.kpis).toEqual(dirLive.data.kpis);
+    expect(dirWhileDirty.data.breakdownRows).toEqual(dirLive.data.breakdownRows);
+
+    const schoolsWhileDirty = await reportingService.listSchools(directorActor, {
+      periodPreset: 'TERM',
+    });
+    expect(schoolsWhileDirty.meta.dataFreshnessMode).toBe('MIXED');
+    expect(schoolsWhileDirty.data.items).toEqual(schoolsLive.data.items);
+
+    const studentsWhileDirty = await reportingService.listStudents(directorActor, {
+      periodPreset: 'TERM',
+      page: 1,
+      limit: 25,
+    });
+    expect(studentsWhileDirty.meta.dataFreshnessMode).toBe('MIXED');
+    expect(studentsWhileDirty.data.items).toEqual(studentsLive.data.items);
+    // التحقق من أن asOf في وضع MIXED يعكس أقدم لقطة نظيفة فعلياً (لا يتغير عند اتساخ مدرسة أخرى)
+    expect(dirWhileDirty.meta.asOf).toBe(dirSnap.meta.asOf);
+    expect(Number.isNaN(Date.parse(dirWhileDirty.meta.asOf))).toBe(false);
+
+    // 4ب) تطابق listStudents (SNAPSHOT === MIXED === LIVE) للبحث والفلترة والفرز والصفحات الخارجة عن النطاق
+    for (let i = 0; i < listCases.length; i++) {
+      const mixedRes = await reportingService.listStudents(directorActor, listCases[i]);
+      expect(mixedRes.meta.dataFreshnessMode).toBe('MIXED');
+      expect(mixedRes.data.items).toEqual(liveListResults[i].data.items);
+      expect(mixedRes.meta.pagination?.total).toBe(liveListResults[i].meta.pagination?.total);
+    }
+
+    const outOfRangeMixed = await reportingService.listStudents(directorActor, {
+      periodPreset: 'TERM',
+      page: 99,
+      limit: 25,
+    });
+    expect(outOfRangeMixed.meta.dataFreshnessMode).toBe('MIXED');
+    expect(outOfRangeMixed.data.items).toEqual([]);
+    expect(outOfRangeMixed.meta.pagination?.total).toBe(studentsLive.data.items.length);
 
     await snapshotsService.processDirtyQueue(10);
     const dirAfterQueue = await reportingService.getDashboardOverview(directorActor, {
@@ -1145,5 +1206,21 @@ describe('P3 Supervision Reporting, M4 Snapshots & Correlated Scope Isolation (P
     });
     expect(dirAfterQueue.meta.dataFreshnessMode).toBe('SNAPSHOT');
     expect(dirAfterQueue.data.kpis).toEqual(dirLive.data.kpis);
+
+    // بعد معالجة الطابور: مقارنة SNAPSHOT === LIVE لجميع حالات البحث والفلترة والفرز
+    for (let i = 0; i < listCases.length; i++) {
+      const snapRes = await reportingService.listStudents(directorActor, listCases[i]);
+      expect(snapRes.meta.dataFreshnessMode).toBe('SNAPSHOT');
+      expect(snapRes.data.items).toEqual(liveListResults[i].data.items);
+      expect(snapRes.meta.pagination?.total).toBe(liveListResults[i].meta.pagination?.total);
+    }
+    const outOfRangeSnap = await reportingService.listStudents(directorActor, {
+      periodPreset: 'TERM',
+      page: 99,
+      limit: 25,
+    });
+    expect(outOfRangeSnap.meta.dataFreshnessMode).toBe('SNAPSHOT');
+    expect(outOfRangeSnap.data.items).toEqual([]);
+    expect(outOfRangeSnap.meta.pagination?.total).toBe(studentsLive.data.items.length);
   });
 });

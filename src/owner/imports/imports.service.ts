@@ -20,6 +20,7 @@ import { SubscriptionTrialService } from '../../school/common/subscription/subsc
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
 import { ImportCredentialsCryptoService } from './import-credentials-crypto.service';
 import { generateNumericTempPassword } from '../../common/security/password-policy.util';
+import { markDirtySchoolTermBySchoolYearAfterCommit } from '../../supervision/reporting/helpers/dirty-snapshot.helper';
 
 export const DEFAULT_IMPORT_CREDENTIALS_TTL_HOURS = 24;
 export const MIN_IMPORT_CREDENTIALS_TTL_HOURS = 1;
@@ -751,6 +752,15 @@ export class ImportsService {
                         );
                     }
                 }
+            }
+
+            if (createdCount > 0) {
+                await markDirtySchoolTermBySchoolYearAfterCommit(
+                    this.prisma,
+                    school.id,
+                    currentYear.id,
+                    'STUDENT_BULK_IMPORT',
+                );
             }
         } else if (session.importType === 'TEACHERS') {
             for (let i = 0; i < previewRecords.length; i++) {

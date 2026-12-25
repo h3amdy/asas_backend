@@ -17,6 +17,10 @@ import { UserCodeGeneratorService } from '../../../common/user-code/user-code-ge
 import { generateReadablePassword } from '../common/password-generator.util';
 import { normalizePasswordInput } from '../../../common/security/password-policy.util';
 import { PERSON } from '../../../shared/validation/person';
+import {
+    markDirtySchoolTermByStudentAfterCommit,
+    markDirtySchoolTermBySchoolYearAfterCommit,
+} from '../../../supervision/reporting/helpers/dirty-snapshot.helper';
 
 export type StudentDeleteTier =
     | 'BLOCKED_ACTIVE_PAID'
@@ -300,6 +304,13 @@ export class StudentsService {
             return user;
         });
 
+        await markDirtySchoolTermBySchoolYearAfterCommit(
+            this.prisma,
+            schoolId,
+            currentYear.id,
+            'STUDENT_CREATED',
+        );
+
         // Return with credentials (SRS §6.5)
         return {
             student: {
@@ -454,6 +465,12 @@ export class StudentsService {
             where: { id: enrollment.id },
             data: { sectionId: dto.newSectionId },
         });
+        await markDirtySchoolTermBySchoolYearAfterCommit(
+            this.prisma,
+            schoolId,
+            enrollment.yearId,
+            'STUDENT_TRANSFER_SECTION',
+        );
 
         return this.getStudentProfile(uuid, schoolId);
     }
@@ -474,6 +491,12 @@ export class StudentsService {
             where: { id: enrollment.id },
             data: { gradeId: dto.newGradeId, sectionId: dto.newSectionId },
         });
+        await markDirtySchoolTermBySchoolYearAfterCommit(
+            this.prisma,
+            schoolId,
+            enrollment.yearId,
+            'STUDENT_TRANSFER_GRADE',
+        );
 
         return this.getStudentProfile(uuid, schoolId);
     }
@@ -492,6 +515,12 @@ export class StudentsService {
                 leftAt: new Date(),
             },
         });
+        await markDirtySchoolTermBySchoolYearAfterCommit(
+            this.prisma,
+            schoolId,
+            enrollment.yearId,
+            'STUDENT_DROP_ENROLLMENT',
+        );
 
         return { success: true, status: dto.status };
     }
@@ -578,6 +607,13 @@ export class StudentsService {
             });
         }
 
+        await markDirtySchoolTermBySchoolYearAfterCommit(
+            this.prisma,
+            schoolId,
+            currentYear.id,
+            'STUDENT_REENROLL',
+        );
+
         return this.getStudentProfile(uuid, schoolId);
     }
 
@@ -590,6 +626,12 @@ export class StudentsService {
             where: { id: student.id },
             data: { isActive },
         });
+        await markDirtySchoolTermByStudentAfterCommit(
+            this.prisma,
+            schoolId,
+            student.id,
+            'STUDENT_TOGGLE_ACTIVE',
+        );
 
         return { uuid, isActive, updatedAt: new Date() };
     }
@@ -845,7 +887,7 @@ export class StudentsService {
                     await Promise.all([
                         tx.studentEnrollment.findMany({
                             where: { studentId: student.id, isDeleted: false },
-                            select: { id: true },
+                            select: { id: true, yearId: true },
                         }),
                         tx.parentStudent.findMany({
                             where: { studentId: student.id, isDeleted: false },
@@ -969,16 +1011,41 @@ export class StudentsService {
                 });
 
                 return {
-                    success: true,
-                    uuid: student.uuid,
-                    tier: preview.tier,
-                    deletedAt: now,
-                    revokedSessionsCount: revokedSessions.count,
-                    unlinkedParentsCount: deletedParentLinkIds.length,
+                    studentId: student.id,
+                    affectedYearIds: Array.from(
+                        new Set(activeEnrollments.map((e) => e.yearId)),
+                    ),
+                    payload: {
+                        success: true,
+                        uuid: student.uuid,
+                        tier: preview.tier,
+                        deletedAt: now,
+                        revokedSessionsCount: revokedSessions.count,
+                        unlinkedParentsCount: deletedParentLinkIds.length,
+                    },
                 };
             },
             { timeout: 15000 },
-        );
+        ).then(async ({ studentId, affectedYearIds, payload }) => {
+            if (affectedYearIds.length > 0) {
+                for (const yearId of affectedYearIds) {
+                    await markDirtySchoolTermBySchoolYearAfterCommit(
+                        this.prisma,
+                        schoolId,
+                        yearId,
+                        'STUDENT_SOFT_DELETE',
+                    );
+                }
+            } else {
+                await markDirtySchoolTermByStudentAfterCommit(
+                    this.prisma,
+                    schoolId,
+                    studentId,
+                    'STUDENT_SOFT_DELETE',
+                );
+            }
+            return payload;
+        });
     }
 
     async restoreStudent(uuid: string, schoolId: number, actorUserUuid: string) {
@@ -1055,6 +1122,7 @@ export class StudentsService {
 
                 // 2) استعادة القيود التي حُذفت في نفس لحظة الحذف فقط (مع تجاهل قيد العام الحالي إن حُذفت أو عُطّلت شعبته/صفه ليُعاد قيده لاحقاً)
                 const restoredEnrollmentIds: number[] = [];
+                const restoredYearIds = new Set<number>();
                 const skippedDeletedTargetEnrollmentIds: number[] = [];
                 let restoredCurrentEnrollmentId: number | null = null;
                 if (deletedAt) {
@@ -1103,6 +1171,7 @@ export class StudentsService {
                             },
                         });
                         restoredEnrollmentIds.push(enrollment.id);
+                        restoredYearIds.add(enrollment.yearId);
                         if (canBeCurrent) {
                             restoredCurrentEnrollmentId = enrollment.id;
                         }
@@ -1218,17 +1287,40 @@ export class StudentsService {
                 });
 
                 return {
-                    success: true,
-                    uuid: student.uuid,
-                    restoredEnrollmentsCount: restoredEnrollmentIds.length,
-                    restoredCurrentEnrollment: restoredCurrentEnrollmentId !== null,
-                    needsReEnrollment: restoredCurrentEnrollmentId === null,
-                    restoredParentLinksCount: restoredParentLinkIds.length,
-                    restoredDevicesCount: restoredDeviceIds.length,
-                    restoredTrialPeriodsCount: restoredTrialPeriodIds.length,
+                    studentId: student.id,
+                    affectedYearIds: Array.from(restoredYearIds),
+                    payload: {
+                        success: true,
+                        uuid: student.uuid,
+                        restoredEnrollmentsCount: restoredEnrollmentIds.length,
+                        restoredCurrentEnrollment: restoredCurrentEnrollmentId !== null,
+                        needsReEnrollment: restoredCurrentEnrollmentId === null,
+                        restoredParentLinksCount: restoredParentLinkIds.length,
+                        restoredDevicesCount: restoredDeviceIds.length,
+                        restoredTrialPeriodsCount: restoredTrialPeriodIds.length,
+                    },
                 };
             },
             { timeout: 15000 },
-        );
+        ).then(async ({ studentId, affectedYearIds, payload }) => {
+            if (affectedYearIds.length > 0) {
+                for (const yearId of affectedYearIds) {
+                    await markDirtySchoolTermBySchoolYearAfterCommit(
+                        this.prisma,
+                        schoolId,
+                        yearId,
+                        'STUDENT_RESTORE',
+                    );
+                }
+            } else {
+                await markDirtySchoolTermByStudentAfterCommit(
+                    this.prisma,
+                    schoolId,
+                    studentId,
+                    'STUDENT_RESTORE',
+                );
+            }
+            return payload;
+        });
     }
 }
