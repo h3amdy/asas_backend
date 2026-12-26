@@ -1,5 +1,6 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   BadRequestException,
   ConflictException,
@@ -8,9 +9,12 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { CreateReleaseDto } from '../dto/create-release.dto';
 import { UpdateReleaseDto } from '../dto/update-release.dto';
 import { CreateDistributionDto } from '../dto/create-distribution.dto';
+import { countDevicesByReleaseId } from '../update-check/build-number.util';
 
 @Injectable()
 export class ReleasesService {
+  private readonly logger = new Logger(ReleasesService.name);
+
   constructor(private prisma: PrismaService) {}
 
   /** إصدارات تطبيق معين */
@@ -22,19 +26,35 @@ export class ReleasesService {
       throw new NotFoundException('التطبيق غير موجود');
     }
 
-    return this.prisma.release.findMany({
-      where: { appId: app.id, isDeleted: false },
-      include: {
-        distributions: true,
-        _count: {
-          select: {
-            deviceInstallations: true,
-            schoolAssignments: { where: { isActive: true } },
+    const [releases, buildCounts] = await Promise.all([
+      this.prisma.release.findMany({
+        where: { appId: app.id, isDeleted: false },
+        include: {
+          distributions: true,
+          _count: {
+            select: {
+              schoolAssignments: { where: { isActive: true } },
+            },
           },
         },
+        orderBy: { versionCode: 'desc' },
+      }),
+      this.prisma.deviceInstallation.groupBy({
+        by: ['currentBuild'],
+        where: { appId: app.id },
+        _count: { id: true },
+      }),
+    ]);
+
+    const deviceCountByRelease = countDevicesByReleaseId(releases, buildCounts);
+
+    return releases.map((release) => ({
+      ...release,
+      _count: {
+        ...release._count,
+        deviceInstallations: deviceCountByRelease.get(release.id) ?? 0,
       },
-      orderBy: { versionCode: 'desc' },
-    });
+    }));
   }
 
   /** إنشاء إصدار جديد */
@@ -61,7 +81,7 @@ export class ReleasesService {
       );
     }
 
-    return this.prisma.release.create({
+    const created = await this.prisma.release.create({
       data: {
         appId: app.id,
         versionName: dto.versionName,
@@ -76,6 +96,14 @@ export class ReleasesService {
       },
       include: { distributions: true },
     });
+
+    await this._syncDeviceInstallationsForRelease(
+      app.id,
+      created.id,
+      created.versionCode,
+    );
+
+    return created;
   }
 
   /** تعديل إصدار */
@@ -106,7 +134,7 @@ export class ReleasesService {
       }
     }
 
-    return this.prisma.release.update({
+    const updated = await this.prisma.release.update({
       where: { uuid },
       data: {
         ...(dto.versionName !== undefined && {
@@ -135,6 +163,19 @@ export class ReleasesService {
       },
       include: { distributions: true },
     });
+
+    if (
+      dto.versionCode !== undefined &&
+      dto.versionCode !== release.versionCode
+    ) {
+      await this._resyncReleaseDeviceLinksAfterVersionChange(
+        release.appId,
+        updated.id,
+        updated.versionCode,
+      );
+    }
+
+    return updated;
   }
 
   /** تغيير حالة الإصدار: DRAFT → TESTING */
@@ -310,5 +351,58 @@ export class ReleasesService {
       data: { status: to as any, ...extraData },
       include: { distributions: true },
     });
+  }
+
+  // ── Helper: ربط الأجهزة الحالية بإصدار أُنشئ أو عُدّل رقم بنائه ───────
+  private async _syncDeviceInstallationsForRelease(
+    appId: number,
+    releaseId: number,
+    versionCode: number,
+  ) {
+    if (!this.prisma.deviceInstallation?.updateMany) return;
+    try {
+      await this.prisma.deviceInstallation.updateMany({
+        where: { appId, currentBuild: versionCode },
+        data: { releaseId },
+      });
+
+      if (versionCode >= 1 && versionCode <= 999) {
+        await this.prisma.deviceInstallation.updateMany({
+          where: {
+            appId,
+            currentBuild: { in: [1000 + versionCode, 2000 + versionCode] },
+            releaseId: null,
+          },
+          data: { releaseId },
+        });
+      }
+    } catch (error) {
+      this.logger.warn(
+        `Failed to sync devices for release=${releaseId}: ${error.message}`,
+      );
+    }
+  }
+
+  private async _resyncReleaseDeviceLinksAfterVersionChange(
+    appId: number,
+    releaseId: number,
+    newVersionCode: number,
+  ) {
+    if (!this.prisma.deviceInstallation?.updateMany) return;
+    try {
+      await this.prisma.deviceInstallation.updateMany({
+        where: { appId, releaseId },
+        data: { releaseId: null },
+      });
+      await this._syncDeviceInstallationsForRelease(
+        appId,
+        releaseId,
+        newVersionCode,
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Failed to resync devices after versionCode change for release=${releaseId}: ${error.message}`,
+      );
+    }
   }
 }

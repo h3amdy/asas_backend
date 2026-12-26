@@ -1031,7 +1031,7 @@ describe('Quick Wins Batch 3A (SEC-PLT-02, SEC-TCH-03, SEC-PRF-01, SEC-AUTH-06, 
     let app: INestApplication;
     const prismaMock: any = {
       app: { findUnique: jest.fn() },
-      release: { findFirst: jest.fn() },
+      release: { findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
       school: { findUnique: jest.fn() },
       schoolReleaseAssignment: { findFirst: jest.fn() },
       deviceInstallation: { upsert: jest.fn().mockResolvedValue({}) },

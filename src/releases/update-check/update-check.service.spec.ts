@@ -1,5 +1,10 @@
 import { UpdateCheckService } from './update-check.service';
-import { normalizeLegacySplitBuildForThreshold } from './build-number.util';
+import {
+  countDevicesByReleaseId,
+  getCandidateReleaseVersionCodes,
+  normalizeLegacySplitBuildForThreshold,
+  resolveReleaseIdForBuild,
+} from './build-number.util';
 
 describe('normalizeLegacySplitBuildForThreshold', () => {
   it('normalizes verified legacy split-per-abi builds (1001..2999) when threshold < 1000', () => {
@@ -30,6 +35,49 @@ describe('normalizeLegacySplitBuildForThreshold', () => {
   });
 });
 
+describe('build-number release matching helpers', () => {
+  it('getCandidateReleaseVersionCodes returns exact build first and legacy base build for 1001..2999', () => {
+    expect(getCandidateReleaseVersionCodes(2016)).toEqual([2016, 16]);
+    expect(getCandidateReleaseVersionCodes(1013)).toEqual([1013, 13]);
+    expect(getCandidateReleaseVersionCodes(16)).toEqual([16]);
+    expect(getCandidateReleaseVersionCodes(1000)).toEqual([1000]);
+    expect(getCandidateReleaseVersionCodes(2000)).toEqual([2000]);
+    expect(getCandidateReleaseVersionCodes(10017)).toEqual([10017]);
+  });
+
+  it('resolveReleaseIdForBuild prioritizes exact match over legacy base build', () => {
+    const map = new Map<number, number>([
+      [16, 11],
+      [2016, 99],
+      [10017, 12],
+    ]);
+    expect(resolveReleaseIdForBuild(2016, map)).toBe(99);
+    expect(resolveReleaseIdForBuild(1016, map)).toBe(11);
+    expect(resolveReleaseIdForBuild(16, map)).toBe(11);
+    expect(resolveReleaseIdForBuild(10017, map)).toBe(12);
+    expect(resolveReleaseIdForBuild(15, map)).toBeNull();
+  });
+
+  it('countDevicesByReleaseId aggregates exact and legacy split-ABI counts per release', () => {
+    const releases = [
+      { id: 12, versionCode: 10017 },
+      { id: 11, versionCode: 16 },
+      { id: 6, versionCode: 22 },
+    ];
+    const buildCounts = [
+      { currentBuild: 10017, _count: { id: 1034 } },
+      { currentBuild: 16, _count: { id: 1949 } },
+      { currentBuild: 2016, _count: { id: 333 } },
+      { currentBuild: 1016, _count: { id: 2 } },
+      { currentBuild: 15, _count: { id: 4356 } },
+    ];
+    const counts = countDevicesByReleaseId(releases, buildCounts);
+    expect(counts.get(12)).toBe(1034);
+    expect(counts.get(11)).toBe(2284);
+    expect(counts.get(6)).toBeUndefined();
+  });
+});
+
 describe('UpdateCheckService — 10017 unified track & historical build normalization', () => {
   const buildService = (opts: {
     appStatus?: string;
@@ -40,6 +88,7 @@ describe('UpdateCheckService — 10017 unified track & historical build normaliz
       updatePolicy: 'OPTIONAL' | 'REQUIRED';
       minimumSupportedVersionCode: number | null;
     } | null;
+    installedReleases?: Array<{ id: number; versionCode: number }>;
   }) => {
     const prisma = {
       app: {
@@ -73,6 +122,7 @@ describe('UpdateCheckService — 10017 unified track & historical build normaliz
               }
             : null,
         ),
+        findMany: jest.fn().mockResolvedValue(opts.installedReleases ?? []),
       },
       deviceInstallation: {
         upsert: jest.fn().mockResolvedValue({}),
@@ -221,6 +271,107 @@ describe('UpdateCheckService — 10017 unified track & historical build normaliz
       expect(res.updateAvailable).toBe(false);
       expect(res.updatePolicy).toBe('NONE');
       expect(prisma.deviceInstallation.upsert).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Installed releaseId linking & appCode sync', () => {
+    it('links releaseId to actual installed release even when no PUBLISHED targetRelease exists', async () => {
+      const { service, prisma } = buildService({
+        latestRelease: null,
+        installedReleases: [{ id: 12, versionCode: 10017 }],
+      });
+
+      const res = await service.checkUpdate(makeDto('2.0.1', 10017));
+      expect(res.updateAvailable).toBe(false);
+      expect(prisma.release.findMany).toHaveBeenCalledWith({
+        where: {
+          appId: 1,
+          versionCode: { in: [10017] },
+          isDeleted: false,
+        },
+        select: { id: true, versionCode: true },
+      });
+      expect(prisma.deviceInstallation.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({
+            appCode: 'PUBLIC',
+            releaseId: 12,
+          }),
+          update: expect.objectContaining({
+            appCode: 'PUBLIC',
+            releaseId: 12,
+          }),
+        }),
+      );
+    });
+
+    it('links releaseId to installed build (not targetRelease.id) when a newer PUBLISHED release exists', async () => {
+      const { service, prisma } = buildService({
+        latestRelease: {
+          id: 99,
+          versionName: '2.0.3',
+          versionCode: 10019,
+          updatePolicy: 'OPTIONAL',
+          minimumSupportedVersionCode: null,
+        },
+        installedReleases: [{ id: 11, versionCode: 16 }],
+      });
+
+      const res = await service.checkUpdate(makeDto('2.0.0', 2016));
+      expect(res.updateAvailable).toBe(true);
+      expect(prisma.release.findMany).toHaveBeenCalledWith({
+        where: {
+          appId: 1,
+          versionCode: { in: [2016, 16] },
+          isDeleted: false,
+        },
+        select: { id: true, versionCode: true },
+      });
+      expect(prisma.deviceInstallation.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({ releaseId: 11 }),
+          update: expect.objectContaining({ releaseId: 11, appCode: 'PUBLIC' }),
+        }),
+      );
+    });
+
+    it('prefers exact match over legacy base build when both exist', async () => {
+      const { service, prisma } = buildService({
+        latestRelease: null,
+        installedReleases: [
+          { id: 11, versionCode: 16 },
+          { id: 44, versionCode: 2016 },
+        ],
+      });
+
+      await service.checkUpdate(makeDto('2.0.0', 2016));
+      expect(prisma.deviceInstallation.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({ releaseId: 44 }),
+          update: expect.objectContaining({ releaseId: 44 }),
+        }),
+      );
+    });
+
+    it('stores releaseId: null when device build has no matching release instead of targetRelease.id', async () => {
+      const { service, prisma } = buildService({
+        latestRelease: {
+          id: 99,
+          versionName: '2.0.3',
+          versionCode: 10019,
+          updatePolicy: 'OPTIONAL',
+          minimumSupportedVersionCode: null,
+        },
+        installedReleases: [],
+      });
+
+      await service.checkUpdate(makeDto('1.5.0', 15));
+      expect(prisma.deviceInstallation.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          create: expect.objectContaining({ releaseId: null }),
+          update: expect.objectContaining({ releaseId: null, appCode: 'PUBLIC' }),
+        }),
+      );
     });
   });
 });

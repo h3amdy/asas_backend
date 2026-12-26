@@ -1635,6 +1635,7 @@ model DeviceInstallation {
   school         School?     @relation(fields: [schoolId], references: [id])
 
   @@index([appId])
+  @@index([appId, currentBuild], map: "device_installations_app_build_idx")
   @@index([appCode])
   @@index([currentBuild], map: "device_installations_build_idx")
   @@index([lastSeenAt], map: "device_installations_last_seen_idx")

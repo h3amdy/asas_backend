@@ -46,7 +46,7 @@ export class StatsService {
 
     const devices = await this.prisma.deviceInstallation.groupBy({
       by: ['currentVersion', 'currentBuild', 'platform'],
-      where: { appCode: app.code },
+      where: { appId: app.id },
       _count: { id: true },
       orderBy: { currentBuild: 'desc' },
     });

@@ -1,7 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CheckUpdateDto } from '../dto/check-update.dto';
-import { normalizeLegacySplitBuildForThreshold } from './build-number.util';
+import {
+  getCandidateReleaseVersionCodes,
+  normalizeLegacySplitBuildForThreshold,
+  resolveReleaseIdForBuild,
+} from './build-number.util';
 
 export interface CheckUpdateResponse {
   updateAvailable: boolean;
@@ -72,16 +76,19 @@ export class UpdateCheckService {
       });
     }
 
-    // 5. لا يوجد إصدار منشور
+    // 5. ربط الجهاز بالإصدار المثبّت فعلياً (بغضّ النظر عن حالة الإصدار أو وجود targetRelease)
+    const installedReleaseId = await this._resolveInstalledReleaseId(
+      app.id,
+      dto.currentBuild,
+    );
+    await this._upsertDevice(dto, app.id, installedReleaseId, resolvedSchoolId);
+
+    // 6. لا يوجد إصدار منشور
     if (!targetRelease) {
-      await this._upsertDevice(dto, app.id, null, resolvedSchoolId);
       return this._noUpdate();
     }
 
-    // 6. Upsert الجهاز
-    await this._upsertDevice(dto, app.id, targetRelease.id, resolvedSchoolId);
-
-    // 6. المقارنة وتحديد سياسة التحديث
+    // 7. المقارنة وتحديد سياسة التحديث
     const currentBuild = dto.currentBuild;
     const latestBuild = targetRelease.versionCode;
 
@@ -166,6 +173,33 @@ export class UpdateCheckService {
     return assignment.release;
   }
 
+  // ── إيجاد معرّف الإصدار المثبّت فعلياً على الجهاز ───────────────────────
+  private async _resolveInstalledReleaseId(
+    appId: number,
+    currentBuild: number,
+  ): Promise<number | null> {
+    const candidateCodes = getCandidateReleaseVersionCodes(currentBuild);
+    try {
+      const matches = await this.prisma.release.findMany({
+        where: {
+          appId,
+          versionCode: { in: candidateCodes },
+          isDeleted: false,
+        },
+        select: { id: true, versionCode: true },
+      });
+      const versionCodeToReleaseId = new Map<number, number>(
+        matches.map((r) => [r.versionCode, r.id]),
+      );
+      return resolveReleaseIdForBuild(currentBuild, versionCodeToReleaseId);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to resolve installed release for app=${appId} build=${currentBuild}: ${error.message}`,
+      );
+      return null;
+    }
+  }
+
   // ── تسجيل/تحديث الجهاز (Heartbeat ضمني) ──────────────────────────────
   private async _upsertDevice(
     dto: CheckUpdateDto,
@@ -195,6 +229,7 @@ export class UpdateCheckService {
           platform: dto.platform as any,
           packageName: dto.packageName,
           appId,
+          appCode: dto.appCode,
           releaseId,
           osVersion: dto.osVersion,
           deviceModel: dto.deviceModel,

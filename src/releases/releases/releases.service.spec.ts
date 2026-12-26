@@ -169,3 +169,77 @@ describe('ReleasesService.publish — Monotonic versionCode guard', () => {
     expect(prisma.release.findFirst).not.toHaveBeenCalled();
   });
 });
+
+describe('ReleasesService.findByApp — Dynamic per-release device counting', () => {
+  it('counts devices by actual currentBuild across DRAFT/PUBLISHED/REVOKED releases and merges legacy split-ABI builds', async () => {
+    const prisma = {
+      app: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: 1,
+          uuid: 'app-public',
+          code: 'PUBLIC',
+          isDeleted: false,
+        }),
+      },
+      release: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: 12,
+            versionName: '2.0.1',
+            versionCode: 10017,
+            status: 'DRAFT',
+            distributions: [],
+            _count: { schoolAssignments: 0 },
+          },
+          {
+            id: 6,
+            versionName: '1.3.9',
+            versionCode: 22,
+            status: 'REVOKED',
+            distributions: [],
+            _count: { schoolAssignments: 1 },
+          },
+          {
+            id: 11,
+            versionName: '2.0.0',
+            versionCode: 16,
+            status: 'DRAFT',
+            distributions: [],
+            _count: { schoolAssignments: 2 },
+          },
+        ]),
+      },
+      deviceInstallation: {
+        groupBy: jest.fn().mockResolvedValue([
+          { currentBuild: 10017, _count: { id: 1034 } },
+          { currentBuild: 16, _count: { id: 1949 } },
+          { currentBuild: 2016, _count: { id: 333 } },
+          { currentBuild: 15, _count: { id: 4356 } },
+        ]),
+      },
+    };
+
+    const service = new ReleasesService(prisma as any);
+    const result = await service.findByApp('app-public');
+
+    expect(prisma.deviceInstallation.groupBy).toHaveBeenCalledWith({
+      by: ['currentBuild'],
+      where: { appId: 1 },
+      _count: { id: true },
+    });
+
+    const byId = new Map(result.map((r) => [r.id, r]));
+    expect(byId.get(12)?._count).toEqual({
+      schoolAssignments: 0,
+      deviceInstallations: 1034,
+    });
+    expect(byId.get(11)?._count).toEqual({
+      schoolAssignments: 2,
+      deviceInstallations: 2282,
+    });
+    expect(byId.get(6)?._count).toEqual({
+      schoolAssignments: 1,
+      deviceInstallations: 0,
+    });
+  });
+});
