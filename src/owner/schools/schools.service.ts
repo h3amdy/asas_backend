@@ -1,12 +1,15 @@
 // src/owner/schools/schools.service.ts
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { UserCodeGeneratorService } from '../../common/user-code/user-code-generator.service';
 import { SupervisionAuditService } from '../../supervision/audit/supervision-audit.service';
+import { LoginLockoutService } from '../../school/auth/login-lockout.service';
 import { Prisma, AppType, UserType } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import {
@@ -22,6 +25,12 @@ import {
   mapEducationTypeToSchoolSector,
   mapSchoolSectorToEducationType,
 } from './school-sector.util';
+import {
+  isReservedSchoolWebSlug,
+  isValidSchoolWebSlug,
+  normalizeSchoolWebSlug,
+} from '../../common/school-web/school-web-slug.policy';
+import { SCHOOL_AUTH_ERRORS } from '../../school/auth/constants';
 
 @Injectable()
 export class SchoolsService {
@@ -29,6 +38,7 @@ export class SchoolsService {
     private prisma: PrismaService,
     private readonly userCodeGenerator: UserCodeGeneratorService,
     private readonly supervisionAudit: SupervisionAuditService,
+    @Optional() private readonly lockout?: LoginLockoutService,
   ) { }
 
   // ✅ (1) تم التعديل: حساب الإحصائيات للمدارس غير المحذوفة فقط
@@ -230,6 +240,119 @@ export class SchoolsService {
       where: { uuid },
       data: { isActive },
     });
+  }
+
+  /**
+   * SRS-WEB-001 v1.2 §2.1:
+   * تعيين/تعديل/مسح `School.webSlug` بصلاحية مدير المنصة فقط مع التحقق الكامل وتسجيل `AuditLog`.
+   */
+  async updateWebSlug(
+    uuid: string,
+    rawSlug: string | null,
+    platformUserUuid: string,
+    requestId?: string,
+  ) {
+    if (!platformUserUuid || !platformUserUuid.trim()) {
+      throw new BadRequestException(
+        'تعذّر التحقق من هوية مدير المنصة؛ لا يمكن تحديث النطاق الفرعي دون تدقيق.',
+      );
+    }
+
+    const platformAdmin = await this.prisma.platformUser.findUnique({
+      where: { uuid: platformUserUuid },
+      select: { id: true, isActive: true, isDeleted: true },
+    });
+    if (!platformAdmin || platformAdmin.isDeleted || !platformAdmin.isActive) {
+      throw new BadRequestException('حساب مدير المنصة غير متاح');
+    }
+
+    const nextSlug =
+      rawSlug === null || rawSlug === undefined || rawSlug.trim() === ''
+        ? null
+        : normalizeSchoolWebSlug(rawSlug);
+
+    if (nextSlug !== null) {
+      if (!isValidSchoolWebSlug(nextSlug)) {
+        throw new BadRequestException(SCHOOL_AUTH_ERRORS.INVALID_WEB_SLUG);
+      }
+      if (isReservedSchoolWebSlug(nextSlug)) {
+        throw new BadRequestException(SCHOOL_AUTH_ERRORS.RESERVED_WEB_SLUG);
+      }
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const school = await tx.school.findUnique({
+        where: { uuid },
+        select: {
+          id: true,
+          uuid: true,
+          isActive: true,
+          isDeleted: true,
+          webSlug: true,
+        },
+      });
+
+      if (!school || school.isDeleted) {
+        throw new NotFoundException('لم يتم العثور على المدرسة');
+      }
+
+      if (nextSlug !== null && !school.isActive) {
+        throw new BadRequestException(SCHOOL_AUTH_ERRORS.SCHOOL_INACTIVE);
+      }
+
+      if (nextSlug !== null && nextSlug !== school.webSlug) {
+        const conflict = await tx.school.findFirst({
+          where: {
+            webSlug: nextSlug,
+            id: { not: school.id },
+          },
+          select: { id: true },
+        });
+        if (conflict) {
+          throw new ConflictException(SCHOOL_AUTH_ERRORS.WEB_SLUG_TAKEN);
+        }
+      }
+
+      const saved = await tx.school.update({
+        where: { id: school.id },
+        data: { webSlug: nextSlug },
+        select: {
+          id: true,
+          uuid: true,
+          name: true,
+          displayName: true,
+          webSlug: true,
+          isActive: true,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          actorUserId: platformAdmin.id,
+          schoolId: school.id,
+          entityType: 'School',
+          entityId: school.uuid,
+          action: 'SCHOOL_WEB_SLUG_UPDATED',
+          oldValues: { webSlug: school.webSlug },
+          newValues: { webSlug: saved.webSlug },
+          metadata: {
+            actorType: 'PLATFORM_ADMIN',
+            platformUserUuid,
+            requestId: requestId ?? null,
+          },
+        },
+      });
+
+      return {
+        school: saved,
+        warning:
+          school.webSlug && school.webSlug !== saved.webSlug
+            ? 'تغيير النطاق الفرعي قد يؤثر على أيقونات PWA المثبتة مسبقاً على أجهزة المستخدمين.'
+            : null,
+      };
+    });
+
+    return updated;
   }
 
   private async ensureExists(uuid: string) {
@@ -463,6 +586,14 @@ export class SchoolsService {
       }
       return user;
     });
+
+    try {
+      if (this.lockout && manager.code) {
+        await this.lockout.clearAllForCode(manager.code);
+      }
+    } catch {
+      // لا نُفشل عملية تغيير كلمة المرور بعد الالتزام بسبب تنظيف القفل المؤقت
+    }
 
     return {
       schoolName: school.name,

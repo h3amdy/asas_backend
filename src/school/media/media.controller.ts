@@ -62,6 +62,26 @@ export class MediaController {
   @Get(':uuid/status')
   async getStatus(@Param('uuid') uuid: string, @Req() req: SchoolMediaRequest) {
     const schoolId: number = req.schoolContext.id;
+    const rawRole =
+      req?.user?.ut ??
+      req?.user?.originalUt ??
+      req?.user?.role ??
+      req?.user?.userType;
+    const role = typeof rawRole === 'string' ? rawRole.trim().toUpperCase() : '';
+    if (role === 'PARENT') {
+      const deny = (error = 'SUBSCRIPTION_REQUIRED'): never => {
+        throw new ForbiddenException({ error, message: error });
+      };
+      const requestedChildUuid = this.resolveRequestedStudentUuid(req, deny);
+      if (requestedChildUuid) {
+        await this.resolveParentLinkedStudentId(
+          req,
+          schoolId,
+          requestedChildUuid,
+          deny,
+        );
+      }
+    }
     const asset = await this.mediaService.getAsset(uuid, schoolId);
     return this.mediaService.getAssetStatus(uuid, schoolId, asset);
   }
@@ -254,6 +274,22 @@ export class MediaController {
       deny();
     }
 
+    // SRS-WEB-001 v1.2 §3.5: إغلاق فجوة المدارس المجانية والأصول غير التعليمية —
+    // إذا كان المستدعي ولي أمر وأرسل `x-student-context` (أو `x-student-uuid`)، يجب التحقق
+    // من ربط parentStudent والمدرسة ونشاط الحسابين *قبل* أي عودة مبكرة.
+    let preResolvedParentChildId: number | null = null;
+    if (role === 'PARENT') {
+      const requestedChildUuid = this.resolveRequestedStudentUuid(req, deny);
+      if (requestedChildUuid) {
+        preResolvedParentChildId = await this.resolveParentLinkedStudentId(
+          req,
+          schoolId,
+          requestedChildUuid,
+          deny,
+        );
+      }
+    }
+
     // 2) هل المدرسة فعّلت الاشتراكات أصلاً؟
     const settings = await this.prisma.schoolSubscriptionSettings.findUnique({
       where: { schoolId },
@@ -298,59 +334,15 @@ export class MediaController {
       } else {
         return deny();
       }
+    } else if (preResolvedParentChildId !== null) {
+      targetStudentUserId = preResolvedParentChildId;
     } else {
-      // PARENT — يشترط sub (UUID) دائماً؛ لا مسار رقمي قديم لأن معرف ولي الأمر ليس معرف طالب
-      if (!userUuid) deny();
-
-      const requestedChildUuid = this.resolveRequestedStudentUuid(req, deny);
-
-      const parentUser = await this.prisma.user.findFirst({
-        where: {
-          uuid: userUuid,
-          schoolId,
-          userType: 'PARENT',
-          isDeleted: false,
-          isActive: true,
-        },
-        select: {
-          id: true,
-          parent: {
-            select: {
-              childLinks: {
-                where: {
-                  isDeleted: false,
-                  student: {
-                    user: {
-                      schoolId,
-                      userType: 'STUDENT',
-                      isDeleted: false,
-                      isActive: true,
-                      ...(requestedChildUuid
-                        ? { uuid: requestedChildUuid }
-                        : {}),
-                    },
-                  },
-                },
-                select: { studentId: true },
-              },
-            },
-          },
-        },
-      });
-
-      const linkedChildIds = Array.from(
-        new Set(parentUser?.parent?.childLinks.map((c) => c.studentId) ?? []),
+      targetStudentUserId = await this.resolveParentLinkedStudentId(
+        req,
+        schoolId,
+        '',
+        deny,
       );
-
-      if (linkedChildIds.length === 0) {
-        // ولي أمر غير موجود، أو طالب مُرسل غير مرتبط/من مدرسة أخرى، أو لا أبناء نشطين
-        return deny();
-      }
-      if (linkedChildIds.length > 1) {
-        // لا يحدث مع رأس صريح (UUID فريد)؛ بلا رأس مع تعدد الأبناء → سياق الطالب مطلوب
-        return deny('STUDENT_CONTEXT_REQUIRED');
-      }
-      targetStudentUserId = linkedChildIds[0];
     }
 
     // 5) هل الطالب المستهدف (واحد فقط) لديه فترة وصول سارية في هذه المدرسة؟
@@ -366,6 +358,66 @@ export class MediaController {
     });
 
     if (!active) deny();
+  }
+
+  /**
+   * يتحقق من ربط ولي الأمر بالطالب المستهدف داخل نفس المدرسة (Fail-Closed).
+   */
+  private async resolveParentLinkedStudentId(
+    req: SchoolMediaRequest | undefined,
+    schoolId: number,
+    requestedChildUuid: string,
+    deny: (error?: string) => never,
+  ): Promise<number> {
+    const userUuid =
+      typeof req?.user?.sub === 'string' ? req.user.sub.trim() : '';
+    if (!userUuid) return deny();
+
+    const parentUser = await this.prisma.user.findFirst({
+      where: {
+        uuid: userUuid,
+        schoolId,
+        userType: 'PARENT',
+        isDeleted: false,
+        isActive: true,
+      },
+      select: {
+        id: true,
+        parent: {
+          select: {
+            childLinks: {
+              where: {
+                isDeleted: false,
+                student: {
+                  user: {
+                    schoolId,
+                    userType: 'STUDENT',
+                    isDeleted: false,
+                    isActive: true,
+                    ...(requestedChildUuid
+                      ? { uuid: requestedChildUuid }
+                      : {}),
+                  },
+                },
+              },
+              select: { studentId: true },
+            },
+          },
+        },
+      },
+    });
+
+    const linkedChildIds = Array.from(
+      new Set(parentUser?.parent?.childLinks.map((c) => c.studentId) ?? []),
+    );
+
+    if (linkedChildIds.length === 0) {
+      return deny();
+    }
+    if (linkedChildIds.length > 1) {
+      return deny('STUDENT_CONTEXT_REQUIRED');
+    }
+    return linkedChildIds[0];
   }
 
   /**

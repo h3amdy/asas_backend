@@ -5,6 +5,11 @@ import { PublicSchoolDto } from './dto/public-school.dto';
 import { SCHOOL_AUTH_ERRORS } from '../../school/auth/constants';
 import { SCHOOL_LOGIN_ROLES, parseUserCode } from '../../common/user-code/user-code.policy';
 import { normalizeArabicDigits } from '../../common/security/password-policy.util';
+import {
+  isReservedSchoolWebSlug,
+  isValidSchoolWebSlug,
+  normalizeSchoolWebSlug,
+} from '../../common/school-web/school-web-slug.policy';
 
 /** استجابة واحدة لكل حالات الفشل — لا تميّز «صيغة خاطئة» عن «رقم غير موجود» */
 const USER_CODE_SCHOOL_NOT_FOUND = {
@@ -147,6 +152,53 @@ export class PublicSchoolsService {
 
     if (!school) throw new NotFoundException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
     return { school: this.toDto(school) };
+  }
+
+  /**
+   * SRS-WEB-001 v1.2 §3.6:
+   * GET /public/schools/by-slug/:slug
+   * يعيد البيانات العامة الآمنة لهوية المدرسة حسب النطاق الفرعي للمدارس النشطة فقط.
+   */
+  async getByWebSlug(rawSlug: string) {
+    const slug = normalizeSchoolWebSlug(rawSlug);
+    if (!isValidSchoolWebSlug(slug) || isReservedSchoolWebSlug(slug)) {
+      throw new NotFoundException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
+    }
+
+    const school = await this.prisma.school.findFirst({
+      where: {
+        webSlug: slug,
+        isActive: true,
+        isDeleted: false,
+      },
+      select: {
+        uuid: true,
+        name: true,
+        displayName: true,
+        webSlug: true,
+        primaryColor: true,
+        secondaryColor: true,
+        backgroundColor: true,
+        logoMediaAsset: { select: { uuid: true } },
+      },
+    });
+
+    if (!school) {
+      throw new NotFoundException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
+    }
+
+    const logoMediaAssetUuid = school.logoMediaAsset?.uuid ?? null;
+    return {
+      uuid: school.uuid,
+      name: school.name,
+      displayName: school.displayName ?? school.name,
+      webSlug: school.webSlug,
+      primaryColor: school.primaryColor ?? null,
+      secondaryColor: school.secondaryColor ?? null,
+      backgroundColor: school.backgroundColor ?? null,
+      logoMediaAssetUuid,
+      logoUrl: logoMediaAssetUuid ? `/api/v1/public/media/${logoMediaAssetUuid}` : null,
+    };
   }
 
   /**

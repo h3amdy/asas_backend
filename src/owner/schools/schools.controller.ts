@@ -15,6 +15,7 @@ import { SchoolsService } from './schools.service';
 import { CreateSchoolDto } from './dto/create-school.dto';
 import { UpdateSchoolDto } from './dto/update-school.dto';
 import { UpdateSchoolStatusDto } from './dto/update-school-status.dto';
+import { UpdateSchoolWebSlugDto } from './dto/update-school-web-slug.dto';
 import { CreateSchoolManagerDto } from './dto/create-school-manager.dto';
 import { PlatformJwtAuthGuard } from '../../platform/auth/guards/platform-jwt-auth.guard';
 import { PlatformAdminGuard } from '../../platform/auth/guards/platform-admin.guard';
@@ -59,6 +60,21 @@ export class SchoolsController {
     @Body() dto: UpdateSchoolStatusDto,
   ) {
     return this.schoolsService.updateStatus(uuid, dto.isActive);
+  }
+
+  @Patch(':uuid/web-slug')
+  updateWebSlug(
+    @Param('uuid') uuid: string,
+    @Body() dto: UpdateSchoolWebSlugDto,
+    @Req() req: Request & { user: { sub: string } },
+  ) {
+    const requestId = String(req.headers['x-request-id'] || '') || undefined;
+    return this.schoolsService.updateWebSlug(
+      uuid,
+      dto.webSlug ?? null,
+      req.user.sub,
+      requestId,
+    );
   }
 
   @Delete(':uuid')

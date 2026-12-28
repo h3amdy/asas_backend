@@ -78,6 +78,7 @@ model School {
   name                     String
   displayName              String?
   schoolCode               Int                         @unique
+  webSlug                  String?                     @unique @map("web_slug")
   appType                  AppType
   phone                    String?
   email                    String?
@@ -1791,6 +1792,7 @@ enum RevokeReason {
   PASSWORD_CHANGED
   ADMIN_REVOKE
   TOKEN_REUSE_DETECTED
+  CONCURRENT_SESSION_LIMIT
 }
 
 enum DeliveryPolicy {

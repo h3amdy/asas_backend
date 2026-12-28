@@ -11,6 +11,8 @@ import { PrismaModule } from '../../prisma/prisma.module';
 import { SessionsModule } from '../sessions/sessions.module';
 import { SchoolAuthController } from './school-auth.controller';
 import { SchoolAuthService } from './school-auth.service';
+import { SchoolWebAuthController } from './school-web-auth.controller';
+import { SchoolWebAuthService } from './school-web-auth.service';
 import { SCHOOL_AUTH_JWT } from './constants';
 import { SchoolJwtStrategy } from './strategies/school-jwt.strategy';
 import { LoginLockoutModule } from '../../common/auth/login-lockout.module';
@@ -28,9 +30,9 @@ import { LoginLockoutModule } from '../../common/auth/login-lockout.module';
             },
         }),
     ],
-    controllers: [SchoolAuthController],
-    providers: [SchoolAuthService, SchoolJwtStrategy],
-    exports: [SchoolAuthService, LoginLockoutModule],
+    controllers: [SchoolAuthController, SchoolWebAuthController],
+    providers: [SchoolAuthService, SchoolWebAuthService, SchoolJwtStrategy],
+    exports: [SchoolAuthService, SchoolWebAuthService, LoginLockoutModule],
 })
 export class SchoolAuthModule { }
 

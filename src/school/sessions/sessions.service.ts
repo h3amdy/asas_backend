@@ -208,12 +208,14 @@ export class SessionsService {
             schoolId: number | null;
             deviceId: number | null;
             refreshTokenPlain: string;
+            refreshTokenTtlSec?: number;
         },
         tx?: Prisma.TransactionClient,
     ) {
         const db = tx ?? this.prisma;
         const now = new Date();
-        const expiresAt = new Date(now.getTime() + SCHOOL_AUTH_JWT.refreshTokenTtlSec * 1000);
+        const ttlSec = params.refreshTokenTtlSec ?? SCHOOL_AUTH_JWT.refreshTokenTtlSec;
+        const expiresAt = new Date(now.getTime() + ttlSec * 1000);
 
         const refreshTokenHash = sha256(params.refreshTokenPlain);
 
@@ -309,12 +311,246 @@ export class SessionsService {
         return runInTx(undefined);
     }
 
+    /**
+     * SRS-WEB-001 v1.2 §3.3 (T-BE-05 / T-BE-06):
+     * إنشاء جلسة ويب على الجهاز الافتراضي الوحيد (`web:portal`, `deviceType='WEB'`)
+     * مع فرض سقف الجلسات النشطة المتزامنة للويب فقط (`CONCURRENT_SESSION_LIMIT`).
+     *
+     * ترتيب الأقفال خالٍ من الجمود (Deadlock-Free) ومطابق لـ `validateAndRotateRefresh`:
+     *   1. `user_devices` (`web:portal`) `FOR UPDATE` (يعمل كقفل تسلسلي لكل عمليات دخول الويب لنفس المستخدم)
+     *   2. `auth_sessions` الخاصة بهذا الجهاز `FOR UPDATE`
+     * لا يمس أي جلسة من نوع `ANDROID` أو `IOS`.
+     */
+    async createWebSessionWithCap(params: {
+        userId: number;
+        schoolId: number;
+        canonicalDeviceFingerprint: string;
+        refreshTokenPlain: string;
+        refreshTokenTtlSec: number;
+        maxConcurrentSessions: number;
+        expectedPasswordHash?: string;
+    }) {
+        const now = new Date();
+        return this.prisma.$transaction(async (tx) => {
+            const freshUser = await tx.user.findFirst({
+                where: { id: params.userId, isDeleted: false },
+                select: { id: true, isActive: true, passwordHash: true },
+            });
+            if (!freshUser) {
+                throw new UnauthorizedException(SCHOOL_AUTH_ERRORS.INVALID_CREDENTIALS);
+            }
+            if (!freshUser.isActive) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.USER_INACTIVE);
+            }
+
+            // 1) إدراج آمن + قفل صف `web:portal` أولاً لمنع السباق والجمود
+            const insertedUuid = randomUUID();
+            await tx.$queryRaw`
+                INSERT INTO user_devices (
+                    uuid,
+                    user_id,
+                    device_fingerprint,
+                    device_type,
+                    push_token,
+                    last_seen_at,
+                    is_active
+                )
+                VALUES (
+                    ${insertedUuid},
+                    ${params.userId},
+                    ${params.canonicalDeviceFingerprint},
+                    'WEB'::"DeviceType",
+                    NULL,
+                    ${now},
+                    true
+                )
+                ON CONFLICT (user_id, device_fingerprint) DO NOTHING
+            `;
+
+            const lockedRows = await tx.$queryRaw<LockedDeviceRow[]>`
+                SELECT
+                    id,
+                    uuid,
+                    user_id AS "userId",
+                    device_fingerprint AS "deviceFingerprint",
+                    is_active AS "isActive"
+                FROM user_devices
+                WHERE user_id = ${params.userId}
+                  AND device_fingerprint = ${params.canonicalDeviceFingerprint}
+                FOR UPDATE
+            `;
+            const lockedDevice = lockedRows[0];
+            if (!lockedDevice || !lockedDevice.isActive) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.DEVICE_INACTIVE);
+            }
+
+            // التحقق من عدم تغيّر passwordHash أثناء المعاملة (Audit M-04)
+            if (
+                params.expectedPasswordHash &&
+                freshUser.passwordHash !== params.expectedPasswordHash
+            ) {
+                throw new ForbiddenException(SCHOOL_AUTH_ERRORS.INVALID_SESSION);
+            }
+
+            await tx.userDevice.update({
+                where: { id: lockedDevice.id },
+                data: {
+                    deviceType: 'WEB' as any,
+                    lastSeenAt: now,
+                },
+            });
+
+            // 2) إنشاء الجلسة الجديدة
+            const session = await this.createSession(
+                {
+                    userId: params.userId,
+                    schoolId: params.schoolId,
+                    deviceId: lockedDevice.id,
+                    refreshTokenPlain: params.refreshTokenPlain,
+                    refreshTokenTtlSec: params.refreshTokenTtlSec,
+                },
+                tx,
+            );
+
+            // 3) قفل وجلب جلسات الويب النشطة لهذا الجهاز مرتبة من الأحدث للأقدم
+            const activeWebSessions = await tx.$queryRaw<Array<{ id: number; uuid: string }>>`
+                SELECT id, uuid
+                FROM auth_sessions
+                WHERE user_id = ${params.userId}
+                  AND device_id = ${lockedDevice.id}
+                  AND revoked_at IS NULL
+                  AND expires_at > ${now}
+                ORDER BY COALESCE(last_seen_at, created_at) DESC, id DESC
+                FOR UPDATE
+            `;
+
+            const cap = Math.max(1, params.maxConcurrentSessions);
+            const toRevokeIds = activeWebSessions.slice(cap).map((r) => r.id);
+
+            if (toRevokeIds.length > 0) {
+                await tx.authSession.updateMany({
+                    where: {
+                        id: { in: toRevokeIds },
+                        revokedAt: null,
+                    },
+                    data: {
+                        revokedAt: now,
+                        revokeReason: 'CONCURRENT_SESSION_LIMIT' as any,
+                    },
+                });
+            }
+
+            return {
+                device: {
+                    id: lockedDevice.id,
+                    uuid: lockedDevice.uuid,
+                    userId: lockedDevice.userId,
+                    deviceFingerprint: lockedDevice.deviceFingerprint,
+                },
+                session,
+                evictedCount: toRevokeIds.length,
+            };
+        });
+    }
+
+    async listActiveWebSessions(
+        userId: number,
+        canonicalDeviceFingerprint: string,
+        currentSessionUuid: string,
+    ) {
+        const now = new Date();
+        const rows = await this.prisma.authSession.findMany({
+            where: {
+                userId,
+                revokedAt: null,
+                expiresAt: { gt: now },
+                device: {
+                    deviceFingerprint: canonicalDeviceFingerprint,
+                    deviceType: 'WEB' as any,
+                },
+            },
+            orderBy: [{ lastSeenAt: 'desc' }, { createdAt: 'desc' }, { id: 'desc' }],
+            select: {
+                uuid: true,
+                createdAt: true,
+                lastSeenAt: true,
+                expiresAt: true,
+            },
+        });
+
+        return rows.map((r) => ({
+            uuid: r.uuid,
+            createdAt: r.createdAt,
+            lastSeenAt: r.lastSeenAt,
+            expiresAt: r.expiresAt,
+            isCurrent: r.uuid === currentSessionUuid,
+        }));
+    }
+
+    async revokeWebSessionByUuid(
+        userId: number,
+        canonicalDeviceFingerprint: string,
+        sessionUuid: string,
+    ) {
+        const session = await this.prisma.authSession.findFirst({
+            where: {
+                uuid: sessionUuid,
+                userId,
+                device: {
+                    deviceFingerprint: canonicalDeviceFingerprint,
+                    deviceType: 'WEB' as any,
+                },
+            },
+            select: { uuid: true },
+        });
+        if (!session) {
+            throw new NotFoundException(SCHOOL_AUTH_ERRORS.SESSION_NOT_FOUND);
+        }
+        return this.revokeSession({ sessionUuid: session.uuid, reason: 'LOGOUT' });
+    }
+
+    async revokeAllWebSessions(
+        userId: number,
+        schoolId: number | null,
+        canonicalDeviceFingerprint: string,
+        reason: 'LOGOUT' | 'PASSWORD_CHANGED' | 'ADMIN_REVOKE' = 'LOGOUT',
+    ) {
+        const now = new Date();
+        return this.prisma.$transaction(async (tx) => {
+            const devRows = await tx.$queryRaw<Array<{ id: number }>>`
+                SELECT id
+                FROM user_devices
+                WHERE user_id = ${userId}
+                  AND device_fingerprint = ${canonicalDeviceFingerprint}
+                FOR UPDATE
+            `;
+            if (devRows.length === 0) {
+                return { success: true, revokedCount: 0 };
+            }
+            const res = await tx.authSession.updateMany({
+                where: {
+                    userId,
+                    deviceId: devRows[0].id,
+                    ...(schoolId !== null ? { schoolId } : {}),
+                    revokedAt: null,
+                },
+                data: {
+                    revokedAt: now,
+                    revokeReason: reason as any,
+                },
+            });
+            return { success: true, revokedCount: res.count };
+        });
+    }
+
     async validateAndRotateRefresh(params: {
         sessionUuid: string;
         refreshTokenPlain: string;
         deviceFingerprint: string;
         deviceType: 'ANDROID' | 'IOS' | 'WEB';
         pushToken?: string;
+        refreshTokenTtlSec?: number;
+        includeRevokeReason?: boolean;
     }) {
         const runInTx = async (db: Prisma.TransactionClient | PrismaService) => {
             type LockedSessionRow = {
@@ -326,6 +562,7 @@ export class SessionsService {
                 refreshTokenHash: string;
                 expiresAt: Date;
                 revokedAt: Date | null;
+                revokeReason?: string | null;
             };
             type LockedDeviceState = {
                 id?: number;
@@ -386,7 +623,8 @@ export class SessionsService {
                         device_id AS "deviceId",
                         refresh_token_hash AS "refreshTokenHash",
                         expires_at AS "expiresAt",
-                        revoked_at AS "revokedAt"
+                        revoked_at AS "revokedAt",
+                        revoke_reason AS "revokeReason"
                     FROM auth_sessions
                     WHERE uuid = ${params.sessionUuid}
                     FOR UPDATE
@@ -404,6 +642,7 @@ export class SessionsService {
                         refreshTokenHash: true,
                         expiresAt: true,
                         revokedAt: true,
+                        revokeReason: true,
                     },
                 });
             }
@@ -418,6 +657,13 @@ export class SessionsService {
                 throw new ForbiddenException(SCHOOL_AUTH_ERRORS.REFRESH_TOKEN_INVALID);
             }
             if (session.revokedAt) {
+                if (params.includeRevokeReason) {
+                    throw new ForbiddenException({
+                        message: SCHOOL_AUTH_ERRORS.SESSION_REVOKED,
+                        errorCode: SCHOOL_AUTH_ERRORS.SESSION_REVOKED,
+                        revokeReason: session.revokeReason ?? null,
+                    });
+                }
                 throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SESSION_REVOKED);
             }
             if (new Date(session.expiresAt).getTime() <= Date.now()) {
@@ -570,7 +816,8 @@ export class SessionsService {
             const now = new Date();
             const newRefreshPlain = randomToken(48);
             const newRefreshHash = sha256(newRefreshPlain);
-            const newExpiresAt = new Date(now.getTime() + SCHOOL_AUTH_JWT.refreshTokenTtlSec * 1000);
+            const ttlSec = params.refreshTokenTtlSec ?? SCHOOL_AUTH_JWT.refreshTokenTtlSec;
+            const newExpiresAt = new Date(now.getTime() + ttlSec * 1000);
 
             await db.authSession.update({
                 where: { uuid: session.uuid },

@@ -6,7 +6,7 @@ import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
 import { validateEnvironment } from './config/environment-safety';
-import { getSupervisionAllowedOrigins } from './supervision/auth/utils/cookie-csrf.util';
+import { buildAppCorsOptions } from './config/cors.config';
 
 // ── BigInt → JSON: Prisma يُرجع BigInt لكن JSON.stringify لا يدعمه ──
 // eslint-disable-next-line no-extend-native
@@ -29,40 +29,9 @@ async function bootstrap() {
   const expressApp = app.getHttpAdapter().getInstance();
   expressApp.set('trust proxy', 'loopback');
 
-  // 🛡️ تفعيل CORS بقائمة نطاقات صريحة + credentials: true لدعم Cookies بوابة الإشراف (C-04 أ)
-  // مع فصل CORS_ALLOWED_ORIGINS (مثل لوحة المالك والموقع) عن SUPERVISION_ALLOWED_ORIGINS الخاصة بـ CSRF بوابة الإشراف
-  // والسماح للطلبات بلا Origin (تطبيقات الجوال Flutter والأدوات الخادمية)
-  const extraCorsOrigins = (process.env.CORS_ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((s) => s.trim().replace(/\/+$/, ''))
-    .filter(Boolean);
-  const allowedCorsOrigins = new Set([
-    ...getSupervisionAllowedOrigins(),
-    ...extraCorsOrigins,
-  ]);
-  app.enableCors({
-    origin: (origin, callback) => {
-      if (!origin) {
-        callback(null, true);
-        return;
-      }
-      const normalized = origin.replace(/\/+$/, '');
-      if (allowedCorsOrigins.has(normalized)) {
-        callback(null, true);
-        return;
-      }
-      callback(null, false);
-    },
-    credentials: true,
-    allowedHeaders: [
-      'Content-Type',
-      'Accept',
-      'Authorization',
-      'X-CSRF-Token',
-      'X-Request-Id',
-      'X-School-Code',
-    ],
-  });
+  // 🛡️ تفعيل CORS الموحّد (بوابة الإشراف + منصة المدارس على الويب + النطاقات الفرعية غير المحجوزة)
+  // يتضمن X-School-Uuid و X-Student-Context و credentials: true و exposedHeaders (SRS-WEB-001 v1.2 §3.1)
+  app.enableCors(buildAppCorsOptions());
 
   // ✅ إضافة prefix لجميع الـ routes
   app.setGlobalPrefix('api/v1');

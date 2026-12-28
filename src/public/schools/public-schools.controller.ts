@@ -41,6 +41,18 @@ export class PublicSchoolsController {
     return this.publicSchoolsService.getSchoolContactByUserCode(code);
   }
 
+  // GET /public/schools/by-slug/:slug
+  // هوية المدرسة حسب النطاق الفرعي للمدارس النشطة فقط (SRS-WEB-001 v1.2 §3.6)
+  @Get('by-slug/:slug')
+  @UseGuards(ThrottlerGuard)
+  @Throttle({
+    short: { ttl: 60000, limit: 30 },
+    long: { ttl: 3600000, limit: 300 },
+  })
+  async getByWebSlug(@Param('slug') slug: string) {
+    return this.publicSchoolsService.getByWebSlug(slug);
+  }
+
   // GET /public/schools/:uuid/profile
   @Get(':uuid/profile')
   async getProfile(@Param('uuid') uuid: string) {

@@ -1,12 +1,12 @@
 // src/school/auth/school-auth.service.ts
 
-import { ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SessionsService } from '../sessions/sessions.service';
-import { SCHOOL_AUTH_JWT, SCHOOL_AUTH_ERRORS } from './constants';
+import { SCHOOL_AUTH_JWT, SCHOOL_AUTH_ERRORS, SCHOOL_WEB_AUTH } from './constants';
 import { SCHOOL_PAYLOAD_SELECT, toSchoolPayload } from './school-payload.util';
 import { randomToken } from './utils/crypto.util';
 import { SCHOOL_LOGIN_ROLES, parseUserCode } from '../../common/user-code/user-code.policy';
@@ -58,6 +58,15 @@ export class SchoolAuthService {
    *   و bcrypt يُنفَّذ دائماً (حتى عند عدم وجود المستخدم) لتقليل فرق التوقيت الكاشف.
    *   حالات الحساب/المدرسة (موقوف) لا تُكشف إلا بعد نجاح كلمة المرور.
    */
+  private assertNotReservedWebFingerprint(deviceFingerprint: string) {
+    if (
+      typeof deviceFingerprint === 'string' &&
+      SCHOOL_WEB_AUTH.reservedFingerprintPattern.test(deviceFingerprint.trim())
+    ) {
+      throw new BadRequestException(SCHOOL_AUTH_ERRORS.RESERVED_DEVICE_FINGERPRINT);
+    }
+  }
+
   async login(
     input: {
       schoolUuid?: string;
@@ -69,6 +78,9 @@ export class SchoolAuthService {
     },
     context?: { clientIp?: string },
   ) {
+    // SRS-WEB-001 v1.2 §3.3 (T-BE-06b): بادئة `web:` محجوزة حصرياً لمسار مصادقة الويب
+    this.assertNotReservedWebFingerprint(input.deviceFingerprint);
+
     const code = parseUserCode(normalizeArabicDigits(input.identifier ?? ''));
     const clientIp = context?.clientIp ?? 'unknown';
 
@@ -181,6 +193,9 @@ export class SchoolAuthService {
     deviceType: 'ANDROID' | 'IOS' | 'WEB';
     pushToken?: string;
   }) {
+    // SRS-WEB-001 v1.2 §3.3 (T-BE-06b): بادئة `web:` محجوزة حصرياً لمسار مصادقة الويب
+    this.assertNotReservedWebFingerprint(input.deviceFingerprint);
+
     const rotated = await this.sessions.validateAndRotateRefresh({
       sessionUuid: input.sessionId,
       refreshTokenPlain: input.refreshToken,
@@ -279,6 +294,9 @@ export class SchoolAuthService {
     refreshToken: string;
     deviceFingerprint: string;
   }) {
+    // SRS-WEB-001 v1.2 §3.3 (T-BE-06b): بادئة `web:` محجوزة حصرياً لمسار مصادقة الويب
+    this.assertNotReservedWebFingerprint(input.deviceFingerprint);
+
     return this.sessions.revokeSessionByRefresh({
       sessionUuid: input.sessionId,
       refreshTokenPlain: input.refreshToken,
