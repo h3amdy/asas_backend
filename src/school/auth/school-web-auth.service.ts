@@ -20,6 +20,7 @@ import {
 } from './constants';
 import { SCHOOL_PAYLOAD_SELECT, toSchoolPayload } from './school-payload.util';
 import { randomToken } from './utils/crypto.util';
+import { resolveSchoolWebTenantFromHost } from './utils/school-web-cookie-csrf.util';
 import {
   SCHOOL_LOGIN_ROLES,
   parseUserCode,
@@ -81,8 +82,27 @@ export class SchoolWebAuthService {
       identifier: string;
       password: string;
     },
-    context?: { clientIp?: string },
+    context?: { clientIp?: string; hostHeader?: string },
   ) {
+    const hostTenant = resolveSchoolWebTenantFromHost(context?.hostHeader);
+    if (hostTenant.mode === 'invalid') {
+      throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
+    }
+
+    let hostSchool: { uuid: string; isActive: boolean } | null = null;
+    if (hostTenant.mode === 'school') {
+      hostSchool = await this.prisma.school.findFirst({
+        where: { webSlug: hostTenant.slug, isDeleted: false },
+        select: { uuid: true, isActive: true },
+      });
+      if (!hostSchool) {
+        throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_NOT_FOUND);
+      }
+      if (!hostSchool.isActive) {
+        throw new ForbiddenException(SCHOOL_AUTH_ERRORS.SCHOOL_INACTIVE);
+      }
+    }
+
     const code = parseUserCode(normalizeArabicDigits(input.identifier ?? ''));
     const clientIp = context?.clientIp ?? 'unknown';
 
@@ -120,7 +140,10 @@ export class SchoolWebAuthService {
       normalizedPassword,
       user?.passwordHash ?? TIMING_DUMMY_HASH,
     );
-    const schoolScopeOk = !input.schoolUuid || school?.uuid === input.schoolUuid;
+    const schoolScopeOk = hostSchool
+      ? (!input.schoolUuid || input.schoolUuid === hostSchool.uuid) &&
+        school?.uuid === hostSchool.uuid
+      : !input.schoolUuid || school?.uuid === input.schoolUuid;
 
     if (!user || !school || !passwordOk || !schoolScopeOk) {
       if (code !== null) {
@@ -209,7 +232,33 @@ export class SchoolWebAuthService {
   /**
    * تدوير Refresh Token الصادر في كوكي `sch_rt` وإصدار Access Token و CSRF جديدين.
    */
-  async refresh(input: { sessionUuid: string; refreshTokenPlain: string }) {
+  async refresh(
+    input: { sessionUuid: string; refreshTokenPlain: string },
+    context?: { hostHeader?: string },
+  ) {
+    const hostTenant = resolveSchoolWebTenantFromHost(context?.hostHeader);
+    if (hostTenant.mode === 'invalid') {
+      throw new ForbiddenException({
+        errorCode: SCHOOL_AUTH_ERRORS.SCHOOL_SCOPE_MISMATCH,
+        message: SCHOOL_AUTH_ERRORS.SCHOOL_SCOPE_MISMATCH,
+      });
+    }
+
+    let expectedSchoolId: number | undefined;
+    if (hostTenant.mode === 'school') {
+      const hostSchool = await this.prisma.school.findFirst({
+        where: { webSlug: hostTenant.slug, isDeleted: false },
+        select: { id: true, isActive: true },
+      });
+      if (!hostSchool || !hostSchool.isActive) {
+        throw new ForbiddenException({
+          errorCode: SCHOOL_AUTH_ERRORS.SCHOOL_SCOPE_MISMATCH,
+          message: SCHOOL_AUTH_ERRORS.SCHOOL_SCOPE_MISMATCH,
+        });
+      }
+      expectedSchoolId = hostSchool.id;
+    }
+
     const refreshTtlSec = getSchoolWebRefreshTokenTtlSec();
 
     const rotated = await this.sessions.validateAndRotateRefresh({
@@ -219,6 +268,7 @@ export class SchoolWebAuthService {
       deviceType: 'WEB',
       refreshTokenTtlSec: refreshTtlSec,
       includeRevokeReason: true,
+      expectedSchoolId,
     });
 
     const user = rotated.user;

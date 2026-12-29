@@ -41,9 +41,16 @@ export class SchoolJwtStrategy extends PassportStrategy(Strategy, 'school-jwt') 
         uuid: true,
         expiresAt: true,
         revokedAt: true,
-        user: { select: { uuid: true, isActive: true, isDeleted: true } },
+        user: {
+          select: {
+            uuid: true,
+            isActive: true,
+            isDeleted: true,
+            mustChangePassword: true,
+          },
+        },
         school: { select: { uuid: true, isActive: true, isDeleted: true } },
-        device: { select: { isActive: true } },
+        device: { select: { isActive: true, deviceType: true } },
       },
     });
 
@@ -68,6 +75,12 @@ export class SchoolJwtStrategy extends PassportStrategy(Strategy, 'school-jwt') 
       throw new ForbiddenException(SCHOOL_AUTH_ERRORS.DEVICE_INACTIVE);
     }
 
-    return payload;
+    return {
+      ...payload,
+      ...(session.user.mustChangePassword ? { mustChangePassword: true } : {}),
+      ...(session.device?.deviceType
+        ? { deviceType: session.device.deviceType }
+        : {}),
+    };
   }
 }

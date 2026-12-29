@@ -5,6 +5,7 @@ import { ProfileService } from './profile.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { ChangeMyPasswordDto } from './dto/change-password.dto';
 import { SchoolJwtAuthGuard } from '../auth/guards/school-jwt-auth.guard';
+import { AllowWhenPasswordChangeRequired } from '../auth/decorators/allow-when-password-change-required.decorator';
 import { SchoolContextGuard } from '../common/guards/school-context.guard';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import type { CurrentSchoolUser } from '../common/decorators/current-user.decorator';
@@ -44,6 +45,7 @@ export class ProfileController {
      * تغيير كلمة المرور مع الإبقاء على الجلسة الحالية وإلغاء جلسات المستخدم الأخرى (BE-4 / BE-REV-003 / Audit H-02)
      */
     @Post('change-password')
+    @AllowWhenPasswordChangeRequired()
     @UseGuards(ThrottlerGuard)
     @Throttle({ short: { ttl: 60000, limit: 5 }, long: { ttl: 3600000, limit: 20 } })
     changePassword(

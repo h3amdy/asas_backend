@@ -392,6 +392,19 @@ export class LoginLockoutService {
   }
 
   /**
+   * تصفير جميع أقفال المحاولات الفاشلة للرقم المدرسي (CODE_IP + CODE العالمي)
+   * عند إعادة تعيين كلمة المرور إدارياً حتى يتمكن المستخدم من الدخول فوراً.
+   */
+  async clearAllForCode(code: number): Promise<void> {
+    if (!Number.isInteger(code) || code <= 0) return;
+    const subjectHash = this.hashCode(code);
+    await this.prisma.$executeRaw`
+      DELETE FROM "login_attempt_states"
+      WHERE "code_hash" = ${subjectHash}
+    `;
+  }
+
+  /**
    * فحص القفل المسبق لتسجيل دخول منصة المحتوى قبل أي استعلام أو bcrypt.
    */
   async assertPlatformNotLocked(login: string, clientIp: string): Promise<void> {

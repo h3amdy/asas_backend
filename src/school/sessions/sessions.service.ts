@@ -551,6 +551,7 @@ export class SessionsService {
         pushToken?: string;
         refreshTokenTtlSec?: number;
         includeRevokeReason?: boolean;
+        expectedSchoolId?: number;
     }) {
         const runInTx = async (db: Prisma.TransactionClient | PrismaService) => {
             type LockedSessionRow = {
@@ -724,6 +725,15 @@ export class SessionsService {
                 }
                 if (user.schoolId !== session.schoolId) {
                     throw new ForbiddenException(SCHOOL_AUTH_ERRORS.INVALID_SESSION);
+                }
+                if (
+                    params.expectedSchoolId !== undefined &&
+                    session.schoolId !== params.expectedSchoolId
+                ) {
+                    throw new ForbiddenException({
+                        errorCode: SCHOOL_AUTH_ERRORS.SCHOOL_SCOPE_MISMATCH,
+                        message: SCHOOL_AUTH_ERRORS.SCHOOL_SCOPE_MISMATCH,
+                    });
                 }
 
                 validatedUser = user;

@@ -10,6 +10,7 @@ import {
   Post,
   Req,
   Res,
+  UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
@@ -53,7 +54,10 @@ export class SchoolWebAuthController {
   ) {
     const clientIp = req?.ip ?? req?.socket?.remoteAddress ?? 'unknown';
     try {
-      const result = await this.webAuth.login(dto, { clientIp });
+      const result = await this.webAuth.login(dto, {
+        clientIp,
+        hostHeader: req?.headers?.host,
+      });
       const secure = isSchoolWebSecureCookieEnv(req);
       setSchoolWebAuthCookies(
         res,
@@ -109,7 +113,9 @@ export class SchoolWebAuthController {
     }
 
     try {
-      const result = await this.webAuth.refresh(parsed);
+      const result = await this.webAuth.refresh(parsed, {
+        hostHeader: req?.headers?.host,
+      });
       setSchoolWebAuthCookies(
         res,
         result.sessionUuid,
@@ -127,8 +133,10 @@ export class SchoolWebAuthController {
         mustChangePassword: result.mustChangePassword,
       };
     } catch (err) {
-      // عند أي فشل في التحديث نمسح الكوكيز دائماً
-      clearSchoolWebAuthCookies(res, secure);
+      // نمسح الكوكيز فقط عند أخطاء المصادقة النهائية (401/403) ونحافظ عليها عند الأعطال العابرة (5xx/DB/429)
+      if (err instanceof ForbiddenException || err instanceof UnauthorizedException) {
+        clearSchoolWebAuthCookies(res, secure);
+      }
       throw err;
     }
   }

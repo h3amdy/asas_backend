@@ -13,6 +13,7 @@ import { RefreshDto } from './dto/refresh.dto';
 import { LogoutDto } from './dto/logout.dto';
 import { LogoutByRefreshDto } from './dto/logout-by-refresh.dto';
 import { SchoolJwtAuthGuard } from './guards/school-jwt-auth.guard';
+import { AllowWhenPasswordChangeRequired } from './decorators/allow-when-password-change-required.decorator';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { LoginLockoutException } from './login-lockout.service';
 
@@ -66,6 +67,7 @@ export class SchoolAuthController {
    * ✅ محمي بـ JWT - يجب أن تكون الجلسة تخص المستخدم الحالي
    */
   @UseGuards(SchoolJwtAuthGuard)
+  @AllowWhenPasswordChangeRequired()
   @Post('logout')
   logout(@Body() dto: LogoutDto, @Req() req: any) {
     return this.auth.logout({

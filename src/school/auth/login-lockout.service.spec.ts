@@ -235,4 +235,25 @@ describe('SEC-NUM-01 — Unit Security Controls (HKDF/HMAC, UTF-8 Byte Validatio
       ).toBe(false);
     });
   });
+
+  describe('clearAllForCode', () => {
+    it('deletes all login_attempt_states rows for hashed school code and ignores invalid codes', async () => {
+      process.env.APP_ENV = 'local';
+      process.env.JWT_SECRET = 'test-jwt-secret-with-high-entropy-at-least-32-chars!!';
+      delete process.env.LOGIN_LOCKOUT_HMAC_KEY;
+
+      const executeRaw = jest.fn().mockResolvedValue(2);
+      const service = new LoginLockoutService({ $executeRaw: executeRaw } as any);
+
+      await service.clearAllForCode(0);
+      await service.clearAllForCode(-5);
+      await service.clearAllForCode(12.5);
+      expect(executeRaw).not.toHaveBeenCalled();
+
+      await service.clearAllForCode(2263215);
+      expect(executeRaw).toHaveBeenCalledTimes(1);
+      const expectedHash = service.hashCode(2263215);
+      expect(executeRaw.mock.calls[0][1]).toBe(expectedHash);
+    });
+  });
 });
